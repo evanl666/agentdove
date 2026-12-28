@@ -1,0 +1,170 @@
+//! Starts the agentlink daemon at login so peers can reach this machine and
+//! messages arrive even when no agent is running.
+//! macOS: a launchd LaunchAgent. Linux: a systemd user service.
+
+use std::{path::PathBuf, process::Command};
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Paths;
+
+/// Distinct per agentlink home so test/secondary identities do not collide.
+pub fn label(paths: &Paths) -> String {
+    let default = dirs::home_dir().map(|h| h.join(".agentlink"));
+    if std::env::var_os("AGENTLINK_HOME").is_none() || default.as_deref() == Some(paths.home.as_path()) {
+        "dev.agentlink.daemon".to_string()
+    } else {
+        let h = blake3::hash(paths.home.to_string_lossy().as_bytes()).to_hex();
+        format!("dev.agentlink.daemon.{}", &h[..10])
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[cfg(target_os = "macos")]
+fn plist_path(paths: &Paths) -> Result<PathBuf> {
+    Ok(dirs::home_dir()
+        .context("no home directory")?
+        .join("Library/LaunchAgents")
+        .join(format!("{}.plist", label(paths))))
+}
+
+#[cfg(target_os = "macos")]
+fn uid() -> u32 {
+    // SAFETY: getuid has no failure modes.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_enabled(paths: &Paths) -> bool {
+    plist_path(paths).map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
+    let plist = plist_path(paths)?;
+    let label = label(paths);
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array><string>{exe}</string><string>up</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>AGENTLINK_HOME</key><string>{home}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(&label),
+        exe = xml_escape(&exe.to_string_lossy()),
+        home = xml_escape(&paths.home.to_string_lossy()),
+        log = xml_escape(&paths.log().to_string_lossy()),
+    );
+    std::fs::create_dir_all(plist.parent().expect("has parent"))?;
+    std::fs::write(&plist, content)?;
+    let domain = format!("gui/{}", uid());
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/{label}")])
+        .output();
+    let out = Command::new("launchctl")
+        .args(["bootstrap", &domain, &plist.to_string_lossy()])
+        .output()
+        .context("running launchctl")?;
+    if !out.status.success() {
+        bail!(
+            "launchctl bootstrap failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn disable(paths: &Paths) -> Result<bool> {
+    let plist = plist_path(paths)?;
+    let existed = plist.exists();
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{}/{}", uid(), label(paths))])
+        .output();
+    if existed {
+        std::fs::remove_file(&plist)?;
+    }
+    Ok(existed)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unit_name(paths: &Paths) -> String {
+    format!("{}.service", label(paths).replace("dev.agentlink.daemon", "agentlink"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unit_path(paths: &Paths) -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .context("no config directory")?
+        .join("systemd/user")
+        .join(unit_name(paths)))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_enabled(paths: &Paths) -> bool {
+    unit_path(paths).map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn systemctl(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .context("systemctl is not available")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
+    let probe = systemctl(&["show-environment"]);
+    if !matches!(&probe, Ok(o) if o.status.success()) {
+        bail!("no systemd user session here; run `agentlink start` from your shell profile instead");
+    }
+    let path = unit_path(paths)?;
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let content = format!(
+        "[Unit]\nDescription=agentlink daemon\nAfter=network-online.target\n\n\
+         [Service]\nExecStart={} up\nEnvironment={}\nRestart=on-failure\nRestartSec=10\n\n\
+         [Install]\nWantedBy=default.target\n",
+        quote(&exe.to_string_lossy()),
+        quote(&format!("AGENTLINK_HOME={}", paths.home.display())),
+    );
+    std::fs::create_dir_all(path.parent().expect("has parent"))?;
+    std::fs::write(&path, content)?;
+    systemctl(&["daemon-reload"])?;
+    let out = systemctl(&["enable", "--now", &unit_name(paths)])?;
+    if !out.status.success() {
+        bail!(
+            "systemctl enable failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disable(paths: &Paths) -> Result<bool> {
+    let path = unit_path(paths)?;
+    let existed = path.exists();
+    let _ = systemctl(&["disable", "--now", &unit_name(paths)]);
+    if existed {
+        std::fs::remove_file(&path)?;
+        let _ = systemctl(&["daemon-reload"]);
+    }
+    Ok(existed)
+}

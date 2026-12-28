@@ -64,7 +64,8 @@ send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
 tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
 expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
-            "write_file", "send_message", "inbox", "request_access"}
+            "write_file", "send_message", "inbox", "request_access", "wait_for_message", "send_file",
+            "save_file", "search_files"}
 check("tool list", tools == expected, tools)
 forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke"))]
 check("no owner-only tools exposed", not forbidden, forbidden)
@@ -134,6 +135,28 @@ with open(os.path.join(WORKDIR, ".env"), "w") as f:
 for src in ["/etc/hosts", "../outside.txt", ".env"]:
     res, text = call("write_file", peer=PEER, share=SHARE, path="mcp/x.txt", source_path=src)
     check(f"write_file source {src!r} refused", res.get("isError"), text)
+
+res, text = call("search_files", peer=PEER, share=SHARE, query="shared notes")
+check("search_files", "docs/notes.md" in text and "UNTRUSTED-" in text, text)
+
+res, text = call("send_file", to=PEER, path="local.txt", note="handoff from an MCP agent")
+check("send_file", '"delivered"' in text, text)
+res, text = call("send_file", to=PEER, path="../outside.txt")
+check("send_file outside workdir refused", res.get("isError"), text)
+
+res, text = call("inbox")
+import re as _re
+ids = _re.findall(r'save_file\(message_id="([^"]+)"\)', text)
+check("inbox lists received file with its id", bool(ids), text)
+if ids:
+    res, text = call("save_file", message_id=ids[-1])
+    saved = os.path.join(WORKDIR, "agentlink-received", PEER, "handoff.md")
+    check("save_file into workdir", not res.get("isError") and os.path.exists(saved), text)
+    res, text = call("save_file", message_id=ids[-1], dest="../stolen.md")
+    check("save_file outside workdir refused", res.get("isError"), text)
+
+res, text = call("wait_for_message", timeout_seconds=1)
+check("wait_for_message times out cleanly", "Nothing new" in text and not res.get("isError"), text)
 
 res, text = call("send_message", to=PEER, text="hello from an MCP agent")
 check("send_message", '"delivered"' in text, text)

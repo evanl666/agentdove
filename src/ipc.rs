@@ -57,6 +57,9 @@ pub enum Ctl {
         /// Replace existing local files.
         #[serde(default)]
         overwrite: bool,
+        /// Only download files that changed (implies replacing them).
+        #[serde(default)]
+        sync: bool,
     },
     Write {
         peer: String,
@@ -70,6 +73,42 @@ pub enum Ctl {
     Send {
         peer: String,
         text: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    /// Blocks until a new message arrives (optionally from one peer) or timeout.
+    Wait {
+        from: Option<String>,
+        timeout_secs: u64,
+    },
+    SendFile {
+        peer: String,
+        source: String,
+        /// When set, `source` must resolve inside this directory (agent sandbox).
+        confine: Option<String>,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    SaveFile {
+        id: String,
+        dest: Option<String>,
+        confine: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    Search {
+        peer: String,
+        share: String,
+        #[serde(default)]
+        path: String,
+        query: String,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        max_results: Option<usize>,
     },
     Inbox {
         include_read: bool,
@@ -96,11 +135,26 @@ pub enum Ctl {
     ShareRemove {
         name: String,
     },
+    /// Adds exclusions (never removes) and optionally makes a share listed.
+    ShareUpdate {
+        name: String,
+        add_excludes: Vec<String>,
+        listed: bool,
+    },
+    Invites,
+    InviteRemove {
+        id: String,
+    },
     Invite {
         share: Option<String>,
         mode: Option<Mode>,
         ttl_secs: i64,
         label: Option<String>,
+        #[serde(default = "one")]
+        uses: u32,
+        /// How long access granted by this invite lasts after it is used.
+        #[serde(default)]
+        grant_secs: Option<i64>,
     },
     Join {
         code: String,
@@ -133,6 +187,10 @@ pub enum Ctl {
         limit: usize,
     },
     Shutdown,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -193,10 +251,27 @@ pub async fn wait_stopped(paths: &Paths, timeout: Duration) -> bool {
     false
 }
 
-/// Starts the daemon in the background if it is not already running.
+pub fn build_id() -> u64 {
+    env!("AGENTLINK_BUILD_ID").parse().unwrap_or(0)
+}
+
+/// Starts the daemon in the background if it is not already running, and
+/// replaces a running daemon that is older than this binary (after upgrades).
 pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
     if daemon_running(paths).await {
-        return Ok(());
+        let running = call(paths, &Ctl::Status)
+            .await
+            .ok()
+            .and_then(|v| v["build"].as_u64())
+            .unwrap_or(0);
+        if running >= build_id() {
+            return Ok(());
+        }
+        tracing::info!("restarting agentlink daemon after an upgrade");
+        let _ = call(paths, &Ctl::Shutdown).await;
+        if !wait_stopped(paths, Duration::from_secs(15)).await {
+            bail!("could not restart the old agentlink daemon; run `agentlink stop` and retry");
+        }
     }
     paths.ensure()?;
     let exe = std::env::current_exe().context("locating agentlink executable")?;

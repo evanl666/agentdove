@@ -14,7 +14,6 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
@@ -26,7 +25,7 @@ use crate::{
     config::Paths,
     notify,
     proto::{
-        ALPN, Entry, GrantInfo, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_REASON_BYTES, Mode,
+        ALPN, Entry, GrantInfo, MAX_ATTACHMENT_BYTES, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_REASON_BYTES, MAX_SEARCH_RESULTS, Match, Mode,
         RemoteShare, Req, Resp, clean_text, read_frame, write_frame,
     },
     localfs::{Dir, Kind},
@@ -39,6 +38,8 @@ pub const MAX_PENDING_PER_PEER: usize = 5;
 pub const MAX_UNREAD_PER_PEER: i64 = 1000;
 pub const MAX_STREAMS_PER_PEER: usize = 16;
 pub const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Unsaved files a single peer may have sitting in our inbox.
+pub const MAX_RECEIVED_PER_PEER: u64 = 1024 * 1024 * 1024;
 const MAX_BACKUP_BYTES: u64 = 1024 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -105,70 +106,130 @@ impl From<rusqlite::Error> for PErr {
 
 type PResult<T> = std::result::Result<T, PErr>;
 
-/// Invite codes carry the inviter's public key (so the joiner authenticates
-/// the inviter), a relay URL for reachability, and a single-use secret. IP
-/// addresses are only included when no relay is available, so codes pasted in
-/// chats do not leak network details.
-#[derive(Serialize, Deserialize)]
-struct InviteCode {
-    v: u8,
-    i: EndpointId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    r: Option<iroh::RelayUrl>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    d: Vec<std::net::SocketAddr>,
-    t: String,
-    n: String,
-}
+/// Invite codes (compact binary, base64url, prefix `al2`):
+///   version(2) | flags | inviter public key (32) | single-use token (16)
+///   | [n0 relay region] | [custom relay URL] | [direct addresses]
+/// They carry the inviter's key (so the joiner authenticates the inviter), how
+/// to reach it, and a 128-bit secret. IP addresses are only included when no
+/// relay is available, so codes pasted in chats do not leak network details.
+pub const INVITE_PREFIX: &str = "al2";
+const N0_RELAY_SUFFIX: &str = ".relay.n0.iroh.link";
+const F_N0_RELAY: u8 = 1;
+const F_RELAY_URL: u8 = 2;
+const F_DIRECT: u8 = 4;
 
-impl InviteCode {
-    fn addr(&self) -> EndpointAddr {
-        let addrs = self
-            .r
-            .iter()
-            .cloned()
-            .map(iroh::TransportAddr::Relay)
-            .chain(self.d.iter().copied().map(iroh::TransportAddr::Ip));
-        EndpointAddr::from_parts(self.i, addrs)
+pub fn encode_invite(addr: &EndpointAddr, token: &str) -> Result<String> {
+    let token = data_encoding::BASE32_NOPAD
+        .decode(token.to_ascii_uppercase().as_bytes())
+        .context("invalid token")?;
+    anyhow::ensure!(token.len() == 16, "invalid token length");
+    let mut flags = 0u8;
+    let mut tail = Vec::new();
+    match addr.relay_urls().next() {
+        Some(url) => {
+            let host = url.host_str().unwrap_or("").trim_end_matches('.');
+            let short = host.strip_suffix(N0_RELAY_SUFFIX).filter(|p| {
+                url.scheme() == "https" && url.port().is_none() && url.path() == "/" && !p.is_empty() && p.len() < 64
+            });
+            match short {
+                Some(region) => {
+                    flags |= F_N0_RELAY;
+                    tail.push(region.len() as u8);
+                    tail.extend_from_slice(region.as_bytes());
+                }
+                None => {
+                    let s = url.to_string();
+                    anyhow::ensure!(s.len() < 256, "relay URL too long");
+                    flags |= F_RELAY_URL;
+                    tail.push(s.len() as u8);
+                    tail.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        None => {
+            let ips: Vec<std::net::SocketAddr> = addr.ip_addrs().copied().take(8).collect();
+            if !ips.is_empty() {
+                flags |= F_DIRECT;
+                tail.push(ips.len() as u8);
+                for ip in ips {
+                    match ip {
+                        std::net::SocketAddr::V4(v4) => {
+                            tail.push(4);
+                            tail.extend_from_slice(&v4.ip().octets());
+                        }
+                        std::net::SocketAddr::V6(v6) => {
+                            tail.push(6);
+                            tail.extend_from_slice(&v6.ip().octets());
+                        }
+                    }
+                    tail.extend_from_slice(&ip.port().to_be_bytes());
+                }
+            }
+        }
     }
+    let mut buf = vec![2u8, flags];
+    buf.extend_from_slice(addr.id.as_bytes());
+    buf.extend_from_slice(&token);
+    buf.extend_from_slice(&tail);
+    Ok(format!("{INVITE_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&buf)))
 }
 
-pub const INVITE_PREFIX: &str = "al1";
-
-pub fn encode_invite(addr: &EndpointAddr, token: &str, name: &str) -> Result<String> {
-    let relay = addr.relay_urls().next().cloned();
-    let direct = if relay.is_none() {
-        addr.ip_addrs().copied().collect()
-    } else {
-        Vec::new()
-    };
-    let json = serde_json::to_vec(&InviteCode {
-        v: 1,
-        i: addr.id,
-        r: relay,
-        d: direct,
-        t: token.to_string(),
-        n: name.to_string(),
-    })?;
-    Ok(format!(
-        "{INVITE_PREFIX}{}",
-        data_encoding::BASE64URL_NOPAD.encode(&json)
-    ))
-}
-
-fn decode_invite(code: &str) -> Result<InviteCode> {
+/// Parses an invite code into the inviter's address and the token string.
+pub fn decode_invite(code: &str) -> Result<(EndpointAddr, String)> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let body = code
         .strip_prefix(INVITE_PREFIX)
-        .context("not an agentlink invite code (expected it to start with al1)")?;
-    let bytes = data_encoding::BASE64URL_NOPAD
+        .context("not an agentlink invite code (it should start with al2)")?;
+    let corrupt = || anyhow!("invite code is corrupted (was it copied completely?)");
+    let buf = data_encoding::BASE64URL_NOPAD
         .decode(body.as_bytes())
-        .context("invite code is corrupted (was it copied completely?)")?;
-    let inv: InviteCode = serde_json::from_slice(&bytes).context("invite code is corrupted")?;
-    if inv.v != 1 {
-        bail!("unsupported invite version {}", inv.v);
+        .map_err(|_| corrupt())?;
+    if buf.len() < 50 || buf[0] != 2 {
+        return Err(corrupt());
     }
-    Ok(inv)
+    let flags = buf[1];
+    let id = EndpointId::from_bytes(buf[2..34].try_into().expect("32 bytes")).map_err(|_| corrupt())?;
+    let token = data_encoding::BASE32_NOPAD.encode(&buf[34..50]).to_ascii_lowercase();
+    let mut rest = &buf[50..];
+    let mut take = |n: usize| -> Result<&[u8]> {
+        if rest.len() < n {
+            return Err(corrupt());
+        }
+        let (a, b) = rest.split_at(n);
+        rest = b;
+        Ok(a)
+    };
+    let mut addrs = Vec::new();
+    if flags & F_N0_RELAY != 0 {
+        let n = take(1)?[0] as usize;
+        let region = std::str::from_utf8(take(n)?).map_err(|_| corrupt())?;
+        if !region.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(corrupt());
+        }
+        let url: iroh::RelayUrl = format!("https://{region}{N0_RELAY_SUFFIX}./").parse().map_err(|_| corrupt())?;
+        addrs.push(iroh::TransportAddr::Relay(url));
+    }
+    if flags & F_RELAY_URL != 0 {
+        let n = take(1)?[0] as usize;
+        let s = std::str::from_utf8(take(n)?).map_err(|_| corrupt())?;
+        addrs.push(iroh::TransportAddr::Relay(s.parse().map_err(|_| corrupt())?));
+    }
+    if flags & F_DIRECT != 0 {
+        let count = take(1)?[0];
+        for _ in 0..count {
+            let ip: std::net::IpAddr = match take(1)?[0] {
+                4 => <[u8; 4]>::try_from(take(4)?).expect("4").into(),
+                6 => <[u8; 16]>::try_from(take(16)?).expect("16").into(),
+                _ => return Err(corrupt()),
+            };
+            let port = u16::from_be_bytes(take(2)?.try_into().expect("2"));
+            addrs.push(iroh::TransportAddr::Ip((ip, port).into()));
+        }
+    }
+    if !rest.is_empty() {
+        return Err(corrupt());
+    }
+    Ok((EndpointAddr::from_parts(id, addrs), token))
 }
 
 pub enum WriteSource {
@@ -204,11 +265,16 @@ pub struct Node {
     conns: tokio::sync::Mutex<HashMap<EndpointId, Connection>>,
     pub shutdown: Notify,
     pub outbox_kick: Notify,
+    /// Woken whenever something arrives in the local inbox.
+    pub inbox_notify: Notify,
+    notify_times: Mutex<HashMap<String, i64>>,
     dialog_lock: tokio::sync::Mutex<()>,
     peer_limits: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
     invite_failures: Mutex<HashMap<EndpointId, (u32, i64)>>,
     stranger_conns: Arc<Semaphore>,
     active: Mutex<HashMap<EndpointId, Vec<Connection>>>,
+    /// Bytes of pushed files currently being received, per peer.
+    receiving: Mutex<HashMap<String, u64>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -231,11 +297,14 @@ impl Node {
             conns: Default::default(),
             shutdown: Notify::new(),
             outbox_kick: Notify::new(),
+            inbox_notify: Notify::new(),
+            notify_times: Default::default(),
             dialog_lock: Default::default(),
             peer_limits: Default::default(),
             invite_failures: Default::default(),
             stranger_conns: Arc::new(Semaphore::new(MAX_STRANGER_CONNS)),
             active: Default::default(),
+            receiving: Default::default(),
         }
     }
 
@@ -317,6 +386,25 @@ impl Node {
             read: false,
             delivered: true,
         });
+        self.inbox_notify.notify_waiters();
+    }
+
+    /// Desktop notification for the human, at most one per peer per minute.
+    fn notify_human(&self, peer: &str, what: &str, preview: &str) {
+        if !notify::notifications_enabled() {
+            return;
+        }
+        {
+            let mut times = self.notify_times.lock().unwrap_or_else(|p| p.into_inner());
+            let last = times.get(peer).copied().unwrap_or(0);
+            if now() - last < 60 {
+                return;
+            }
+            times.insert(peer.to_string(), now());
+        }
+        let name = self.peer_label(peer);
+        let preview = clean_text(preview, 140).replace(['\n', '\t'], " ");
+        notify::notify(&format!("agentlink: {what} from {name}"), &preview);
     }
 
     // =====================================================================
@@ -374,6 +462,30 @@ impl Node {
                 self.serve_write(&peer_s, &share, &path, len, &mut send, &mut recv)
                     .await?
             }
+            Req::SendFile {
+                id,
+                name,
+                len,
+                note,
+                reply_to,
+            } => {
+                self.serve_send_file(&peer_s, &id, &name, len, &note, reply_to, &mut send, &mut recv)
+                    .await?
+            }
+            Req::Search {
+                share,
+                path,
+                query,
+                regex,
+                case_sensitive,
+                max_results,
+            } => {
+                let resp = self
+                    .serve_search(&peer_s, share, path, query, regex, case_sensitive, max_results)
+                    .await
+                    .unwrap_or_else(PErr::into_resp);
+                write_frame(&mut send, &resp).await?;
+            }
             other => {
                 let resp = self
                     .handle_simple(peer, &peer_s, other)
@@ -430,7 +542,7 @@ impl Node {
                 let r = sh.resolve_existing(&path)?;
                 Ok(Resp::Stat { entry: r.entry() })
             }
-            Req::Read { .. } | Req::Write { .. } => {
+            Req::Read { .. } | Req::Write { .. } | Req::SendFile { .. } | Req::Search { .. } => {
                 Err(PErr::new("bad_request", "unexpected request"))
             }
         }
@@ -480,7 +592,7 @@ impl Node {
             }
             fails.retain(|_, (_, since)| now() - *since < 600);
         }
-        let inv = self.db().redeem_invite(token)?;
+        let inv = self.db().redeem_invite(token, &peer_s)?;
         let Some(inv) = inv else {
             let mut fails = self.invite_failures.lock().unwrap_or_else(|p| p.into_inner());
             let e = fails.entry(peer).or_insert((0, now()));
@@ -504,7 +616,7 @@ impl Node {
             let contact = db.add_contact(&peer_s, &hint, addr_json.as_deref())?;
             let grant = match (&inv.share, inv.mode) {
                 (Some(share), Some(mode)) if db.share(share)?.is_some() => {
-                    let g = db.add_grant(&peer_s, share, mode, None)?;
+                    let g = db.add_grant(&peer_s, share, mode, inv.grant_ttl.map(|t| now() + t))?;
                     Some(GrantInfo {
                         share: g.share,
                         mode: g.mode,
@@ -550,7 +662,7 @@ impl Node {
         data: Option<Value>,
         sent_at: i64,
     ) -> PResult<Resp> {
-        if id.is_empty() || id.len() > 64 {
+        if !valid_msg_id(&id) {
             return Err(PErr::new("bad_request", "invalid message id"));
         }
         if kind != "text" && kind != "event" {
@@ -572,7 +684,15 @@ impl Node {
                 "the recipient's inbox is full; wait for them to read it",
             ));
         }
+        // reply_to is shown to agents next to trusted text: keep it a plain token.
+        let mut data = data;
+        if let Some(d) = data.as_mut().and_then(|d| d.as_object_mut()) {
+            if d.get("reply_to").is_some_and(|r| !r.as_str().is_some_and(valid_msg_id)) {
+                d.remove("reply_to");
+            }
+        }
         let created_at = if (sent_at - now()).abs() < 86400 { sent_at } else { now() };
+        let preview: String = body.chars().take(200).collect();
         let inserted = db.add_message(&MessageRow {
             id,
             direction: "in".into(),
@@ -587,6 +707,13 @@ impl Node {
         if inserted && kind == "event" {
             if let Some(d) = data {
                 apply_event(&db, peer, &d);
+            }
+        }
+        drop(db);
+        if inserted {
+            self.inbox_notify.notify_waiters();
+            if kind == "text" {
+                self.notify_human(peer, "message", &preview);
             }
         }
         Ok(Resp::Ok)
@@ -685,6 +812,7 @@ impl Node {
             return;
         }
         let node = self.clone();
+        let summary = summary.clone();
         tokio::spawn(async move {
             let _guard = node.dialog_lock.lock().await;
             if !matches!(node.db().request(&req.id), Ok(Some(r)) if r.status == "pending") {
@@ -706,17 +834,26 @@ impl Node {
                 Mode::Write => &["Deny", "Allow read only", "Allow write"],
                 Mode::Read => &["Deny", "Allow read"],
             };
-            let choice = notify::dialog(text, buttons, Duration::from_secs(600)).await;
+            let secs = std::env::var("AGENTLINK_DIALOG_TIMEOUT")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(600)
+                .clamp(5, 3600);
+            let choice = notify::dialog(text, buttons, Duration::from_secs(secs)).await;
             let decision = match choice.as_deref() {
                 Some("Allow write") => Some((true, Mode::Write)),
                 Some("Allow read") | Some("Allow read only") => Some((true, Mode::Read)),
                 Some("Deny") => Some((false, Mode::Read)),
                 _ => None,
             };
-            if let Some((approve, mode)) = decision {
-                if let Err(e) = node.decide(&req.id, approve, Some(mode), None).await {
-                    debug!("dialog decision for {} ignored: {e:#}", req.id);
+            match decision {
+                Some((approve, mode)) => {
+                    if let Err(e) = node.decide(&req.id, approve, Some(mode), None).await {
+                        debug!("dialog decision for {} ignored: {e:#}", req.id);
+                    }
                 }
+                // Dialog timed out (owner away): leave a reminder.
+                None => notify::notify("agentlink: access request waiting", &summary),
             }
         });
     }
@@ -1311,10 +1448,12 @@ impl Node {
         path: &str,
         target: &FetchTarget,
         overwrite: bool,
+        sync: bool,
         max_total: u64,
     ) -> Result<Value> {
         let (id, name) = self.resolve_peer(who)?;
         let entry = self.remote_stat(who, share, path).await?;
+        let mut unchanged = 0u64;
         let root = Dir::open(&target.root, target.follow_root)
             .with_context(|| format!("opening {}", target.root.display()))?;
         let shown = target.display();
@@ -1413,38 +1552,33 @@ impl Node {
                     continue;
                 }
                 match self
-                    .fetch_file(id, &name, share, &e.path, e, &leaf, fname, overwrite, max_total - bytes)
+                    .fetch_file(id, &name, share, &e.path, e, &leaf, fname, overwrite, sync, max_total - bytes)
                     .await
                 {
-                    Ok(n) => {
+                    Ok(Some(n)) => {
                         files += 1;
                         bytes += n;
                     }
+                    Ok(None) => unchanged += 1,
                     Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
                 }
             }
             Ok(json!({
                 "peer": name, "share": share, "path": path, "dest": shown,
-                "files": files, "bytes": bytes, "truncated_listing": truncated, "skipped": skipped,
+                "files": files, "unchanged": unchanged, "bytes": bytes, "truncated_listing": truncated, "skipped": skipped,
             }))
         } else {
             if entry.size > max_total {
                 bail!("file is {} bytes, above the {max_total} byte limit", entry.size);
             }
             let remote_name = entry.path.rsplit('/').next().unwrap_or("download").to_string();
-            let into_dir = target.rel.is_empty() || root.walk(&target.rel, false).is_ok();
-            let (leaf, fname, shown) = if into_dir {
-                let comps = local_write_rel(&remote_name)?;
-                let dir = root.walk(&target.rel, false)?;
-                (dir, comps[0].clone(), format!("{}/{}", shown.trim_end_matches('/'), comps[0]))
-            } else {
-                let (fname, parents) = target.rel.split_last().expect("non-empty");
-                (root.walk(parents, true)?, fname.clone(), shown)
-            };
+            let (leaf, fname, shown) = file_target(&root, target, &remote_name)?;
             let n = self
-                .fetch_file(id, &name, share, &entry.path, &entry, &leaf, &fname, overwrite, max_total)
+                .fetch_file(id, &name, share, &entry.path, &entry, &leaf, &fname, overwrite, sync, max_total)
                 .await?;
-            Ok(json!({"peer": name, "share": share, "path": path, "dest": shown, "files": 1, "bytes": n}))
+            Ok(json!({"peer": name, "share": share, "path": path, "dest": shown,
+                      "files": u64::from(n.is_some()), "unchanged": u64::from(n.is_none()),
+                      "bytes": n.unwrap_or(0)}))
         }
     }
 
@@ -1459,13 +1593,20 @@ impl Node {
         leaf: &Dir,
         fname: &str,
         overwrite: bool,
+        sync: bool,
         max: u64,
-    ) -> Result<u64> {
-        match leaf.kind(fname)? {
-            Some((Kind::File, _)) if !overwrite => {
+    ) -> Result<Option<u64>> {
+        // In sync mode an identical local copy (same size and mtime, which we
+        // set from the remote on download) is left alone; changed ones are replaced.
+        let overwrite = overwrite || sync;
+        match leaf.stat(fname)? {
+            Some((Kind::File, size, mtime)) if sync && size == entry.size && mtime == entry.mtime => {
+                return Ok(None);
+            }
+            Some((Kind::File, _, _)) if !overwrite => {
                 bail!("already exists (pass overwrite to replace it)")
             }
-            Some((Kind::File, _)) | None => {}
+            Some((Kind::File, _, _)) | None => {}
             Some(_) => bail!("destination exists and is not a regular file"),
         }
         let partial = format!("{fname}.agentlink-partial");
@@ -1528,7 +1669,12 @@ impl Node {
             let mut f = tokio::fs::File::from_std(f);
             let n = copy_idle(&mut (&mut r).take(len), &mut f, IDLE_TIMEOUT).await?;
             f.sync_all().await?;
-            drop(f);
+            if n == len {
+                let mtime = std::time::UNIX_EPOCH + Duration::from_secs(entry.mtime.max(0) as u64);
+                let _ = f.into_std().await.set_modified(mtime);
+            } else {
+                drop(f);
+            }
             if n != len {
                 bail!("transfer interrupted after {} of {size} bytes; run fetch again to resume", offset + n);
             }
@@ -1539,9 +1685,321 @@ impl Node {
             }
             leaf.rename(&partial, fname)?;
             let _ = leaf.remove(&marker);
-            return Ok(size);
+            return Ok(Some(size));
         }
         bail!("file kept changing on {name} while downloading")
+    }
+
+    fn received_dir(&self, peer: &str, id: &str) -> PathBuf {
+        self.paths
+            .home
+            .join("received")
+            .join(&peer[..peer.len().min(16)])
+            .join(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_send_file(
+        &self,
+        peer: &str,
+        id: &str,
+        name: &str,
+        len: u64,
+        note: &str,
+        reply_to: Option<String>,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        let checked: PResult<String> = (|| {
+            if !valid_msg_id(id) {
+                return Err(PErr::new("bad_request", "invalid message id"));
+            }
+            if reply_to.as_ref().is_some_and(|r| !valid_msg_id(r)) {
+                return Err(PErr::new("bad_request", "invalid reply_to"));
+            }
+            let comps = local_write_rel(name).map_err(|_| PErr::new("invalid_path", "unsafe file name"))?;
+            if comps.len() != 1 {
+                return Err(PErr::new("invalid_path", "a file name must not contain '/'"));
+            }
+            if len > MAX_ATTACHMENT_BYTES {
+                return Err(PErr::new("too_large", "files sent to an inbox are limited to 100 MiB; share a folder instead"));
+            }
+            if note.len() > MAX_MESSAGE_BYTES {
+                return Err(PErr::new("too_large", "note too long"));
+            }
+            if self.db().unread_from(peer)? >= MAX_UNREAD_PER_PEER {
+                return Err(PErr::new("rate_limited", "the recipient's inbox is full"));
+            }
+            if free_space(&self.paths.home).is_some_and(|free| free < len.saturating_add(MIN_FREE_BYTES)) {
+                return Err(PErr::new("no_space", "the recipient's disk is too full"));
+            }
+            // Reserve last, so every early return above leaves nothing reserved.
+            let used = dir_size(&self.paths.home.join("received").join(&peer[..peer.len().min(16)]));
+            let mut receiving = self.receiving.lock().unwrap_or_else(|p| p.into_inner());
+            let inflight = receiving.entry(peer.to_string()).or_insert(0);
+            if used + *inflight + len > MAX_RECEIVED_PER_PEER {
+                return Err(PErr::new("rate_limited", "the recipient has too many unsaved files from you"));
+            }
+            *inflight += len; // released by the guard below once the upload finishes
+            Ok(comps[0].clone())
+        })();
+        let fname = match checked {
+            Ok(f) => f,
+            Err(e) => {
+                self.db().audit(peer, "send_file", None, Some(name), false, Some(&e.code));
+                write_frame(send, &e.into_resp()).await?;
+                return Ok(());
+            }
+        };
+        struct Release<'a>(&'a Node, String, u64);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut r = self.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(v) = r.get_mut(&self.1) {
+                    *v = v.saturating_sub(self.2);
+                }
+            }
+        }
+        let _release = Release(self, peer.to_string(), len);
+        if self.db().has_message("in", peer, id)? {
+            // Retry of a file we already have.
+            write_frame(send, &Resp::Written { size: len }).await?;
+            return Ok(());
+        }
+        write_frame(send, &Resp::Ready).await?;
+        let dir = self.received_dir(peer, id);
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join(".incoming");
+        let target = dir.join(&fname);
+        let result: Result<()> = async {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)
+                .await?;
+            let deadline = Duration::from_secs(120 + len / (32 * 1024));
+            let n = tokio::time::timeout(deadline, copy_idle(&mut (&mut *recv).take(len), &mut f, IDLE_TIMEOUT))
+                .await
+                .map_err(|_| anyhow!("upload too slow"))??;
+            if n != len {
+                bail!("connection ended after {n} of {len} bytes");
+            }
+            let mut extra = [0u8; 1];
+            let more = tokio::time::timeout(Duration::from_secs(30), recv.read(&mut extra))
+                .await
+                .map_err(|_| anyhow!("timed out waiting for end of upload"))?
+                .map_err(|_| anyhow!("the connection was lost during the transfer"))?;
+            if matches!(more, Some(n) if n > 0) {
+                bail!("peer sent more data than announced");
+            }
+            f.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = std::fs::remove_dir_all(&dir);
+            self.db().audit(peer, "send_file", None, Some(&fname), false, Some(&format!("{e:#}")));
+            write_frame(send, &PErr::new("incomplete", "upload was incomplete").into_resp()).await?;
+            return Ok(());
+        }
+        std::fs::rename(&tmp, &target)?;
+        let mut data = json!({"file": fname, "size": len});
+        if let Some(r) = reply_to {
+            data["reply_to"] = json!(r);
+        }
+        let inserted = self.db().add_message(&MessageRow {
+            id: id.to_string(),
+            direction: "in".into(),
+            peer: peer.into(),
+            kind: "file".into(),
+            body: note.to_string(),
+            data: Some(data),
+            created_at: now(),
+            read: false,
+            delivered: true,
+        })?;
+        if !inserted {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        self.db().audit(peer, "send_file", None, Some(&fname), true, Some(&format!("{len} bytes")));
+        self.inbox_notify.notify_waiters();
+        self.notify_human(peer, "file", &fname);
+        write_frame(send, &Resp::Written { size: len }).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_search(
+        &self,
+        peer: &str,
+        share: String,
+        path: String,
+        query: String,
+        regex: bool,
+        case_sensitive: bool,
+        max_results: usize,
+    ) -> PResult<Resp> {
+        let sh = self.check_access(peer, &share, Mode::Read)?;
+        if query.is_empty() || query.len() > 1000 {
+            return Err(PErr::new("bad_request", "query must be 1-1000 characters"));
+        }
+        let pattern = if regex { query.clone() } else { regex::escape(&query) };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map_err(|_| PErr::new("bad_request", "invalid regular expression"))?;
+        let max = max_results.clamp(1, MAX_SEARCH_RESULTS);
+        let audit_q: String = query.chars().take(100).collect();
+        let res = tokio::task::spawn_blocking(move || search_share(&sh, &path, &re, max))
+            .await
+            .map_err(|e| PErr::from(anyhow!(e)))?;
+        let ok = res.is_ok();
+        self.db().audit(peer, "search", Some(&share), None, ok, Some(&audit_q));
+        let (matches, truncated, files_scanned) = res?;
+        Ok(Resp::Matches { matches, truncated, files_scanned })
+    }
+
+    /// Pushes a local file into a peer's inbox.
+    pub async fn send_file(
+        &self,
+        who: &str,
+        file: std::fs::File,
+        name: &str,
+        note: &str,
+        reply_to: Option<String>,
+    ) -> Result<Value> {
+        let (id, peer_name) = self.resolve_peer(who)?;
+        let comps = local_write_rel(name).map_err(|_| anyhow!("unsafe or protected file name"))?;
+        if comps.len() != 1 {
+            bail!("file name must not contain '/'");
+        }
+        let len = file.metadata()?.len();
+        if len > MAX_ATTACHMENT_BYTES {
+            bail!("files sent to an inbox are limited to 100 MiB; share a folder for bigger files");
+        }
+        if note.len() > MAX_MESSAGE_BYTES {
+            bail!("note is too long");
+        }
+        let msg_id = new_id();
+        let req = Req::SendFile {
+            id: msg_id.clone(),
+            name: comps[0].clone(),
+            len,
+            note: note.to_string(),
+            reply_to,
+        };
+        let (mut s, mut r, resp) = self.start(id, &req, false).await?;
+        match resp {
+            Resp::Ready => {}
+            Resp::Written { .. } => {
+                return Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "bytes": len}));
+            }
+            other => {
+                let _ = s.finish();
+                return Err(self.remote_err(&peer_name, other));
+            }
+        }
+        let f = tokio::fs::File::from_std(file);
+        let n = tokio::io::copy(&mut f.take(len), &mut s)
+            .await
+            .map_err(|e| net_err(&peer_name, &anyhow!(e)))?;
+        if n != len {
+            bail!("the file changed size while sending");
+        }
+        s.finish().map_err(|e| net_err(&peer_name, &anyhow!(e)))?;
+        let resp: Resp = tokio::time::timeout(Duration::from_secs(300), read_frame(&mut r))
+            .await
+            .map_err(|_| anyhow!("timed out waiting for {peer_name} to confirm"))?
+            .map_err(|e| net_err(&peer_name, &e))?;
+        match resp {
+            Resp::Written { size } => {
+                self.db().add_message(&MessageRow {
+                    id: msg_id.clone(),
+                    direction: "out".into(),
+                    peer: id.to_string(),
+                    kind: "file".into(),
+                    body: note.to_string(),
+                    data: Some(json!({"file": comps[0], "size": size})),
+                    created_at: now(),
+                    read: true,
+                    delivered: true,
+                })?;
+                Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": size}))
+            }
+            other => Err(self.remote_err(&peer_name, other)),
+        }
+    }
+
+    /// Copies a received file out of the private inbox store.
+    pub fn save_received(&self, msg_id: &str, target: &FetchTarget, overwrite: bool) -> Result<Value> {
+        // Ids are chosen by senders: refuse if two peers used the same one.
+        if self.db().incoming_id_count(msg_id)? > 1 {
+            bail!("message id {msg_id:?} is ambiguous (used by more than one peer)");
+        }
+        let m = self
+            .db()
+            .incoming_message(msg_id)?
+            .filter(|m| m.kind == "file")
+            .ok_or_else(|| anyhow!("no received file with id {msg_id:?} (see inbox)"))?;
+        let fname = m.data.as_ref().and_then(|d| d["file"].as_str()).unwrap_or("").to_string();
+        let comps = local_write_rel(&fname).map_err(|_| anyhow!("the received file has an unsafe name"))?;
+        let src_path = self.received_dir(&m.peer, &m.id).join(&comps[0]);
+        let mut src = std::fs::File::open(&src_path).map_err(|_| anyhow!("the received file is no longer available"))?;
+        let root = Dir::open(&target.root, target.follow_root)
+            .with_context(|| format!("opening {}", target.root.display()))?;
+        let (leaf, name, shown) = file_target(&root, target, &comps[0])?;
+        match leaf.kind(&name)? {
+            Some((Kind::File, _)) if !overwrite => bail!("{shown} already exists (pass overwrite to replace it)"),
+            Some((Kind::File, _)) | None => {}
+            Some(_) => bail!("{shown} exists and is not a regular file"),
+        }
+        let tmp = format!(".{name}.agentlink-tmp-{}", new_id());
+        let mut out = leaf.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
+        let n = std::io::copy(&mut src, &mut out);
+        let n = match n {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = leaf.remove(&tmp);
+                return Err(e.into());
+            }
+        };
+        drop(out);
+        leaf.rename(&tmp, &name)?;
+        self.db().mark_read(&m.peer, &m.id)?;
+        Ok(json!({"saved": shown, "bytes": n, "from": self.peer_label(&m.peer)}))
+    }
+
+    pub async fn search(
+        &self,
+        who: &str,
+        share: &str,
+        path: &str,
+        query: &str,
+        regex: bool,
+        case_sensitive: bool,
+        max_results: usize,
+    ) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        let req = Req::Search {
+            share: share.into(),
+            path: path.into(),
+            query: query.into(),
+            regex,
+            case_sensitive,
+            max_results,
+        };
+        match self.rpc(id, &req).await? {
+            Resp::Matches { matches, truncated, files_scanned } => Ok(json!({
+                "peer": name, "share": share, "query": query, "matches": matches,
+                "truncated": truncated, "files_scanned": files_scanned,
+            })),
+            other => Err(self.remote_err(&name, other)),
+        }
     }
 
     pub async fn remote_write(
@@ -1665,8 +2123,11 @@ impl Node {
         id
     }
 
-    pub async fn send_text(&self, who: &str, text: &str) -> Result<Value> {
+    pub async fn send_text(&self, who: &str, text: &str, reply_to: Option<String>) -> Result<Value> {
         let (id, name) = self.resolve_peer(who)?;
+        if reply_to.as_ref().is_some_and(|r| !valid_msg_id(r)) {
+            bail!("invalid reply_to id (use the id shown in the inbox)");
+        }
         if text.trim().is_empty() {
             bail!("message is empty");
         }
@@ -1680,7 +2141,7 @@ impl Node {
             peer: id.to_string(),
             kind: "text".into(),
             body: text.into(),
-            data: None,
+            data: reply_to.map(|r| json!({"reply_to": r})),
             created_at: now(),
             read: true,
             delivered: false,
@@ -1777,7 +2238,20 @@ impl Node {
         mode: Option<Mode>,
         ttl_secs: i64,
         label: Option<String>,
+        uses: u32,
+        grant_secs: Option<i64>,
     ) -> Result<Value> {
+        if !(1..=100).contains(&uses) {
+            bail!("an invite can be used between 1 and 100 times");
+        }
+        if let Some(g) = grant_secs {
+            if share.is_none() {
+                bail!("--access-for needs a share");
+            }
+            if !(60..=366 * 86400).contains(&g) {
+                bail!("access lifetime must be between 1 minute and 366 days");
+            }
+        }
         let mode = match (&share, mode) {
             (Some(s), m) => {
                 if self.db().share(s)?.is_none() {
@@ -1788,6 +2262,9 @@ impl Node {
             (None, Some(_)) => bail!("--mode needs --share"),
             (None, None) => None,
         };
+        if uses > 1 && label.is_some() {
+            bail!("--for names a single peer; it cannot be combined with --uses");
+        }
         if let Some(l) = &label {
             if !crate::config::valid_name(l) {
                 bail!("invalid peer name {l:?} (use lowercase letters, digits, - and _)");
@@ -1801,17 +2278,18 @@ impl Node {
         {
             let db = self.db();
             db.purge_invites()?;
-            db.add_invite(&token, share.as_deref(), mode, expires_at, label.as_deref())?;
+            db.add_invite(&token, share.as_deref(), mode, expires_at, label.as_deref(), uses, grant_secs)?;
         }
         let addr = self.current_addr().await;
-        let code = encode_invite(&addr, &token, &self.name)?;
+        let code = encode_invite(&addr, &token)?;
         Ok(json!({"code": code, "share": share, "mode": mode, "expires_at": expires_at,
-                  "single_use": true, "reachable_via_relay": addr.relay_urls().next().is_some()}))
+                  "uses": uses, "access_seconds": grant_secs,
+                  "reachable_via_relay": addr.relay_urls().next().is_some()}))
     }
 
     pub async fn join(&self, code: &str, as_name: Option<String>) -> Result<Value> {
-        let inv = decode_invite(code)?;
-        let id = inv.i;
+        let (inviter, token) = decode_invite(code)?;
+        let id = inviter.id;
         if id == self.id() {
             bail!("this is your own invite code");
         }
@@ -1826,7 +2304,7 @@ impl Node {
             }
         }
         // Invites are single use, so never retry; use a dedicated connection.
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inv.addr(), ALPN))
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inviter.clone(), ALPN))
             .await
             .map_err(|_| anyhow!("timed out connecting to the inviter (is their agentlink running?)"))?
             .map_err(|e| net_err("the inviter", &anyhow!(e)))?;
@@ -1835,7 +2313,7 @@ impl Node {
             write_frame(
                 &mut s,
                 &Req::RedeemInvite {
-                    token: inv.t.clone(),
+                    token: token.clone(),
                     name: self.name.clone(),
                     addr: Some(self.current_addr().await),
                 },
@@ -1856,7 +2334,7 @@ impl Node {
             ),
             other => return Err(self.remote_err("inviter", other)),
         };
-        let addr_json = serde_json::to_string(&inv.addr())?;
+        let addr_json = serde_json::to_string(&inviter)?;
         let contact = {
             let db = self.db();
             let hint = as_name.clone().unwrap_or_else(|| remote_name.clone());
@@ -1896,6 +2374,100 @@ fn net_err(peer: &str, e: &anyhow::Error) -> anyhow::Error {
     } else {
         anyhow!("the connection to {peer} failed")
     }
+}
+
+/// Resolves where a single file goes: into `target` if it is an existing
+/// directory (or empty), otherwise at `target` itself.
+fn file_target(root: &Dir, target: &FetchTarget, default_name: &str) -> Result<(Dir, String, String)> {
+    let shown = target.display();
+    let into_dir = target.rel.is_empty() || root.walk(&target.rel, false).is_ok();
+    if into_dir {
+        let comps = local_write_rel(default_name)?;
+        if comps.len() != 1 {
+            bail!("unsafe file name");
+        }
+        let dir = root.walk(&target.rel, false)?;
+        Ok((dir, comps[0].clone(), format!("{}/{}", shown.trim_end_matches('/'), comps[0])))
+    } else {
+        let (fname, parents) = target.rel.split_last().expect("non-empty");
+        Ok((root.walk(parents, true)?, fname.clone(), shown))
+    }
+}
+
+/// Message ids (and reply_to references) are short plain tokens.
+pub fn valid_msg_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => total += e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// Owner-side search: file names and text lines, within strict budgets.
+fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResult<(Vec<Match>, bool, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_FILE: u64 = 4 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (entries, listing_truncated) = sh.list(path, true, 20_000)?;
+    let mut out = Vec::new();
+    let mut scanned = 0u64;
+    let mut bytes = 0u64;
+    let mut truncated = listing_truncated;
+    let clip = |t: &str| -> String { t.trim().chars().take(300).collect() };
+    'files: for e in &entries {
+        if out.len() >= max || std::time::Instant::now() > deadline || bytes > MAX_TOTAL {
+            truncated = true;
+            break;
+        }
+        if re.is_match(&e.path) {
+            out.push(Match { path: e.path.clone(), line: 0, text: clip(&e.path) });
+        }
+        if e.kind != "file" || e.size > MAX_FILE {
+            continue;
+        }
+        let Ok(r) = sh.resolve_file(&e.path) else { continue };
+        let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&r.abs)
+        else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        use std::io::Read;
+        if f.take(MAX_FILE).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        scanned += 1;
+        bytes += buf.len() as u64;
+        if buf[..buf.len().min(8192)].contains(&0) {
+            continue; // binary
+        }
+        let text = String::from_utf8_lossy(&buf);
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                out.push(Match { path: e.path.clone(), line: i as u64 + 1, text: clip(line) });
+                if out.len() >= max {
+                    truncated = true;
+                    break 'files;
+                }
+            }
+        }
+    }
+    Ok((out, truncated, scanned))
 }
 
 /// Copies until EOF, aborting if no data arrives for `idle`. Read-side
@@ -1976,6 +2548,8 @@ fn op_name(req: &Req) -> &'static str {
         Req::Stat { .. } => "stat",
         Req::Read { .. } => "read",
         Req::Write { .. } => "write",
+        Req::SendFile { .. } => "send_file",
+        Req::Search { .. } => "search",
     }
 }
 
@@ -2091,5 +2665,72 @@ pub fn prune_backups(paths: &Paths, max_age_secs: i64) {
                 let _ = std::fs::remove_dir_all(v.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_respects_sandbox_and_budgets() {
+        let base = std::env::temp_dir().join(format!("agentlink-search-{}", new_id()));
+        let root = base.join("share");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/notes.md"), "intro\nThe Launch date is Oct 14\nend").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=launch-key").unwrap();
+        std::fs::write(root.join("blob.bin"), b"launch\0\0binary").unwrap();
+        std::fs::write(base.join("outside.txt"), "launch outside").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.txt"), root.join("link.txt")).unwrap();
+        let sh = Share::open("s", &root, &[]).unwrap();
+        let re = |p: &str, ci: bool| regex::RegexBuilder::new(p).case_insensitive(ci).build().unwrap();
+
+        let (m, truncated, _) = search_share(&sh, "", &re("launch", true), 100).unwrap();
+        assert!(!truncated);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].path.as_str(), m[0].line), ("docs/notes.md", 2));
+        let (m, _, _) = search_share(&sh, "", &re("launch", false), 100).unwrap();
+        assert!(m.is_empty(), "case-sensitive");
+        let (m, _, _) = search_share(&sh, "", &re("notes", true), 100).unwrap();
+        assert_eq!(m[0].line, 0, "file-name match");
+        let (m, _, _) = search_share(&sh, "", &re(r"Oct \d+", true), 100).unwrap();
+        assert_eq!(m.len(), 1);
+        assert!(search_share(&sh, "../", &re("x", true), 10).is_err());
+        // Pathological patterns stay linear-time in the regex crate.
+        std::fs::write(root.join("docs/aaa.txt"), "a".repeat(100_000)).unwrap();
+        let t = std::time::Instant::now();
+        let _ = search_share(&sh, "", &re("(a+)+$b", true), 10).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn invite_roundtrip_and_tamper() {
+        let id = iroh::SecretKey::generate().public();
+        let token = random_token();
+        let relay: iroh::RelayUrl = "https://euc1-1.relay.n0.iroh.link./".parse().unwrap();
+        let addr = EndpointAddr::from_parts(id, [iroh::TransportAddr::Relay(relay.clone())]);
+        let code = encode_invite(&addr, &token).unwrap();
+        assert!(code.len() < 100, "code too long: {} chars", code.len());
+        let (back, t) = decode_invite(&format!(" {code}\n")).unwrap();
+        assert_eq!(back.id, id);
+        assert_eq!(t, token);
+        assert_eq!(back.relay_urls().next(), Some(&relay));
+
+        let custom: iroh::RelayUrl = "https://relay.example.com:8443/".parse().unwrap();
+        let addr = EndpointAddr::from_parts(id, [iroh::TransportAddr::Relay(custom.clone())]);
+        let (back, _) = decode_invite(&encode_invite(&addr, &token).unwrap()).unwrap();
+        assert_eq!(back.relay_urls().next(), Some(&custom));
+
+        let direct = EndpointAddr::from_parts(
+            id,
+            [iroh::TransportAddr::Ip("10.0.0.5:4000".parse().unwrap()), iroh::TransportAddr::Ip("[::1]:5".parse().unwrap())],
+        );
+        let (back, _) = decode_invite(&encode_invite(&direct, &token).unwrap()).unwrap();
+        assert_eq!(back.ip_addrs().count(), 2);
+
+        assert!(decode_invite(&code[..code.len() - 3]).is_err());
+        assert!(decode_invite("al1abc").is_err());
+        assert!(decode_invite(&format!("{code}AA")).is_err());
     }
 }

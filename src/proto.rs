@@ -20,6 +20,8 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_REASON_BYTES: usize = 2 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 5000;
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_SEARCH_RESULTS: usize = 500;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +103,36 @@ pub enum Req {
         path: String,
         len: u64,
     },
+    /// Pushes a file to the peer's inbox (two-phase like Write).
+    SendFile {
+        id: String,
+        name: String,
+        len: u64,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    /// Searches file names and text contents inside a share.
+    Search {
+        share: String,
+        #[serde(default)]
+        path: String,
+        query: String,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        max_results: usize,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Match {
+    pub path: String,
+    /// 0 for a file-name match.
+    pub line: u64,
+    pub text: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -159,6 +191,11 @@ pub enum Resp {
     },
     Pending {
         request_id: String,
+    },
+    Matches {
+        matches: Vec<Match>,
+        truncated: bool,
+        files_scanned: u64,
     },
     AlreadyGranted {
         grant: GrantInfo,

@@ -9,7 +9,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN="$ROOT/target/release/agentlink"
 T=${AGENTLINK_TEST_DIR:-/tmp/agentlink-xvm}
 C=agentlink-xvm
-export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1 AGENTLINK_HOME="$T/unused-default-home"
+export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1 AGENTLINK_NO_AUTOSETUP=1 AGENTLINK_NO_AUTOSTART=1 AGENTLINK_HOME="$T/unused-default-home"
 PASS=0; FAIL=0
 ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
@@ -27,13 +27,16 @@ docker run --rm -v "$ROOT":/src:ro -v agentlink-target:/target -v agentlink-carg
     -w /src -e CARGO_TARGET_DIR=/target rust:latest cargo build --release --bins --examples -q || { echo "linux build failed"; exit 2; }
 cleanup
 rm -rf "$T" && mkdir -p "$T/out" && echo "hello from mac" >"$T/out/mac.md"
-docker run -d --name "$C" -v agentlink-target:/target:ro -e AGENTLINK_HOME=/state -e AGENTLINK_NO_NOTIFY=1 rust:latest sleep infinity >/dev/null
+docker run -d --name "$C" -v agentlink-target:/target:ro -e AGENTLINK_HOME=/state -e AGENTLINK_NO_NOTIFY=1 -e AGENTLINK_NO_AUTOSETUP=1 -e AGENTLINK_NO_AUTOSTART=1 rust:latest sleep infinity >/dev/null
 docker exec "$C" sh -c 'mkdir -p /work/data && echo "hello from linux" > /work/data/linux.md && head -c 33554432 /dev/urandom > /work/data/blob.bin'
 L init --name linux-box >/dev/null && L start >/dev/null
 M init --name mac-box >/dev/null && M start >/dev/null
-for _ in $(seq 1 40); do L --json status | js "d['online']" | grep -q True && M --json status | js "d['online']" | grep -q True && break; sleep 0.5; done
+for _ in $(seq 1 40); do
+    grep -q True <<<"$(L --json status | js "d['online']")" && grep -q True <<<"$(M --json status | js "d['online']")" && break
+    sleep 0.5
+done
 
-L share add /work/data --name data --listed >/dev/null
+L share /work/data --name data --listed --no-invite >/dev/null
 CODE=$(L --json invite --share data | js "d['code']")
 expect_out "mac joins linux (through NAT)" "Paired with 'linux'" M join "$CODE" --as linux
 expect_out "mac -> linux ping" "is online" M ping linux
@@ -42,10 +45,10 @@ expect_out "mac reads linux file" "hello from linux" M cat linux data linux.md
 S=$(python3 -c 'import time;print(time.time())')
 M fetch linux data blob.bin -o "$T/blob.bin" >/dev/null
 E=$(python3 -c 'import time;print(time.time())')
-[ "$(shasum -a 256 "$T/blob.bin" | cut -d' ' -f1)" = "$(docker exec "$C" sha256sum /work/data/blob.bin | cut -d' ' -f1)" ] \
+[ "$(python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$T/blob.bin")" = "$(docker exec "$C" sha256sum /work/data/blob.bin | cut -d' ' -f1)" ] \
     && ok "32 MiB transfer intact ($(python3 -c "print(round(32/($E-$S),1))") MiB/s)" || bad "transfer corrupted"
 expect_out "write refused before approval" "read-only" M put linux data "$T/out/mac.md" up/mac.md
-M request linux data --mode write --reason "upload" >/dev/null
+M request linux data --write --reason "upload" >/dev/null
 RID=$(L --json requests | js "d['incoming'][0]['id']")
 expect_out "linux owner approves" "Approved" L approve "$RID"
 sleep 1
@@ -54,10 +57,18 @@ expect_out "mac writes to linux" "Wrote" M put linux data "$T/out/mac.md" up/mac
 [ "$(docker exec "$C" cat /work/data/up/mac.md)" = "hello from mac" ] && ok "file landed on linux" || bad "file missing on linux"
 expect_out "message mac -> linux" "Delivered" M send linux "hi linux"
 expect_out "linux receives" "hi linux" L inbox
-M share add "$T/out" --name out >/dev/null
+M share "$T/out" --name out --no-invite >/dev/null
 M grant linux out >/dev/null
 sleep 1
 expect_out "linux reads mac share" "hello from mac" L cat mac-box out mac.md
+docker exec "$C" sh -c 'printf "# Linux handoff\nbuild cache lives in /var/cache/x\n" > /work/handoff.md'
+expect_out "linux sends a handoff file to mac" "Sent handoff.md" L send-file mac-box /work/handoff.md --note "context"
+FID=$(M --json inbox --peek | js "[m['id'] for m in d if m['kind']=='file'][-1]")
+expect_out "mac saves it" "Saved" M save "$FID" -o "$T"
+grep -q "build cache" "$T/handoff.md" && ok "handoff content intact across machines" || bad "handoff content"
+expect_out "mac searches linux share" "linux.md:1: hello from linux" M search linux data "hello from"
+(sleep 2; L send mac-box "answer from linux" >/dev/null) &
+expect_out "mac waits for linux's reply" "answer from linux" M inbox --wait 30 --from linux
 MACID=$(M --json status | js "d['id']")
 RELAY=$(M --json status | js "d['relay']")
 docker exec "$C" /target/release/examples/adversary stranger "{\"id\":\"$MACID\",\"addrs\":[{\"Relay\":\"$RELAY\"}]}" >"$T/stranger.log" 2>&1 \

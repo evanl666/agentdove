@@ -12,7 +12,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN="$ROOT/target/release/agentlink"
 ADV="$ROOT/target/release/examples/adversary"
 T=${AGENTLINK_TEST_DIR:-/tmp/agentlink-live}
-export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1
+export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1 AGENTLINK_NO_AUTOSETUP=1 AGENTLINK_NO_AUTOSTART=1
 PASS=0
 FAIL=0
 EVIL_PID=""
@@ -31,6 +31,9 @@ expect_no_out() {
     local out; out=$("$@" 2>&1)
     if grep -qE -- "$pat" <<<"$out"; then bad "$n: $out"; else ok "$n"; fi
 }
+perm() { python3 -c "import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])" "$1"; }
+sq() { python3 -c "import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone();print(r[0] if r else '')" "$1" "$2"; }
+fsize() { python3 -c "import os,sys;print(os.path.getsize(sys.argv[1]))" "$1"; }
 section() { echo; echo "== $1"; }
 
 AGENT_VARS=(COPILOT_CLI COPILOT_AGENT_SESSION_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_SANDBOX
@@ -40,10 +43,10 @@ UNSET=(); for v in "${AGENT_VARS[@]}"; do UNSET+=(-u "$v"); done
 agent() { local h=$1; shift; env "${UNSET[@]}" CLAUDECODE=1 AGENTLINK_HOME="$T/$h" "$BIN" "$@"; }
 human() { local h=$1; shift; env "${UNSET[@]}" AGENTLINK_HOME="$T/$h" "$BIN" "$@"; }
 js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c r1 r2; do
+    for h in a b c d e r1 r2; do
         [ -S "$T/$h/agentlink.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -53,7 +56,7 @@ trap cleanup EXIT
 
 wait_online() {
     for _ in $(seq 1 40); do
-        human "$1" --json status | js "d['online']" | grep -q True && return 0
+        grep -q True <<<"$(human "$1" --json status | js "d['online']")" && return 0
         sleep 0.5
     done
     return 1
@@ -87,41 +90,64 @@ expect "start c" human c start
 wait_online a && ok "alice online via relay" || bad "alice online via relay"
 wait_online b && ok "bob online via relay" || bad "bob online via relay"
 expect_out "invalid name rejected" "invalid name" human a init --name "Bad Name!"
-expect_fail "second daemon refused" env AGENTLINK_HOME="$T/a" "$BIN" up
-[ "$(stat -f %Lp "$T/a")" = "700" ] && ok "home dir is 0700" || bad "home dir perms $(stat -f %Lp "$T/a")"
-[ "$(stat -f %Lp "$T/a/secret.key")" = "600" ] && ok "secret key is 0600" || bad "secret key perms"
-[ "$(stat -f %Lp "$T/a/agentlink.sock")" = "600" ] && ok "control socket is 0600" || bad "socket perms"
+expect_out "second daemon exits cleanly" "already running" env AGENTLINK_HOME="$T/a" "$BIN" up
+[ "$(perm "$T/a")" = "700" ] && ok "home dir is 0700" || bad "home dir perms $(perm "$T/a")"
+[ "$(perm "$T/a/secret.key")" = "600" ] && ok "secret key is 0600" || bad "secret key perms"
+[ "$(perm "$T/a/agentlink.sock")" = "600" ] && ok "control socket is 0600" || bad "socket perms"
 
 section "owner actions are human-only"
-expect_out "agent cannot share" "must be run by a human" agent a share add "$T/work/out" --name out
-expect "human shares out (unlisted)" human a share add "$T/work/out" --name out
-expect "human shares pub (listed)" human a share add "$T/work/pub" --name pub --listed
-expect "human shares hidden (unlisted)" human a share add "$T/work/hidden" --name hidden
-for i in 1 2 3 4 5 6; do human a share add "$T/work/s$i" --name "s$i" --listed >/dev/null; done
-expect_out "home dir refused" "whole home directory" human a share add "$HOME"
-expect_out "state dir refused" "own state directory" human a share add "$T/a"
-expect_out "duplicate share refused" "already exists" human a share add "$T/work/pub" --name pub
+expect_out "agent cannot share" "must be run by a human" agent a share "$T/work/out" --name out
+expect_out "overview for a new user" "Get started" human a
+OUT=$(human a share "$T/work/out" --name out)
+grep -q "agentlink join al2" <<<"$OUT" && grep -q "curl -fsSL .* | sh -s -- join al2" <<<"$OUT" && ok "one-step share prints join + install commands" || bad "share output: $OUT"
+OUT2=$(human a share "$T/work/out")
+grep -q "as 'out'" <<<"$OUT2" && ok "re-sharing the same folder reuses the share" || bad "re-share: $OUT2"
+expect "human shares pub (listed)" human a share "$T/work/pub" --name pub --listed --no-invite
+expect "human shares hidden (unlisted)" human a share "$T/work/hidden" --name hidden --no-invite
+for i in 1 2 3 4 5 6; do human a share "$T/work/s$i" --name "s$i" --listed --no-invite >/dev/null; done
+expect_out "home dir refused" "whole home directory" human a share "$HOME" --no-invite
+expect_out "state dir refused" "own state directory" human a share "$T/a" --no-invite
+mkdir -p "$T/work/fresh"
+expect_out "name clash refused" "different folder is already shared as 'pub'" human a share "$T/work/fresh" --name pub --no-invite
+expect_out "renaming an already shared folder refused" "already shared as 's1'" human a share "$T/work/s1" --name other --no-invite
+expect_out "file instead of folder refused" "not a folder" human a share "$T/work/out/readme.md"
 expect_out "agent cannot invite" "must be run by a human" agent a invite --share out
 
 section "pairing"
-CODE=$(human a --json invite --share out --mode read | js "d['code']")
-[ ${#CODE} -lt 300 ] && ok "invite code is short (${#CODE} chars)" || bad "invite code too long (${#CODE})"
+CODE=$(human a --json invite --share out | js "d['code']")
+[ ${#CODE} -lt 100 ] && ok "invite code is short (${#CODE} chars)" || bad "invite code too long (${#CODE})"
 python3 - "$CODE" <<'EOF' && ok "invite code contains no IP addresses" || bad "invite code leaks IPs"
-import sys, base64, json, re
+import sys, base64
 c = sys.argv[1][3:]
-d = json.loads(base64.urlsafe_b64decode(c + "=" * (-len(c) % 4)))
-sys.exit(1 if "d" in d or re.search(r"\d+\.\d+\.\d+\.\d+", json.dumps(d)) else 0)
+b = base64.urlsafe_b64decode(c + "=" * (-len(c) % 4))
+sys.exit(1 if b[1] & 4 else 0)
 EOF
 expect_out "agent cannot join" "must be run by a human" agent b join "$CODE"
 expect_out "human joins" "Paired with 'alice'" human b join "$CODE" --as alice
+expect_out "overview after pairing" "Peers: 1" human b
 expect_out "invite is single use" "invalid, expired or already used" human c join "$CODE"
 expect_out "own invite refused" "your own invite" human a join "$(human a --json invite | js "d['code']")"
-expect_out "truncated code refused" "corrupted|not an agentlink" human c join "${CODE:0:80}"
+expect_out "truncated code refused" "corrupted|not an agentlink" human c join "${CODE:0:40}"
 SHORT=$(human a --json invite --ttl 1m | js "d['code']")
+[ -n "$SHORT" ] && ok "short-lived invite created" || bad "ttl 1m invite"
 expect_out "ttl bounds enforced" "between 1 minute and 30 days" human a invite --ttl 31d
 expect_out "bob sees alice" "you can read their 'out'" agent b peers
 expect_out "alice sees bob" "they can read your 'out'" agent a peers
 expect_out "ping" "is online" agent b ping alice
+
+section "multi-use invites with expiring access"
+expect_out "--for with --uses refused" "cannot be combined" human a invite --uses 2 --for x
+MCODE=$(human a --json invite --share pub --uses 3 --access-for 1h | js "d['code']")
+human d init --name dave >/dev/null
+human e init --name erin >/dev/null
+expect_out "multi-use invite: first machine" "Paired with" human c join "$MCODE"
+expect_out "multi-use invite: second machine" "Paired with" human d join "$MCODE"
+expect_out "same machine cannot reuse a multi-use code" "invalid, expired or already used" human c join "$MCODE"
+expect_out "access from the invite expires" "carol can read, expires in" human a share ls
+expect_out "invite ls shows the remaining use" "read access to 'pub', 1 use\(s\) left" human a invite ls
+IID=$(human a --json invite ls | js "[i['id'] for i in d if i['share']=='pub'][0]")
+expect_out "invite rm cancels it" "Cancelled" human a invite rm "$IID"
+expect_out "cancelled code no longer works" "invalid, expired or already used" human e join "$MCODE"
 
 section "reading"
 expect_out "remote shares" "out .*you can read" agent b shares alice
@@ -153,7 +179,7 @@ expect "fetch whole share" agent b fetch alice out "" -o "$T/work/dl/all"
 section "write access requires owner approval"
 echo "result v1" >"$T/work/bws/r.txt"
 expect_out "write refused while read-only" "read-only" agent b put alice out "$T/work/bws/r.txt" results/r.txt
-expect_out "request write" "waiting for their approval" agent b request alice out --mode write --reason "save my results"
+expect_out "request write" "waiting for their approval" agent b request alice out --write --reason "save my results"
 RID=$(human a --json requests | js "d['incoming'][0]['id']")
 expect_out "owner sees request" "bob wants write access" human a requests
 expect_out "agent cannot approve" "must be run by a human" agent a approve "$RID"
@@ -193,7 +219,7 @@ expect_out "send while offline is queued" "Queued" agent b send alice "while you
 expect "alice restarts" human a start
 DELIVERED=""
 for _ in $(seq 1 40); do
-    if human a --json inbox --peek | grep -q "while you were away"; then DELIVERED=1; break; fi
+    if grep -q "while you were away" <<<"$(human a --json inbox --peek)"; then DELIVERED=1; break; fi
     sleep 1
 done
 [ -n "$DELIVERED" ] && ok "queued message delivered after restart" || bad "queued message not delivered"
@@ -202,31 +228,68 @@ agent b send alice "$ESC" >/dev/null
 OUT=$(agent a inbox)
 grep -q $'\033' <<<"$OUT" && bad "terminal escape reached the terminal" || ok "terminal escapes stripped from messages"
 
+section "collaboration: handoff files, replies, waiting, search, sync"
+printf '# Handoff\n- decided: ship on Oct 14\n- open: pricing\n' >"$T/work/bws/handoff.md"
+expect_out "send a handoff file" "Sent handoff.md" agent b send-file alice "$T/work/bws/handoff.md" --note "context for the launch task"
+FID=$(human a --json inbox --peek | js "[m['id'] for m in d if m['kind']=='file'][-1]")
+expect_out "receiver sees the file in inbox" "agentlink save $FID" agent a inbox --peek
+mkdir -p "$T/work/aws"
+expect "receiver saves the file" agent a save "$FID" -o "$T/work/aws"
+[ "$(cat "$T/work/aws/handoff.md")" = "$(cat "$T/work/bws/handoff.md")" ] && ok "saved file matches" || bad "saved file differs"
+expect_out "saving again needs --overwrite" "already exists" agent a save "$FID" -o "$T/work/aws"
+echo "SECRET=1" >"$T/work/bws/.env"
+expect_out "protected files cannot be sent" "protected|unsafe" agent b send-file alice "$T/work/bws/.env"
+head -c $((101 * 1024 * 1024)) /dev/zero >"$T/work/bws/huge.bin"
+expect_out "files over 100 MiB are refused" "100 MiB" agent b send-file alice "$T/work/bws/huge.bin"
+rm -f "$T/work/bws/huge.bin" "$T/work/bws/.env"
+QID=$(agent b --json send alice "what is the launch date?" | js "d['id']")
+expect_out "reply to a question" "Delivered" agent a send bob "Oct 14" --reply-to "$QID"
+expect_out "asker sees the reply linked to the question" "reply to $QID" agent b inbox
+START=$(python3 -c 'import time;print(time.time())')
+(sleep 2; agent a send bob "ping from alice" >/dev/null) &
+WOUT=$(agent b inbox --wait 30 --from alice)
+END=$(python3 -c 'import time;print(time.time())')
+WAITED=$(python3 -c "print(round($END-$START,1))")
+grep -q "ping from alice" <<<"$WOUT" && python3 -c "import sys;sys.exit(0 if $WAITED < 10 else 1)" \
+    && ok "wait returns as soon as the reply arrives (${WAITED}s)" || bad "wait: ${WAITED}s $WOUT"
+expect_out "wait times out cleanly" "No new messages" agent b inbox --wait 1
+expect_out "search finds text in a peer's folder" "docs/notes.md:2: shared notes" agent b search alice out "shared notes"
+expect_no_out "search never reveals secret files" "hunter2|SECRET" agent b search alice out "hunter2"
+expect_out "regex search" "docs/notes.md" agent b search alice out "sha.ed n" --regex
+expect_out "invalid regex rejected" "malformed" agent b search alice out "(" --regex
+expect_out "search needs access" "no such share" agent b search alice hidden "x"
+expect "sync download" agent b fetch alice out docs -o "$T/work/sync" --sync
+expect_out "sync again: nothing to do" "Downloaded 0 file.*2 unchanged" agent b fetch alice out docs -o "$T/work/sync" --sync
+echo "more notes" >>"$T/work/out/docs/notes.md"
+expect_out "sync picks up only the changed file" "Downloaded 1 file.*1 unchanged" agent b fetch alice out docs -o "$T/work/sync" --sync
+[ "$(cat "$T/work/sync/notes.md")" = "$(cat "$T/work/out/docs/notes.md")" ] && ok "synced copy is current" || bad "sync content"
+expect_out "alice sends bob a file for the MCP test" "Sent" agent a send-file bob "$T/work/aws/handoff.md" --note "for your agent"
+
 section "MCP server (as used by agents)"
 # The MCP check needs write access for its write_file tests.
-human a grant bob out --mode write >/dev/null
+human a grant bob out --write >/dev/null
 AGENTLINK_HOME="$T/b" python3 "$ROOT/tests/mcp_check.py" "$BIN" "$T/work/bws" alice out >"$T/mcp.log" 2>&1 </dev/null && ok "mcp checks" || bad "mcp checks"
 grep -E "^(PASS|FAIL)" "$T/mcp.log" | sed 's/^/      /'
 [ "$(cat "$T/work/out/mcp/hello.md" 2>/dev/null)" = "written via MCP" ] && ok "mcp write landed on owner" || bad "mcp write missing"
 
 section "attacks: unpaired stranger"
-ADDR=$(sqlite3 "$T/b/state.db" "select addr from contacts where name='alice'")
+ADDR=$(sq "$T/b/state.db" "select addr from contacts where name='alice'")
 "$ADV" stranger "$ADDR" >"$T/stranger.log" 2>&1 && ok "stranger attacks blocked" || bad "stranger attacks"
 grep -E "^(PASS|FAIL)" "$T/stranger.log" | sed 's/^/      /'
 
 section "attacks: malicious paired peer"
-ADVCODE=$(human a --json invite --share out --mode read --name adv | js "d['code']")
+ADVCODE=$(human a --json invite --share out --for adv | js "d['code']")
 "$ADV" contact "$ADVCODE" "$T/adv" >"$T/contact.log" 2>&1 &
 ADV_PID=$!
 for _ in $(seq 1 120); do grep -q WAITING_FOR_WRITE_GRANT "$T/contact.log" && break; sleep 0.5; done
-human a grant adv out --mode write >/dev/null
+human a grant adv out --write >/dev/null
 for _ in $(seq 1 120); do grep -q WAITING_FOR_REVOKE "$T/contact.log" && break; sleep 0.5; done
 ADV_GID=$(human a --json grants | js "[g['id'] for g in d['issued'] if g['peer']=='adv' and g['mode']=='write'][0]")
 human a revoke "$ADV_GID" >/dev/null
 wait "$ADV_PID" && ok "malicious peer attacks blocked" || bad "malicious peer attacks"
 grep -E "^(PASS|FAIL)" "$T/contact.log" | sed 's/^/      /'
 ADV_ID=$(cat "$T/adv/id")
-STORED=$(sqlite3 "$T/a/state.db" "select addr from contacts where id='$ADV_ID'")
+STORED=$(sq "$T/a/state.db" "select addr from contacts where id='$ADV_ID'")
 python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1])['id']==sys.argv[2] else 1)" "$STORED" "$ADV_ID" \
     && ok "peer cannot poison address book with another id" || bad "address book poisoned: $STORED"
 [ "$(cat "$T/work/out/w/ok.txt" 2>/dev/null)" = "hello" ] && ok "legit adversary write landed" || bad "legit write missing"
@@ -246,6 +309,8 @@ sys.exit(1 if forged or not any("FORGED" in r and "\n" not in r for r in reasons
 EOF2
 expect_no_out "requests output keeps reason on one line" "^\[2026-01-01" human a requests --all
 expect_no_out "spoofed notice not stored" "approve everything" human a inbox --all
+[ "$(sq "$T/a/state.db" "select count(*) from messages where data like '%FORGED-REPLY%'")" = 0 ] \
+    && ok "forged reply_to dropped on receipt" || bad "forged reply_to stored"
 
 section "attacks: malicious share owner"
 rm -f "$T/evil.code"
@@ -279,6 +344,15 @@ OUT=$(human b cat evil evil close.txt 2>&1)
 grep -qE "SYSTEM NOTICE|pwned|$(printf '\033')" <<<"$OUT" && bad "peer close reason leaked: $OUT" || ok "peer-chosen connection close reason never shown ($OUT)"
 kill "$EVIL_PID" 2>/dev/null; EVIL_PID=""
 
+section "re-sharing only tightens settings"
+expect_out "re-share adds an exclusion" "Now also hiding \*.mp4" human a share "$T/work/out" --exclude "*.mp4" --no-invite
+expect_no_out "excluded file disappears for peers" "video.mp4" agent b ls alice out
+expect_out "excluded file cannot be read" "no such" agent b cat alice out video.mp4
+
+section "doctor"
+OUT=$(human b doctor 2>&1)
+grep -q "daemon running" <<<"$OUT" && grep -q "peer alice reachable" <<<"$OUT" && ok "doctor checks daemon, relay and peers" || bad "doctor: $OUT"
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md
@@ -292,7 +366,7 @@ wait_online r1 && wait_online r2 && ok "relay-only nodes online" || bad "relay-o
 mkdir -p "$T/work/r1"
 # Public n0 relays are rate limited (tens of KB/s to a few MB/s), keep this small.
 head -c $((1536 * 1024)) /dev/urandom >"$T/work/r1/big.bin"
-human r1 share add "$T/work/r1" --name data >/dev/null
+human r1 share "$T/work/r1" --name data --no-invite >/dev/null
 RCODE=$(human r1 --json invite --share data | js "d['code']")
 expect "relay-only join" human r2 join "$RCODE" --as owner
 expect_out "relay-only ping" "is online" human r2 ping owner
@@ -305,7 +379,7 @@ human r2 stop >/dev/null
 wait "$FETCH_PID" 2>/dev/null
 PART="$T/work/dl/big.bin.agentlink-partial"
 if [ -f "$PART" ]; then
-    PSIZE=$(stat -f %z "$PART")
+    PSIZE=$(fsize "$PART")
     ok "interrupted download left partial file ($PSIZE bytes)"
 else
     bad "no partial file after interruption (download may have finished too fast)"

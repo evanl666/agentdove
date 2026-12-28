@@ -2,6 +2,7 @@
 //! access folders their owners chose to share, with owner-approved access.
 
 pub mod api;
+pub mod autostart;
 pub mod config;
 pub mod daemon;
 pub mod ipc;

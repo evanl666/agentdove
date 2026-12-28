@@ -6,6 +6,9 @@ use serde::Serialize;
 
 use crate::proto::Mode;
 
+/// Bump when the on-disk schema changes and add a migration in Store::open.
+pub const SCHEMA_VERSION: i64 = 3;
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -81,6 +84,8 @@ pub struct InviteRow {
     pub share: Option<String>,
     pub mode: Option<Mode>,
     pub label: Option<String>,
+    /// Seconds the granted access lasts after redemption (None = until revoked).
+    pub grant_ttl: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,6 +158,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS invites(
                 token_hash TEXT PRIMARY KEY, share TEXT, mode TEXT, expires_at INTEGER NOT NULL,
                 uses_left INTEGER NOT NULL, label TEXT, created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS invite_uses(
+                token_hash TEXT NOT NULL, peer TEXT NOT NULL, at INTEGER NOT NULL,
+                PRIMARY KEY(token_hash, peer));
             CREATE TABLE IF NOT EXISTS requests(
                 id TEXT PRIMARY KEY, direction TEXT NOT NULL, peer TEXT NOT NULL, share TEXT NOT NULL,
                 mode TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, remote_id TEXT,
@@ -168,6 +176,26 @@ impl Store {
                 op TEXT NOT NULL, share TEXT, path TEXT, ok INTEGER NOT NULL, detail TEXT);
             "#,
         )?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "{} was created by a newer agentlink (schema {version}); please upgrade agentlink",
+                path.display()
+            );
+        }
+        if version < SCHEMA_VERSION {
+            let has_col = |table: &str, col: &str| -> rusqlite::Result<bool> {
+                let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names: Vec<String> = st.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
+                Ok(names.iter().any(|n| n == col))
+            };
+            // v3: invite_uses (created above with IF NOT EXISTS).
+            // v2: multi-use invites with a lifetime for the access they grant.
+            if !has_col("invites", "grant_ttl")? {
+                conn.execute("ALTER TABLE invites ADD COLUMN grant_ttl INTEGER", [])?;
+            }
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         conn.execute(
             "DELETE FROM audit WHERE seq <= (SELECT MAX(seq) FROM audit) - 100000",
             [],
@@ -456,6 +484,7 @@ impl Store {
 
     // ---- invites ----
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_invite(
         &self,
         token: &str,
@@ -463,30 +492,43 @@ impl Store {
         mode: Option<Mode>,
         expires_at: i64,
         label: Option<&str>,
+        uses: u32,
+        grant_ttl: Option<i64>,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO invites(token_hash,share,mode,expires_at,uses_left,label,created_at)
-             VALUES(?1,?2,?3,?4,1,?5,?6)",
+            "INSERT INTO invites(token_hash,share,mode,expires_at,uses_left,label,created_at,grant_ttl)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 token_hash(token),
                 share,
                 mode.map(|m| m.as_str()),
                 expires_at,
+                uses.max(1),
                 label,
-                now()
+                now(),
+                grant_ttl
             ],
         )?;
         Ok(())
     }
 
-    /// Atomically consumes a single-use invite. Returns None if the token is
-    /// unknown, used or expired.
-    pub fn redeem_invite(&self, token: &str) -> Result<Option<InviteRow>> {
+    /// Atomically consumes one use of an invite for `peer`. Returns None if the
+    /// token is unknown, used up, expired, or was already used by this peer
+    /// (so a revoked or removed peer cannot redeem a multi-use code again).
+    pub fn redeem_invite(&self, token: &str, peer: &str) -> Result<Option<InviteRow>> {
         let h = token_hash(token);
         let tx = self.conn.unchecked_transaction()?;
+        let used_before: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invite_uses WHERE token_hash=?1 AND peer=?2",
+            [&h, peer],
+            |r| r.get(0),
+        )?;
+        if used_before > 0 {
+            return Ok(None);
+        }
         let row = tx
             .query_row(
-                "SELECT share,mode,expires_at,label FROM invites
+                "SELECT share,mode,expires_at,label,grant_ttl FROM invites
                  WHERE token_hash=?1 AND uses_left > 0 AND expires_at > ?2",
                 params![h, now()],
                 |r| {
@@ -495,6 +537,7 @@ impl Store {
                         share: r.get(0)?,
                         mode: mode.map(mode_of),
                         label: r.get(3)?,
+                        grant_ttl: r.get(4)?,
                     })
                 },
             )
@@ -504,9 +547,55 @@ impl Store {
                 "UPDATE invites SET uses_left = uses_left - 1 WHERE token_hash=?1",
                 [&h],
             )?;
+            tx.execute(
+                "INSERT INTO invite_uses(token_hash, peer, at) VALUES(?1, ?2, ?3)",
+                params![h, peer, now()],
+            )?;
         }
         tx.commit()?;
         Ok(row)
+    }
+
+    /// Outstanding invites (id = first 10 hex chars of the token hash).
+    pub fn invites(&self) -> Result<Vec<serde_json::Value>> {
+        let mut st = self.conn.prepare(
+            "SELECT token_hash,share,mode,expires_at,uses_left,label,grant_ttl,created_at FROM invites
+             WHERE uses_left > 0 AND expires_at > ?1 ORDER BY created_at",
+        )?;
+        let rows = st.query_map([now()], |r| {
+            let h: String = r.get(0)?;
+            Ok(serde_json::json!({
+                "id": &h[..10], "share": r.get::<_, Option<String>>(1)?,
+                "mode": r.get::<_, Option<String>>(2)?, "expires_at": r.get::<_, i64>(3)?,
+                "uses_left": r.get::<_, i64>(4)?, "for": r.get::<_, Option<String>>(5)?,
+                "access_seconds": r.get::<_, Option<i64>>(6)?, "created_at": r.get::<_, i64>(7)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cancels an outstanding invite by id prefix. Returns how many matched.
+    pub fn remove_invite(&self, id: &str) -> Result<usize> {
+        if id.len() < 4 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid invite id {id:?} (see `agentlink invite ls`)");
+        }
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM invites WHERE token_hash LIKE ?1 || '%'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if n > 1 {
+            anyhow::bail!("invite id {id:?} is ambiguous; use more characters");
+        }
+        Ok(self.conn.execute("DELETE FROM invites WHERE token_hash LIKE ?1 || '%'", [id])?)
+    }
+
+    pub fn update_share(&self, name: &str, excludes: &[String], listed: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shares SET excludes=?2, listed=?3 WHERE name=?1",
+            params![name, serde_json::to_string(excludes)?, listed],
+        )?;
+        Ok(())
     }
 
     pub fn purge_invites(&self) -> Result<()> {
@@ -650,14 +739,25 @@ impl Store {
 
     /// Incoming messages, oldest first. Marks returned messages as read when asked.
     pub fn inbox(&self, include_read: bool, limit: usize, mark_read: bool) -> Result<Vec<MessageRow>> {
+        self.inbox_from(None, include_read, limit, mark_read)
+    }
+
+    pub fn inbox_from(
+        &self,
+        peer: Option<&str>,
+        include_read: bool,
+        limit: usize,
+        mark_read: bool,
+    ) -> Result<Vec<MessageRow>> {
         let tx = self.conn.unchecked_transaction()?;
         let rows: Vec<(i64, MessageRow)> = {
             let mut st = tx.prepare(&format!(
                 "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
+                 AND (?3 IS NULL OR (peer=?3 AND kind != 'notice'))
                  ORDER BY seq DESC LIMIT ?2",
                 Self::MSG_COLS
             ))?;
-            let rows = st.query_map(params![include_read, limit as i64], |r| {
+            let rows = st.query_map(params![include_read, limit as i64, peer], |r| {
                 let seq: i64 = r.get(0)?;
                 let data: Option<String> = r.get(6)?;
                 Ok((
@@ -688,6 +788,48 @@ impl Store {
         Ok(out)
     }
 
+    /// An incoming message by id (ids are unique per sender; newest wins).
+    pub fn incoming_message(&self, id: &str) -> Result<Option<MessageRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM messages WHERE direction='in' AND id=?1 ORDER BY seq DESC LIMIT 1",
+                    Self::MSG_COLS
+                ),
+                [id],
+                Self::message_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn incoming_id_count(&self, id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(DISTINCT peer) FROM messages WHERE direction='in' AND id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn has_message(&self, direction: &str, peer: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE direction=?1 AND peer=?2 AND id=?3",
+            [direction, peer, id],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    /// Unread messages, optionally only those sent by one peer (then local
+    /// notices about that peer are not counted).
+    pub fn unread_matching(&self, peer: Option<&str>) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0
+             AND (?1 IS NULL OR (peer=?1 AND kind != 'notice'))",
+            [peer],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn unread_count(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0",
@@ -711,6 +853,14 @@ impl Store {
         ))?;
         let rows = st.query_map([], Self::message_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_read(&self, peer: &str, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET read=1 WHERE direction='in' AND peer=?1 AND id=?2",
+            [peer, id],
+        )?;
+        Ok(())
     }
 
     pub fn mark_delivered(&self, peer: &str, id: &str) -> Result<()> {
@@ -771,16 +921,47 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v1_database() {
+        let p = std::env::temp_dir().join(format!("agentlink-mig-{}.db", new_id()));
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(
+                "CREATE TABLE invites(token_hash TEXT PRIMARY KEY, share TEXT, mode TEXT,
+                 expires_at INTEGER NOT NULL, uses_left INTEGER NOT NULL, label TEXT,
+                 created_at INTEGER NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&p).unwrap();
+        s.add_invite("t", None, None, now() + 60, None, 3, Some(60)).unwrap();
+        assert_eq!(s.redeem_invite("t", "p").unwrap().unwrap().grant_ttl, Some(60));
+        drop(s);
+        {
+            let c = Connection::open(&p).unwrap();
+            c.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let err = Store::open(&p).err().unwrap().to_string();
+        assert!(err.contains("newer agentlink"), "{err}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn invite_is_single_use_and_expires() {
         let s = mem();
-        s.add_invite("tok", Some("docs"), Some(Mode::Read), now() + 60, None)
+        s.add_invite("tok", Some("docs"), Some(Mode::Read), now() + 60, None, 1, None)
             .unwrap();
-        assert!(s.redeem_invite("wrong").unwrap().is_none());
-        let inv = s.redeem_invite("tok").unwrap().unwrap();
+        assert!(s.redeem_invite("wrong", "p1").unwrap().is_none());
+        let inv = s.redeem_invite("tok", "p1").unwrap().unwrap();
         assert_eq!(inv.share.as_deref(), Some("docs"));
-        assert!(s.redeem_invite("tok").unwrap().is_none(), "reused");
-        s.add_invite("old", None, None, now() - 1, None).unwrap();
-        assert!(s.redeem_invite("old").unwrap().is_none(), "expired");
+        assert!(s.redeem_invite("tok", "p2").unwrap().is_none(), "reused");
+        s.add_invite("old", None, None, now() - 1, None, 1, None).unwrap();
+        s.add_invite("multi", None, None, now() + 60, None, 2, Some(3600)).unwrap();
+        assert_eq!(s.redeem_invite("multi", "p1").unwrap().unwrap().grant_ttl, Some(3600));
+        assert!(s.redeem_invite("multi", "p1").unwrap().is_none(), "same peer cannot redeem twice");
+        assert!(s.redeem_invite("multi", "p2").unwrap().is_some(), "second peer");
+        assert!(s.redeem_invite("multi", "p3").unwrap().is_none(), "uses exhausted");
+        assert!(s.redeem_invite("old", "p1").unwrap().is_none(), "expired");
     }
 
     #[test]

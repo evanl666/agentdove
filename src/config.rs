@@ -67,6 +67,9 @@ pub struct Config {
     /// Overridable with AGENTLINK_RELAYS (comma separated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<String>,
+    /// Set once agentlink has been connected to the local coding agents.
+    #[serde(default)]
+    pub agents_connected: bool,
 }
 
 impl Config {
@@ -92,6 +95,7 @@ pub fn load_config(paths: &Paths) -> Result<Config> {
     let cfg = Config {
         name: default_name(),
         relays: Vec::new(),
+        agents_connected: false,
     };
     save_config(paths, &cfg)?;
     Ok(cfg)

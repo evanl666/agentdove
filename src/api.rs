@@ -67,6 +67,67 @@ pub fn confine_rel(root: &Path, p: &str, for_write: bool) -> Result<(PathBuf, Ve
     Ok((canon_root, comps))
 }
 
+/// Messages as shown to clients. `trusted` is true only for notices our own
+/// node generated; everything else came from a peer.
+pub fn inbox_json(node: &Node, msgs: Vec<crate::store::MessageRow>) -> Value {
+    let out: Vec<Value> = msgs
+        .into_iter()
+        .map(|m| {
+            let mut v = json!({
+                "id": m.id,
+                "from": node.peer_label(&m.peer),
+                "kind": m.kind,
+                "trusted": m.kind == "notice",
+                "body": m.body,
+                "data": m.data,
+                "at": m.created_at,
+                "read": m.read,
+            });
+            if let Some(d) = &m.data {
+                if let Some(r) = d.get("reply_to").and_then(|r| r.as_str()) {
+                    v["reply_to"] = json!(r);
+                }
+                if m.kind == "file" {
+                    v["file"] = d.get("file").cloned().unwrap_or(Value::Null);
+                    v["size"] = d.get("size").cloned().unwrap_or(Value::Null);
+                }
+            }
+            v
+        })
+        .collect();
+    json!(out)
+}
+
+/// Opens a local file to send. Paths from agents (with `confine`) are walked
+/// without following symlinks and may not name protected files.
+fn open_source(source: &str, confine: Option<&str>) -> Result<(fs::File, String)> {
+    match confine {
+        Some(root) => {
+            let (root, comps) = confine_rel(Path::new(root), source, false)?;
+            let (name, parents) = comps
+                .split_last()
+                .ok_or_else(|| anyhow!("a file path is required"))?;
+            let f = Dir::open(&root, false)?
+                .walk(parents, false)?
+                .open_file(name, libc::O_RDONLY, 0)
+                .map_err(|e| anyhow!("cannot read {source:?}: {e}"))?;
+            Ok((f, name.clone()))
+        }
+        None => {
+            let p = absolute(source)?;
+            let f = fs::File::open(&p).map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?;
+            if !f.metadata()?.is_file() {
+                bail!("{} is not a regular file", p.display());
+            }
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| anyhow!("invalid file"))?;
+            Ok((f, name))
+        }
+    }
+}
+
 fn absolute(p: &str) -> Result<PathBuf> {
     let path = PathBuf::from(p);
     if !path.is_absolute() {
@@ -109,6 +170,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 "unread": db.unread_count()?,
                 "home": node.paths.home,
                 "version": env!("CARGO_PKG_VERSION"),
+                "build": crate::ipc::build_id(),
+                "pid": std::process::id(),
             }))
         }
         Ctl::Peers => {
@@ -216,6 +279,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             confine,
             max_bytes,
             overwrite,
+            sync,
         } => {
             let target = match &confine {
                 Some(root) => {
@@ -241,6 +305,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 &path,
                 &target,
                 overwrite,
+                sync,
                 max_bytes.unwrap_or(DEFAULT_FETCH_LIMIT),
             )
             .await
@@ -283,28 +348,89 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             };
             node.remote_write(&peer, &share, &path, src).await
         }
-        Ctl::Send { peer, text } => node.send_text(&peer, &text).await,
+        Ctl::Send { peer, text, reply_to } => node.send_text(&peer, &text, reply_to).await,
+        Ctl::Wait { from, timeout_secs } => {
+            let peer_id = match from {
+                Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
+                None => None,
+            };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.min(600));
+            loop {
+                let notified = node.inbox_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if node.db().unread_matching(peer_id.as_deref())? > 0 {
+                    let msgs = node.db().inbox_from(peer_id.as_deref(), false, 100, true)?;
+                    return Ok(inbox_json(node, msgs));
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    return Ok(json!([]));
+                }
+            }
+        }
+        Ctl::SendFile {
+            peer,
+            source,
+            confine,
+            note,
+            reply_to,
+        } => {
+            let (file, name) = open_source(&source, confine.as_deref())?;
+            node.send_file(&peer, file, &name, &note, reply_to).await
+        }
+        Ctl::SaveFile {
+            id,
+            dest,
+            confine,
+            overwrite,
+        } => {
+            let msg = node
+                .db()
+                .incoming_message(&id)?
+                .filter(|m| m.kind == "file")
+                .ok_or_else(|| anyhow!("no received file with id {id:?} (see inbox)"))?;
+            let fname = msg.data.as_ref().and_then(|d| d["file"].as_str()).unwrap_or("file").to_string();
+            let target = match &confine {
+                Some(root) => {
+                    let dest = dest.unwrap_or_else(|| {
+                        format!("agentlink-received/{}/{fname}", node.peer_label(&msg.peer))
+                    });
+                    let (root, rel) = confine_rel(Path::new(root), &dest, true)?;
+                    FetchTarget { root, follow_root: false, rel }
+                }
+                None => {
+                    let d = absolute(&dest.ok_or_else(|| anyhow!("a destination is required"))?)?;
+                    match (d.parent(), d.file_name()) {
+                        (Some(parent), Some(name)) => FetchTarget {
+                            root: parent.to_path_buf(),
+                            follow_root: true,
+                            rel: vec![name.to_string_lossy().into_owned()],
+                        },
+                        _ => FetchTarget { root: d, follow_root: true, rel: vec![] },
+                    }
+                }
+            };
+            node.save_received(&id, &target, overwrite)
+        }
+        Ctl::Search {
+            peer,
+            share,
+            path,
+            query,
+            regex,
+            case_sensitive,
+            max_results,
+        } => {
+            node.search(&peer, &share, &path, &query, regex, case_sensitive, max_results.unwrap_or(100))
+                .await
+        }
         Ctl::Inbox {
             include_read,
             limit,
             mark_read,
         } => {
             let msgs = node.db().inbox(include_read, limit.clamp(1, 500), mark_read)?;
-            let out: Vec<Value> = msgs
-                .into_iter()
-                .map(|m| {
-                    json!({
-                        "from": node.peer_label(&m.peer),
-                        "kind": m.kind,
-                        "trusted": m.kind == "notice",
-                        "body": m.body,
-                        "data": m.data,
-                        "at": m.created_at,
-                        "read": m.read,
-                    })
-                })
-                .collect();
-            Ok(json!(out))
+            Ok(inbox_json(node, msgs))
         }
         Ctl::RequestAccess {
             peer,
@@ -370,6 +496,32 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             db.audit("local", "share_add", Some(&name), Some(&row.path), true, None);
             Ok(json!(row))
         }
+        Ctl::ShareUpdate {
+            name,
+            add_excludes,
+            listed,
+        } => {
+            build_excludes(&add_excludes)?;
+            let db = node.db();
+            let row = db.share(&name)?.ok_or_else(|| anyhow!("no share named '{name}'"))?;
+            let mut excludes = row.excludes.clone();
+            for e in add_excludes {
+                if !excludes.contains(&e) {
+                    excludes.push(e);
+                }
+            }
+            let listed = row.listed || listed;
+            db.update_share(&name, &excludes, listed)?;
+            db.audit("local", "share_update", Some(&name), None, true, None);
+            Ok(json!({"name": name, "excludes": excludes, "listed": listed}))
+        }
+        Ctl::Invites => Ok(json!(node.db().invites()?)),
+        Ctl::InviteRemove { id } => {
+            if node.db().remove_invite(&id)? == 0 {
+                bail!("no outstanding invite with id {id:?} (see `agentlink invite ls`)");
+            }
+            Ok(json!({"removed": id}))
+        }
         Ctl::ShareRemove { name } => {
             if !node.db().remove_share(&name)? {
                 bail!("no share named '{name}'");
@@ -382,7 +534,9 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             mode,
             ttl_secs,
             label,
-        } => node.create_invite(share, mode, ttl_secs, label).await,
+            uses,
+            grant_secs,
+        } => node.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await,
         Ctl::Join { code, as_name } => node.join(&code, as_name).await,
         Ctl::Decide {
             id,

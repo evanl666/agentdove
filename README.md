@@ -13,46 +13,50 @@ owners chose to share — with access that a human approves.
  └──────────────────────┘                    └──────────────────────┘
 ```
 
-* **Lightweight**: one binary, no account, no server to run. Machines connect
-  directly (NAT hole punching) and fall back to an encrypted relay.
+* **Lightweight**: one binary, one-line install, no account, no server to run.
+  Machines connect directly (NAT hole punching) and fall back to an encrypted relay.
 * **Works with any MCP agent**: Claude Code, Codex, GitHub Copilot CLI, Cursor, …
 * **Owner-controlled**: nothing is visible to anyone until you share a folder and
   grant access. Read-only by default; write access needs your explicit approval.
 
 ## Install
 
+One line, no Rust, no sudo (macOS and Linux):
+
 ```sh
-cargo install --path .          # builds the `agentlink` binary
+curl -fsSL https://github.com/evanl666/agentlink/releases/latest/download/install.sh | sh
 ```
+
+It installs a single binary into `~/.local/bin`, adds it to your PATH, and connects
+agentlink to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
+Cursor, Gemini CLI). You can also simply ask your agent to run that command.
+From source: `cargo install --path .`
 
 ## Quick start
 
-On the machine that has the files (the **owner**):
+On the machine with the files:
 
 ```sh
-agentlink share add ./out                  # share a folder (secrets are always hidden)
-agentlink invite --share out               # prints a single-use code; send it privately
+agentlink share ./my-folder
 ```
 
-On the other machine:
+It prints one line for the other machine, which installs agentlink there if needed
+and pairs in one step:
 
 ```sh
-agentlink join <code>                      # pair; you now have read access to 'out'
-agentlink setup claude                     # or: codex | copilot | json (prints config)
+curl -fsSL …/install.sh | sh -s -- join al2…      # or, if installed: agentlink join al2…
 ```
 
-Now ask your agent things like *"list the files in out on alice-mac and fetch the
-videos"* or *"send alice-mac a message that the report is ready"*.
+That's it. Both machines start agentlink at login, and the agents on both sides can
+now use it. Ask your agent things like *"what did alice share with me?"*, *"search
+alice's notes for the launch date"*, or *"send bob a handoff summary of this task"*.
 
-To get write access, the agent (or you) asks for it:
+Need write access? The agent (or you) asks: `agentlink request alice my-folder --write
+--reason "add results"`. The owner gets a native dialog and a notification (or uses
+`agentlink requests` / `approve <id>` / `deny <id>`).
 
-```sh
-agentlink request alice-mac out --mode write --reason "upload results"
-```
-
-The owner gets a native dialog (macOS) and a notification; they can also run
-`agentlink requests`, `agentlink approve <id> [--read-only] [--expires 2h]` or
-`agentlink deny <id>`. The requester's agent sees the decision in its inbox.
+`agentlink` with no arguments shows where you are and what to do next;
+`agentlink doctor` checks everything and explains how to fix problems.
 
 ## What agents can do (MCP tools)
 
@@ -62,10 +66,12 @@ The owner gets a native dialog (macOS) and a notification; they can also run
 | `ping` | check a peer is online | no |
 | `list_shares` | shares on a peer (and your access), or your own shares | no |
 | `list_files`, `read_file` | browse / read a peer's share; images are returned as images | no |
-| `inbox` | new messages and access decisions | no |
-| `fetch_file` | download a file or folder (resumable) into the agent's working dir | yes |
+| `search_files` | search a peer's share (names + contents) without downloading it | no |
+| `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply | no |
+| `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | yes |
 | `write_file` | write into a peer's share (needs write access) | yes |
-| `send_message` | message a peer's agent/user | yes |
+| `send_message` | message a peer's agent (`reply_to` threads answers) | yes |
+| `send_file`, `save_file` | push a document (e.g. a handoff summary) to a peer's inbox; save one you received | yes |
 | `request_access` | ask an owner for read/write access | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
@@ -75,25 +81,45 @@ Codex runs: `default_tools_approval_mode = "approve"` under `[mcp_servers.agentl
 Agents **cannot** share folders, create invites, join peers, approve requests or
 grant access — those are owner decisions.
 
+## Collaboration patterns
+
+* **Hand off work** — "summarize what you learned (context, decisions, open
+  questions, relevant files) and `send_file` it to bob". Bob's agent sees it in its
+  inbox and `save_file`s it into its workspace.
+* **Ask and wait** — `send_message` a question, then `wait_for_message(from=alice)`;
+  the answer arrives in seconds, linked with `reply_to`.
+* **Shared knowledge base** — share a notes/docs folder; peers' agents
+  `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
+  local copy current.
+* **Team access** — `agentlink share ./kb --uses 5 --access-for 30d` gives a team a
+  single code; `agentlink invite ls` / `invite rm <id>` manage outstanding codes.
+
+## Works with agent orchestrators
+
+`agentlink setup` registers the MCP server at **user scope** for Claude Code, Codex
+and Copilot CLI, so agents launched by orchestrators (Orca, Chief of Staff, …) and
+in any worktree get the tools automatically. For other tools, `agentlink setup json`
+prints a standard `mcpServers` snippet, and every command supports `--json` for
+scripting.
+
 ## Commands
 
 ```
-agentlink init [--name NAME]          identity (stored in ~/.agentlink)
-agentlink start | stop | status       background daemon (auto-started when needed)
-agentlink share add <dir> [--name N] [--listed] [--exclude GLOB]... | share ls | share rm <N>
-agentlink invite [--share N --mode read|write] [--ttl 24h] [--name PEERNAME]
+agentlink                              overview and next steps
+agentlink share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
+agentlink share ls | share rm <name>
 agentlink join <code> [--as NAME]
-agentlink peers [rm <peer> | rename <peer> <new>]
-agentlink requests [--all] | approve <id> | deny <id>
-agentlink grant <peer> <share> [--mode read|write] [--expires 7d] | grants | revoke <grant-id>
-agentlink shares <peer> | ls <peer> <share> [path] [-r] | cat ... | fetch ... [-o dest] [--overwrite] | put ...
-agentlink send <peer> <text> | inbox [--all]
-agentlink log [-n 50]                 audit log of what peers did on this machine
-agentlink setup claude|codex|copilot|json [--dry-run]
+agentlink invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
+agentlink peers [rm <peer> | rename <peer> <new>]      agentlink ping <peer>
+agentlink requests | approve <id> [--read-only] [--expires 2h] | deny <id>
+agentlink grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant-id>
+agentlink shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
+agentlink fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
+agentlink send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
+agentlink inbox [--all] [--wait [SECS]] [--from PEER]
+agentlink setup [claude|codex|copilot|cursor|gemini|json] [--remove]
+agentlink autostart [on|off]   agentlink doctor   agentlink log   agentlink uninstall [--purge]
 ```
-
-`--listed` lets paired peers see that a share exists and request access to it;
-unlisted shares are invisible to anyone without a grant. All commands accept `--json`.
 
 ## Security model
 
@@ -163,6 +189,9 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentlink/config.json` or
 | `AGENTLINK_RELAYS` | comma-separated relay URLs (overrides config) |
 | `AGENTLINK_WORKDIR` | working directory for MCP downloads/uploads (default: the agent's cwd) |
 | `AGENTLINK_NO_DIALOG` / `AGENTLINK_NO_NOTIFY` | disable the approval dialog / notifications |
+| `AGENTLINK_DIALOG_TIMEOUT` | seconds the approval dialog stays open (default 600; a reminder follows) |
+| `AGENTLINK_NO_AUTOSETUP` / `AGENTLINK_NO_AUTOSTART` | do not connect agents / start at login automatically |
+| `AGENTLINK_INSTALL_DIR`, `AGENTLINK_VERSION` | installer: target directory, release tag |
 | `AGENTLINK_LOG` | log filter, e.g. `agentlink=debug` |
 
 ## Tests
@@ -171,6 +200,8 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentlink/config.json` or
 cargo test                                   # unit tests (sandbox, store, protocol)
 cargo build --release --bins --examples
 tests/live.sh                                # live multi-node + attack + MCP tests
+tests/install_test.sh                        # installer on macOS + clean Linux containers (docker)
+tests/cross_vm.sh                            # macOS <-> Linux container across NAT (docker)
 ```
 
 `tests/live.sh` runs real nodes talking over the network, a real MCP client, and

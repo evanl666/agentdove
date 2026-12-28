@@ -104,6 +104,11 @@ impl Dir {
     }
 
     pub fn kind(&self, name: &str) -> io::Result<Option<(Kind, u64)>> {
+        Ok(self.stat(name)?.map(|(k, size, _)| (k, size)))
+    }
+
+    /// (kind, size, mtime in seconds) without following symlinks.
+    pub fn stat(&self, name: &str) -> io::Result<Option<(Kind, u64, i64)>> {
         let c = name_c(name)?;
         // SAFETY: zeroed stat is a valid out-parameter.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -121,7 +126,7 @@ impl Dir {
             libc::S_IFLNK => Kind::Symlink,
             _ => Kind::Other,
         };
-        Ok(Some((kind, st.st_size as u64)))
+        Ok(Some((kind, st.st_size as u64, st.st_mtime as i64)))
     }
 
     /// Opens a regular file below this directory without following symlinks.

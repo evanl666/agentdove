@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use agentlink::{
+    autostart,
     config::{self, Paths},
     daemon, ipc,
     ipc::Ctl,
@@ -18,14 +19,14 @@ use agentlink::{
     name = "agentlink",
     version,
     about = "Let AI agents on different machines talk and share folders, with owner-approved access.",
-    after_help = "Quick start:\n  owner:  agentlink share add ./out --name out\n          agentlink invite --share out        # send the code to your peer\n  peer:   agentlink join <code>\n          agentlink setup claude               # or codex / copilot / json\n\nState lives in ~/.agentlink (override with AGENTLINK_HOME)."
+    after_help = "Quick start:\n  on the machine with the files:   agentlink share ./my-folder\n  on the other machine:            agentlink join <code>\n\nThen ask your agent, e.g. \"list the files <peer> shared with me\".\nTrouble? agentlink doctor.  State lives in ~/.agentlink (AGENTLINK_HOME)."
 )]
 struct Cli {
     /// Print raw JSON output.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -36,6 +37,7 @@ enum Cmd {
         name: Option<String>,
     },
     /// Run the daemon in the foreground.
+    #[command(hide = true)]
     Up,
     /// Start the daemon in the background.
     Start,
@@ -44,31 +46,60 @@ enum Cmd {
     /// Show identity and daemon status.
     Status,
     /// Run the MCP server on stdio (used by Claude Code, Codex, Copilot, ...).
+    #[command(hide = true)]
     Mcp,
-    /// Register the MCP server with an agent: claude, codex, copilot, or print json.
+    /// Connect agentlink to your coding agents (all detected ones by default).
     Setup {
-        agent: String,
-        /// Print what would be done without changing anything.
+        /// claude, codex, copilot, cursor, gemini, or json (print config).
+        agents: Vec<String>,
+        /// Disconnect instead.
+        #[arg(long)]
+        remove: bool,
+        /// Show what would be done without changing anything.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Manage folders you share (owner only).
-    #[command(subcommand)]
-    Share(ShareCmd),
-    /// Create a single-use invite code for another machine (owner only).
+    /// Start agentlink at login so peers can reach you: on | off | status.
+    Autostart { action: Option<String> },
+    /// Check that everything works and explain how to fix what doesn't.
+    Doctor,
+    /// Disconnect agents, stop the daemon and remove the login item.
+    Uninstall {
+        /// Also delete this machine's identity, peers and settings.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Share a folder and print an invite code (or: share ls | share rm <name>).
+    #[command(args_conflicts_with_subcommands = true)]
+    Share {
+        #[command(subcommand)]
+        cmd: Option<ShareCmd>,
+        #[command(flatten)]
+        args: ShareArgs,
+    },
+    /// Create an invite code for another machine (or: invite ls | invite rm <id>).
+    #[command(args_conflicts_with_subcommands = true)]
     Invite {
+        #[command(subcommand)]
+        cmd: Option<InviteCmd>,
         /// Also grant access to this share when the invite is used.
         #[arg(long)]
         share: Option<String>,
-        /// Access mode for --share.
-        #[arg(long, default_value = "read")]
-        mode: String,
+        /// Grant write access instead of read-only.
+        #[arg(long, requires = "share")]
+        write: bool,
         /// How long the code stays valid (e.g. 30m, 24h, 7d).
         #[arg(long, default_value = "24h")]
         ttl: String,
         /// Local name to give the peer who joins.
-        #[arg(long = "name")]
+        #[arg(long = "for")]
         label: Option<String>,
+        /// How many machines may use this code (default 1).
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Make the granted access expire this long after the code is used (e.g. 7d).
+        #[arg(long, requires = "share")]
+        access_for: Option<String>,
     },
     /// Pair with another machine using its invite code.
     Join {
@@ -76,6 +107,12 @@ enum Cmd {
         /// Local name for that peer.
         #[arg(long = "as")]
         as_name: Option<String>,
+        /// Do not connect agentlink to the coding agents on this machine.
+        #[arg(long)]
+        no_setup: bool,
+        /// Do not start agentlink at login.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// List paired peers, or manage them.
     Peers {
@@ -105,8 +142,9 @@ enum Cmd {
     Grant {
         peer: String,
         share: String,
-        #[arg(long, default_value = "read")]
-        mode: String,
+        /// Grant write access instead of read-only.
+        #[arg(long)]
+        write: bool,
         #[arg(long)]
         expires: Option<String>,
     },
@@ -119,6 +157,28 @@ enum Cmd {
         peer: String,
         #[arg(required = true)]
         text: Vec<String>,
+        /// Id of the message you are answering.
+        #[arg(long)]
+        reply_to: Option<String>,
+    },
+    /// Send a file to a peer's inbox (max 100 MiB), e.g. a handoff document.
+    SendFile {
+        peer: String,
+        file: PathBuf,
+        /// Note shown with the file.
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        reply_to: Option<String>,
+    },
+    /// Save a file someone sent you (id from `agentlink inbox`).
+    Save {
+        id: String,
+        /// Destination (default: current directory).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Show new messages and events.
     Inbox {
@@ -128,6 +188,26 @@ enum Cmd {
         /// Do not mark messages as read.
         #[arg(long)]
         peek: bool,
+        /// Wait up to this many seconds for something new to arrive.
+        #[arg(long, value_name = "SECS", num_args = 0..=1, default_missing_value = "300")]
+        wait: Option<u64>,
+        /// Only messages from this peer (with --wait).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Search a peer's shared folder (file names and contents).
+    Search {
+        peer: String,
+        share: String,
+        query: String,
+        /// Only below this directory of the share.
+        #[arg(long, default_value = "")]
+        path: String,
+        /// Treat the query as a regular expression.
+        #[arg(long)]
+        regex: bool,
+        #[arg(long)]
+        case_sensitive: bool,
     },
     /// List a peer's shares visible to you.
     Shares { peer: String },
@@ -157,6 +237,9 @@ enum Cmd {
         /// Replace files that already exist locally.
         #[arg(long)]
         overwrite: bool,
+        /// Only download new or changed files (keeps a copy up to date).
+        #[arg(long)]
+        sync: bool,
     },
     /// Upload a local file into a peer's share (needs write access).
     Put {
@@ -170,8 +253,9 @@ enum Cmd {
     Request {
         peer: String,
         share: String,
-        #[arg(long, default_value = "read")]
-        mode: String,
+        /// Ask for write access (default: read).
+        #[arg(long)]
+        write: bool,
         #[arg(long)]
         reason: String,
     },
@@ -182,24 +266,55 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct ShareArgs {
+    /// Folder to share.
+    path: Option<PathBuf>,
+    /// Share name (default: the folder name).
+    #[arg(long)]
+    name: Option<String>,
+    /// Let the invited peer write, not just read.
+    #[arg(long)]
+    write: bool,
+    /// Let all paired peers see this share and request access to it.
+    #[arg(long)]
+    listed: bool,
+    /// Extra glob patterns to hide (repeatable). Secrets are hidden by default.
+    #[arg(long = "exclude")]
+    excludes: Vec<String>,
+    /// Allow sharing a folder that contains your home directory.
+    #[arg(long)]
+    allow_broad: bool,
+    /// How long the invite code stays valid (e.g. 30m, 24h, 7d).
+    #[arg(long, default_value = "24h")]
+    ttl: String,
+    /// Local name to give the peer who joins.
+    #[arg(long = "for")]
+    label: Option<String>,
+    /// How many machines may use the invite code (default 1).
+    #[arg(long, default_value_t = 1)]
+    uses: u32,
+    /// Make the granted access expire this long after the code is used (e.g. 7d).
+    #[arg(long)]
+    access_for: Option<String>,
+    /// Only share; do not create an invite code.
+    #[arg(long)]
+    no_invite: bool,
+    /// Do not start agentlink at login.
+    #[arg(long)]
+    no_autostart: bool,
+}
+
+#[derive(Subcommand)]
+enum InviteCmd {
+    /// List invite codes that can still be used.
+    Ls,
+    /// Cancel an invite code so it can no longer be used.
+    Rm { id: String },
+}
+
 #[derive(Subcommand)]
 enum ShareCmd {
-    /// Share a directory.
-    Add {
-        path: PathBuf,
-        /// Share name (default: directory name).
-        #[arg(long)]
-        name: Option<String>,
-        /// Let paired peers see this share exists and request access to it.
-        #[arg(long)]
-        listed: bool,
-        /// Extra glob patterns to hide (repeatable). Secrets are hidden by default.
-        #[arg(long = "exclude")]
-        excludes: Vec<String>,
-        /// Allow sharing a directory that contains your home directory.
-        #[arg(long)]
-        allow_broad: bool,
-    },
     /// List your shares and who can access them.
     Ls,
     /// Stop sharing (revokes all access to it).
@@ -323,7 +438,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         let paths = paths.clone();
         async move { ipc::call_auto(&paths, &ctl).await }
     };
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        return overview(&paths, json_out).await;
+    };
+    match cmd {
         Cmd::Init { name } => {
             paths.ensure()?;
             let mut cfg = config::load_config(&paths)?;
@@ -391,158 +509,154 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
         }
         Cmd::Mcp => mcp::run(paths).await?,
-        Cmd::Setup { agent, dry_run } => setup::run(&paths, &agent, dry_run)?,
-        Cmd::Share(sc) => match sc {
-            ShareCmd::Add {
-                path,
-                name,
-                listed,
-                excludes,
-                allow_broad,
-            } => {
-                require_human("share add")?;
-                let path = abs(&path)?;
-                let name = match name {
-                    Some(n) => n,
-                    None => config::sanitize_name(
-                        &std::fs::canonicalize(&path)
-                            .with_context(|| format!("{} does not exist", path.display()))?
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "share".into()),
-                    ),
-                };
-                let v = call(Ctl::ShareAdd {
-                    name,
-                    path: path.to_string_lossy().into_owned(),
-                    listed,
-                    excludes,
-                    allow_broad,
-                })
-                .await?;
-                if json_out {
-                    print_json(&v);
-                } else {
+        Cmd::Setup { agents, remove, dry_run } => cmd_setup(&paths, agents, remove, dry_run)?,
+        Cmd::Autostart { action } => cmd_autostart(&paths, action.as_deref()).await?,
+        Cmd::Doctor => doctor(&paths).await?,
+        Cmd::Uninstall { purge } => uninstall(&paths, purge).await?,
+        Cmd::Share { cmd: Some(ShareCmd::Ls), .. } => {
+            let v = call(Ctl::MyShares).await?;
+            let list = v.as_array().cloned().unwrap_or_default();
+            if json_out {
+                print_json(&v);
+            } else if list.is_empty() {
+                println!("You are not sharing anything. Share a folder with `agentlink share <folder>`.");
+            } else {
+                for sh in list {
                     println!(
-                        "Sharing {} as '{}'{}.",
-                        s(&v["path"]),
-                        s(&v["name"]),
-                        if listed {
-                            " (listed: paired peers can see it and request access)"
-                        } else {
-                            " (unlisted: only peers you grant can see it)"
-                        }
+                        "{}  {}{}",
+                        s(&sh["name"]),
+                        s(&sh["path"]),
+                        if sh["listed"] == json!(true) { "  [listed]" } else { "" }
                     );
-                    println!("Secret files (.env, keys, .git, ...) are always hidden.");
-                    println!(
-                        "Give someone access:  agentlink invite --share {0}   or   agentlink grant <peer> {0}",
-                        s(&v["name"])
-                    );
-                }
-            }
-            ShareCmd::Ls => {
-                let v = call(Ctl::MyShares).await?;
-                let list = v.as_array().cloned().unwrap_or_default();
-                if json_out {
-                    print_json(&v);
-                } else if list.is_empty() {
-                    println!("You are not sharing anything. Add a folder with `agentlink share add <dir>`.");
-                } else {
-                    for sh in list {
+                    let acc = sh["access"].as_array().cloned().unwrap_or_default();
+                    if acc.is_empty() {
+                        println!("    no one has access yet");
+                    }
+                    for a in acc {
+                        let exp = a["expires_at"]
+                            .as_i64()
+                            .map(|t| format!(", expires {}", ago(t)))
+                            .unwrap_or_default();
                         println!(
-                            "{}  {}{}",
-                            s(&sh["name"]),
-                            s(&sh["path"]),
-                            if sh["listed"] == json!(true) { "  [listed]" } else { "" }
+                            "    {} can {}{}   (revoke: agentlink revoke {})",
+                            s(&a["peer"]),
+                            s(&a["mode"]),
+                            exp,
+                            s(&a["grant_id"])
                         );
-                        let acc = sh["access"].as_array().cloned().unwrap_or_default();
-                        if acc.is_empty() {
-                            println!("    no one has access");
-                        }
-                        for a in acc {
-                            let exp = a["expires_at"]
-                                .as_i64()
-                                .map(|t| format!(", expires {}", ago(t)))
-                                .unwrap_or_default();
-                            println!(
-                                "    {} can {}{}   (grant {})",
-                                s(&a["peer"]),
-                                s(&a["mode"]),
-                                exp,
-                                s(&a["grant_id"])
-                            );
-                        }
                     }
                 }
             }
-            ShareCmd::Rm { name } => {
-                let v = call(Ctl::ShareRemove { name }).await?;
-                if json_out {
-                    print_json(&v)
-                } else {
-                    println!(
-                        "Stopped sharing '{}'; all access to it was revoked.",
-                        s(&v["removed"])
-                    )
-                }
+        }
+        Cmd::Share { cmd: Some(ShareCmd::Rm { name }), .. } => {
+            let v = call(Ctl::ShareRemove { name }).await?;
+            if json_out {
+                print_json(&v)
+            } else {
+                println!("Stopped sharing '{}'; all access to it was revoked.", s(&v["removed"]))
             }
-        },
+        }
+        Cmd::Share { cmd: None, args } => share(&paths, args, json_out).await?,
+        Cmd::Invite { cmd: Some(InviteCmd::Ls), .. } => {
+            let v = call(Ctl::Invites).await?;
+            let list = v.as_array().cloned().unwrap_or_default();
+            if json_out {
+                print_json(&v);
+            } else if list.is_empty() {
+                println!("No outstanding invite codes.");
+            } else {
+                for i in list {
+                    println!(
+                        "[{}] {}{}, {} use(s) left, expires {}{}",
+                        s(&i["id"]),
+                        match i["share"].as_str() {
+                            Some(sh) => format!("{} access to '{}'", s(&i["mode"]), sh),
+                            None => "pairing only".into(),
+                        },
+                        i["for"].as_str().map(|f| format!(" for {f}")).unwrap_or_default(),
+                        i["uses_left"],
+                        ago(i["expires_at"].as_i64().unwrap_or(0)),
+                        i["access_seconds"].as_i64().map(|t| format!(", access lasts {}", humantime::format_duration(Duration::from_secs(t.max(0) as u64)))).unwrap_or_default(),
+                    );
+                }
+                println!("Cancel one with: agentlink invite rm <id>");
+            }
+        }
+        Cmd::Invite { cmd: Some(InviteCmd::Rm { id }), .. } => {
+            let v = call(Ctl::InviteRemove { id }).await?;
+            if json_out {
+                print_json(&v)
+            } else {
+                println!("Cancelled invite {}; it can no longer be used.", s(&v["removed"]))
+            }
+        }
         Cmd::Invite {
+            cmd: None,
             share,
-            mode,
+            write,
             ttl,
             label,
+            uses,
+            access_for,
         } => {
             require_human("invite")?;
-            let mode = share.as_ref().map(|_| Mode::parse(&mode)).transpose()?;
+            let mode = share.as_ref().map(|_| if write { Mode::Write } else { Mode::Read });
             let v = call(Ctl::Invite {
                 share,
                 mode,
                 ttl_secs: parse_duration(&ttl)?,
                 label,
+                uses,
+                grant_secs: access_for.as_deref().map(parse_duration).transpose()?,
             })
             .await?;
             if json_out {
                 print_json(&v);
             } else {
-                println!(
-                    "Invite code (single use, expires {}):\n",
-                    ago(v["expires_at"].as_i64().unwrap_or(0))
-                );
-                println!("{}\n", s(&v["code"]));
                 match v["share"].as_str() {
-                    Some(sh) => println!(
-                        "Whoever uses it becomes a peer with {} access to '{}'.",
-                        s(&v["mode"]),
-                        sh
-                    ),
-                    None => println!(
-                        "Whoever uses it becomes a peer (no file access until you grant it)."
-                    ),
+                    Some(sh) => println!("Invite for {} access to '{}'.\n", s(&v["mode"]), sh),
+                    None => println!("Invite to pair (no file access until you grant it).\n"),
                 }
-                println!("Send it privately; on the other machine run:  agentlink join <code>");
-                if v["reachable_via_relay"] != json!(true) {
-                    println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now.");
-                }
+                print_invite(&v);
             }
         }
-        Cmd::Join { code, as_name } => {
+        Cmd::Join {
+            code,
+            as_name,
+            no_setup,
+            no_autostart,
+        } => {
             require_human("join")?;
             let v = call(Ctl::Join { code, as_name }).await?;
             if json_out {
                 print_json(&v);
-            } else {
-                println!("Paired with '{}' ({}…).", s(&v["peer"]), short(&v["id"]));
-                if v["grant"].is_object() {
-                    println!(
-                        "You have {} access to their share '{}'.",
-                        s(&v["grant"]["mode"]),
-                        s(&v["grant"]["share"])
-                    );
-                    println!("Try: agentlink ls {} {}", s(&v["peer"]), s(&v["grant"]["share"]));
-                }
-                println!("Let your agent use it: agentlink setup claude   (or codex / copilot / json)");
+                return Ok(());
             }
+            let peer = s(&v["peer"]);
+            println!("✓ Paired with '{peer}' ({}…).", short(&v["id"]));
+            if v["grant"].is_object() {
+                println!(
+                    "✓ You have {} access to their folder '{}'.",
+                    s(&v["grant"]["mode"]),
+                    s(&v["grant"]["share"])
+                );
+            }
+            if !no_setup {
+                for line in connect_agents(&paths, false) {
+                    println!("{line}");
+                }
+            }
+            if !no_autostart {
+                if let Some(line) = ensure_autostart(&paths).await {
+                    println!("{line}");
+                }
+            }
+            println!("\nTry it — ask your agent:");
+            match v["grant"]["share"].as_str() {
+                Some(sh) => println!("    \"List the files {peer} shared with me in '{sh}'.\""),
+                None => println!("    \"Send {peer} a message saying hello.\""),
+            }
+            println!("or from the terminal:  agentlink shares {peer}");
         }
         Cmd::Peers { cmd } => match cmd.unwrap_or(PeersCmd::Ls) {
             PeersCmd::Ls => {
@@ -675,14 +789,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Cmd::Grant {
             peer,
             share,
-            mode,
+            write,
             expires,
         } => {
             require_human("grant")?;
             let v = call(Ctl::Grant {
                 peer,
                 share,
-                mode: Mode::parse(&mode)?,
+                mode: if write { Mode::Write } else { Mode::Read },
                 expires_secs: expires.as_deref().map(parse_duration).transpose()?,
             })
             .await?;
@@ -745,10 +859,11 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Revoked {}'s access to '{}'.", s(&v["peer"]), s(&v["share"]))
             }
         }
-        Cmd::Send { peer, text } => {
+        Cmd::Send { peer, text, reply_to } => {
             let v = call(Ctl::Send {
                 peer,
                 text: text.join(" "),
+                reply_to,
             })
             .await?;
             if json_out {
@@ -759,13 +874,94 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Queued: {}", s(&v["note"]));
             }
         }
-        Cmd::Inbox { all, peek } => {
-            let v = call(Ctl::Inbox {
-                include_read: all,
-                limit: 100,
-                mark_read: !peek,
+        Cmd::SendFile {
+            peer,
+            file,
+            note,
+            reply_to,
+        } => {
+            let v = call(Ctl::SendFile {
+                peer,
+                source: abs(&file)?.to_string_lossy().into_owned(),
+                confine: None,
+                note,
+                reply_to,
             })
             .await?;
+            if json_out {
+                print_json(&v)
+            } else {
+                println!("Sent {} ({} bytes) to {}.", s(&v["file"]), v["bytes"], s(&v["to"]))
+            }
+        }
+        Cmd::Save {
+            id,
+            output,
+            overwrite,
+        } => {
+            let dest = abs(&output.unwrap_or_else(|| PathBuf::from(".")))?;
+            let v = call(Ctl::SaveFile {
+                id,
+                dest: Some(dest.to_string_lossy().into_owned()),
+                confine: None,
+                overwrite,
+            })
+            .await?;
+            if json_out {
+                print_json(&v)
+            } else {
+                println!("Saved {} ({} bytes from {}).", s(&v["saved"]), v["bytes"], s(&v["from"]))
+            }
+        }
+        Cmd::Search {
+            peer,
+            share,
+            query,
+            path,
+            regex,
+            case_sensitive,
+        } => {
+            let v = call(Ctl::Search {
+                peer,
+                share,
+                path,
+                query,
+                regex,
+                case_sensitive,
+                max_results: Some(200),
+            })
+            .await?;
+            if json_out {
+                print_json(&v);
+            } else {
+                let matches = v["matches"].as_array().cloned().unwrap_or_default();
+                if matches.is_empty() {
+                    println!("No matches ({} files searched).", v["files_scanned"]);
+                }
+                for m in matches {
+                    if m["line"] == json!(0) {
+                        println!("{}  (file name)", s(&m["path"]));
+                    } else {
+                        println!("{}:{}: {}", s(&m["path"]), m["line"], s(&m["text"]));
+                    }
+                }
+                if v["truncated"] == json!(true) {
+                    println!("... (more results not shown; narrow the query or --path)");
+                }
+            }
+        }
+        Cmd::Inbox { all, peek, wait, from } => {
+            let v = match wait {
+                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs }).await?,
+                None => {
+                    call(Ctl::Inbox {
+                        include_read: all,
+                        limit: 100,
+                        mark_read: !peek,
+                    })
+                    .await?
+                }
+            };
             let list = v.as_array().cloned().unwrap_or_default();
             if json_out {
                 print_json(&v);
@@ -778,13 +974,19 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         Some("event") => "event",
                         _ => "message",
                     };
+                    let tag = if m["kind"] == json!("file") { "file" } else { tag };
                     println!(
-                        "[{}] {} {} {}:",
+                        "[{}] {} {} {}  (id {}){}:",
                         ago(m["at"].as_i64().unwrap_or(0)),
                         tag,
                         if tag == "notice" { "about" } else { "from" },
-                        s(&m["from"])
+                        s(&m["from"]),
+                        s(&m["id"]),
+                        m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
                     );
+                    if tag == "file" {
+                        println!("    {} ({} bytes) — save with: agentlink save {}", s(&m["file"]), m["size"], s(&m["id"]));
+                    }
                     for line in s(&m["body"]).lines() {
                         println!("    {line}");
                     }
@@ -878,6 +1080,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             path,
             output,
             overwrite,
+            sync,
         } => {
             let dest = abs(&output.unwrap_or_else(|| PathBuf::from(".")))?;
             let v = call(Ctl::Fetch {
@@ -888,16 +1091,21 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 confine: None,
                 max_bytes: None,
                 overwrite,
+                sync,
             })
             .await?;
             if json_out {
                 print_json(&v);
             } else {
                 println!(
-                    "Downloaded {} file(s), {} bytes into {}",
+                    "Downloaded {} file(s), {} bytes into {}{}",
                     v["files"],
                     v["bytes"],
-                    s(&v["dest"])
+                    s(&v["dest"]),
+                    match v["unchanged"].as_u64() {
+                        Some(n) if n > 0 => format!(" ({n} unchanged)"),
+                        _ => String::new(),
+                    }
                 );
                 for e in v["skipped"].as_array().cloned().unwrap_or_default() {
                     println!("    skipped: {}", s(&e));
@@ -943,13 +1151,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Cmd::Request {
             peer,
             share,
-            mode,
+            write,
             reason,
         } => {
             let v = call(Ctl::RequestAccess {
                 peer,
                 share,
-                mode: Mode::parse(&mode)?,
+                mode: if write { Mode::Write } else { Mode::Read },
                 reason,
             })
             .await?;
@@ -988,5 +1196,498 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding and maintenance helpers
+// ---------------------------------------------------------------------------
+
+/// Where `curl … | sh` fetches the installer from. Overridable for mirrors
+/// and tests with AGENTLINK_INSTALL_URL.
+const DEFAULT_INSTALL_URL: &str =
+    "https://github.com/evanl666/agentlink/releases/latest/download/install.sh";
+
+fn install_url() -> String {
+    std::env::var("AGENTLINK_INSTALL_URL").unwrap_or_else(|_| DEFAULT_INSTALL_URL.to_string())
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn print_invite(v: &Value) {
+    let code = s(&v["code"]);
+    println!("On the other machine, run:\n\n    agentlink join {code}\n");
+    println!("No agentlink there yet? This installs it and joins in one step:\n");
+    println!("    curl -fsSL {} | sh -s -- join {code}\n", install_url());
+    let uses = v["uses"].as_u64().unwrap_or(1);
+    let access = match v["access_seconds"].as_i64() {
+        Some(secs) => format!(" Access ends {} after it is used.", humantime::format_duration(Duration::from_secs(secs.max(0) as u64))),
+        None => String::new(),
+    };
+    println!(
+        "The code works {} and expires {}.{access} Send it privately: whoever uses it gets the access above.",
+        if uses == 1 { "once".to_string() } else { format!("{uses} times") },
+        ago(v["expires_at"].as_i64().unwrap_or(0))
+    );
+    if v["reachable_via_relay"] != json!(true) {
+        println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now (see `agentlink doctor`).");
+    }
+}
+
+/// Turns on start-at-login unless disabled; returns a line to show.
+async fn ensure_autostart(paths: &Paths) -> Option<String> {
+    if env_flag("AGENTLINK_NO_AUTOSTART") || autostart::is_enabled(paths) {
+        return None;
+    }
+    Some(match autostart_on(paths).await {
+        Ok(()) => "✓ agentlink now starts at login, so peers can reach you (turn off: agentlink autostart off)".into(),
+        Err(e) => format!("! could not set up start at login: {}", clean_text(&format!("{e:#}"), 300)),
+    })
+}
+
+/// Hands the daemon over to the OS service manager.
+async fn autostart_on(paths: &Paths) -> Result<()> {
+    let exe = setup::exe()?;
+    if ipc::daemon_running(paths).await {
+        let _ = ipc::call(paths, &Ctl::Shutdown).await;
+        ipc::wait_stopped(paths, Duration::from_secs(15)).await;
+    }
+    let result = autostart::enable(paths, &exe);
+    for _ in 0..50 {
+        if ipc::daemon_running(paths).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ipc::ensure_daemon(paths).await?;
+    result
+}
+
+/// Connects agentlink to every installed coding agent (idempotent).
+fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
+    if env_flag("AGENTLINK_NO_AUTOSETUP") && !force {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut found = false;
+    for agent in setup::ALL {
+        match setup::state(agent, paths) {
+            setup::State::NotInstalled => continue,
+            setup::State::Configured => {
+                found = true;
+                lines.push(format!("✓ {} can use agentlink", agent.display()));
+            }
+            setup::State::NotConfigured | setup::State::Outdated => {
+                found = true;
+                match setup::register(agent, paths) {
+                    Ok(()) => lines.push(format!(
+                        "✓ Connected {} (restart any open {} session to load it)",
+                        agent.display(),
+                        agent.display()
+                    )),
+                    Err(e) => lines.push(format!(
+                        "! Could not connect {}: {}",
+                        agent.display(),
+                        clean_text(&format!("{e:#}"), 300)
+                    )),
+                }
+            }
+        }
+    }
+    if !found {
+        lines.push("No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI).".into());
+        if let Ok(snippet) = setup::json_snippet(paths) {
+            lines.push(format!("For another MCP client, add:\n{snippet}"));
+        }
+    }
+    if let Ok(mut cfg) = config::load_config(paths) {
+        cfg.agents_connected = true;
+        let _ = config::save_config(paths, &cfg);
+    }
+    lines
+}
+
+fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool) -> Result<()> {
+    if agents.iter().any(|a| a == "json" || a == "other") {
+        println!("Add this to your agent's MCP configuration:\n{}", setup::json_snippet(paths)?);
+        return Ok(());
+    }
+    let list: Vec<setup::Agent> = if agents.is_empty() {
+        setup::ALL.into_iter().filter(|a| a.installed()).collect()
+    } else {
+        agents.iter().map(|a| setup::Agent::parse(a)).collect::<Result<_>>()?
+    };
+    if list.is_empty() {
+        println!("No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI).");
+        println!("For another MCP client, add:\n{}", setup::json_snippet(paths)?);
+        return Ok(());
+    }
+    for agent in list {
+        if dry_run {
+            match setup::add_command(agent, paths)? {
+                Some((bin, args)) => println!(
+                    "{bin} {}",
+                    args.iter().map(|a| setup::shell_quote(a)).collect::<Vec<_>>().join(" ")
+                ),
+                None => println!("{}: add to its mcp config file:\n{}", agent.display(), setup::json_snippet(paths)?),
+            }
+            continue;
+        }
+        if remove {
+            match setup::unregister(agent) {
+                Ok(true) => println!("✓ Disconnected {}", agent.display()),
+                Ok(false) => println!("- {} was not connected", agent.display()),
+                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 300)),
+            }
+        } else {
+            match setup::register(agent, paths) {
+                Ok(()) => println!(
+                    "✓ Connected {} (restart any open {} session to load it)",
+                    agent.display(),
+                    agent.display()
+                ),
+                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 300)),
+            }
+        }
+    }
+    if !remove && !dry_run {
+        let mut cfg = config::load_config(paths)?;
+        cfg.agents_connected = true;
+        config::save_config(paths, &cfg)?;
+    }
+    Ok(())
+}
+
+async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
+    match action.unwrap_or("status") {
+        "on" | "enable" => {
+            autostart_on(paths).await?;
+            println!("✓ agentlink starts at login (and is running now).");
+        }
+        "off" | "disable" => {
+            if autostart::disable(paths)? {
+                println!("✓ agentlink no longer starts at login.");
+            } else {
+                println!("agentlink was not set to start at login.");
+            }
+        }
+        "status" => println!(
+            "start at login: {}",
+            if autostart::is_enabled(paths) { "on" } else { "off (agentlink autostart on)" }
+        ),
+        other => bail!("unknown action {other:?}; use on, off or status"),
+    }
+    Ok(())
+}
+
+/// `agentlink share <folder>`: share (or reuse the share of) a folder, invite.
+async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
+    require_human("share")?;
+    let Some(path) = args.path else {
+        bail!("which folder? usage: agentlink share <folder>   (or: agentlink share ls)");
+    };
+    let path = std::fs::canonicalize(abs(&path)?)
+        .with_context(|| format!("{} does not exist", path.display()))?;
+    if !path.is_dir() {
+        bail!("{} is not a folder (share the folder that contains it)", path.display());
+    }
+    let existing = ipc::call_auto(paths, &Ctl::MyShares).await?;
+    let mine = existing.as_array().cloned().unwrap_or_default();
+    let reuse = mine
+        .iter()
+        .find(|sh| sh["path"].as_str() == Some(&path.to_string_lossy()))
+        .and_then(|sh| sh["name"].as_str().map(|n| n.to_string()));
+    let name = match reuse {
+        Some(n) if args.name.as_ref().is_none_or(|want| *want == n) => {
+            // Re-sharing never loosens settings: new exclusions are added.
+            let current = mine.iter().find(|sh| sh["name"].as_str() == Some(&n)).cloned().unwrap_or_default();
+            let have: Vec<String> = current["excludes"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let new: Vec<String> = args.excludes.iter().filter(|e| !have.contains(e)).cloned().collect();
+            let make_listed = args.listed && current["listed"] != json!(true);
+            if !new.is_empty() || make_listed {
+                ipc::call_auto(
+                    paths,
+                    &Ctl::ShareUpdate { name: n.clone(), add_excludes: new.clone(), listed: make_listed },
+                )
+                .await?;
+                if !json_out {
+                    if !new.is_empty() {
+                        println!("✓ Now also hiding {} in '{n}'", new.join(", "));
+                    }
+                    if make_listed {
+                        println!("✓ '{n}' is now listed for your peers");
+                    }
+                }
+            }
+            n
+        }
+        Some(n) => bail!(
+            "this folder is already shared as '{n}'; use that name, or run `agentlink share rm {n}` first"
+        ),
+        None => {
+            let base = match &args.name {
+                Some(n) => n.clone(),
+                None => config::sanitize_name(
+                    &path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "share".into()),
+                ),
+            };
+            let taken = |n: &str| mine.iter().any(|sh| sh["name"].as_str() == Some(n));
+            if args.name.is_some() && taken(&base) {
+                bail!("a different folder is already shared as '{base}'; pick another --name");
+            }
+            let mut name = base.clone();
+            let mut i = 2;
+            while taken(&name) {
+                name = format!("{base}-{i}");
+                i += 1;
+            }
+            ipc::call_auto(
+                paths,
+                &Ctl::ShareAdd {
+                    name: name.clone(),
+                    path: path.to_string_lossy().into_owned(),
+                    listed: args.listed,
+                    excludes: args.excludes.clone(),
+                    allow_broad: args.allow_broad,
+                },
+            )
+            .await?;
+            name
+        }
+    };
+    let mode = if args.write { Mode::Write } else { Mode::Read };
+    let invite = if args.no_invite {
+        None
+    } else {
+        Some(
+            ipc::call_auto(
+                paths,
+                &Ctl::Invite {
+                    share: Some(name.clone()),
+                    mode: Some(mode),
+                    ttl_secs: parse_duration(&args.ttl)?,
+                    label: args.label.clone(),
+                    uses: args.uses,
+                    grant_secs: args.access_for.as_deref().map(parse_duration).transpose()?,
+                },
+            )
+            .await?,
+        )
+    };
+    if json_out {
+        print_json(&json!({"share": name, "path": path, "invite": invite}));
+        return Ok(());
+    }
+    println!(
+        "✓ Sharing {} as '{name}'. Secrets (.env, keys, .git, …) stay hidden.",
+        path.display()
+    );
+    let mut extra = Vec::new();
+    if !config::load_config(paths)?.agents_connected {
+        extra.extend(connect_agents(paths, false));
+    }
+    if !args.no_autostart {
+        extra.extend(ensure_autostart(paths).await);
+    }
+    for line in extra {
+        println!("{line}");
+    }
+    if let Some(v) = invite {
+        println!(
+            "\nInvite: whoever uses it can {} '{name}'.\n",
+            if args.write { "read and write" } else { "read (not change)" }
+        );
+        print_invite(&v);
+    }
+    Ok(())
+}
+
+/// `agentlink` with no arguments: where am I, what next.
+async fn overview(paths: &Paths, json_out: bool) -> Result<()> {
+    let v = ipc::call_auto(paths, &Ctl::Status).await?;
+    if json_out {
+        print_json(&v);
+        return Ok(());
+    }
+    println!("agentlink {} — connect AI agents across machines\n", env!("CARGO_PKG_VERSION"));
+    println!(
+        "This machine: {}  ({})",
+        s(&v["name"]),
+        if v["online"] == json!(true) { "online" } else { "not connected to a relay yet" }
+    );
+    println!(
+        "Peers: {}   Shared folders: {}   Pending requests: {}   Unread messages: {}",
+        v["peers"], v["shares"], v["pending_requests"], v["unread"]
+    );
+    if v["peers"] == json!(0) {
+        println!("\nGet started:");
+        println!("  agentlink share <folder>   share a folder; prints a code for the other machine");
+        println!("  agentlink join <code>      use a code someone sent you");
+    } else {
+        println!("\nUseful: agentlink peers · agentlink inbox · agentlink share ls · agentlink requests");
+    }
+    if v["pending_requests"].as_u64().unwrap_or(0) > 0 {
+        println!("\nSomeone is waiting for your approval: agentlink requests");
+    }
+    println!("\nConnect your agents: agentlink setup   ·   Something wrong? agentlink doctor");
+    Ok(())
+}
+
+async fn doctor(paths: &Paths) -> Result<()> {
+    let mut problems = 0;
+    let ok = |m: String| println!("✓ {m}");
+    let warn = |m: String, problems: &mut i32| {
+        *problems += 1;
+        println!("✗ {m}");
+    };
+    let exe = setup::exe()?;
+    ok(format!("agentlink {} at {}", env!("CARGO_PKG_VERSION"), exe.display()));
+    match setup::which("agentlink") {
+        Some(p) if std::fs::canonicalize(&p).ok().as_deref() == Some(exe.as_path()) => ok("`agentlink` is on your PATH".into()),
+        Some(p) => println!("! another agentlink is first on your PATH: {}", p.display()),
+        None => println!("! `agentlink` is not on your PATH (agents use the full path, so this only affects typing it)"),
+    }
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(&paths.home) {
+        Ok(m) if m.permissions().mode() & 0o077 == 0 => ok(format!("state directory {} is private", paths.home.display())),
+        Ok(_) => warn(format!("{} is readable by other users: chmod 700 {}", paths.home.display(), paths.home.display()), &mut problems),
+        Err(_) => println!("- no state yet (created on first use)"),
+    }
+    let status = match ipc::call_auto(paths, &Ctl::Status).await {
+        Ok(v) => {
+            ok(format!("daemon running (pid {})", v["pid"]));
+            Some(v)
+        }
+        Err(e) => {
+            warn(format!("daemon not running: {} (see {})", clean_text(&format!("{e:#}"), 300), paths.log().display()), &mut problems);
+            None
+        }
+    };
+    if let Some(v) = &status {
+        if v["online"] == json!(true) {
+            ok(format!("connected to relay {}", s(&v["relay"])));
+        } else {
+            warn("not connected to a relay: machines outside your network cannot reach you. Check that outbound HTTPS and UDP are allowed (VPN/proxy/firewall).".into(), &mut problems);
+        }
+    }
+    if autostart::is_enabled(paths) {
+        ok("starts at login".into());
+    } else {
+        println!("! does not start at login, so peers cannot reach you after a restart (agentlink autostart on)");
+    }
+    let mut any_agent = false;
+    for agent in setup::ALL {
+        match setup::state(agent, paths) {
+            setup::State::NotInstalled => {}
+            setup::State::Configured => {
+                any_agent = true;
+                ok(format!("{} can use agentlink", agent.display()));
+            }
+            setup::State::NotConfigured => {
+                any_agent = true;
+                warn(format!("{} is installed but not connected: agentlink setup {}", agent.display(), agent.id()), &mut problems);
+            }
+            setup::State::Outdated => {
+                any_agent = true;
+                warn(format!("{} points at another agentlink install: agentlink setup {}", agent.display(), agent.id()), &mut problems);
+            }
+        }
+    }
+    if !any_agent {
+        println!("- no supported coding agent found (agentlink setup json prints a config for others)");
+    }
+    if status.is_some() {
+        let shares = ipc::call(paths, &Ctl::MyShares).await.unwrap_or(Value::Null);
+        for sh in shares.as_array().cloned().unwrap_or_default() {
+            let p = s(&sh["path"]);
+            if std::path::Path::new(&p).is_dir() {
+                ok(format!("shared folder '{}' → {p}", s(&sh["name"])));
+            } else {
+                warn(format!("shared folder '{}' is missing: {p} (agentlink share rm {})", s(&sh["name"]), s(&sh["name"])), &mut problems);
+            }
+        }
+        let peers = ipc::call(paths, &Ctl::Peers).await.unwrap_or(Value::Null);
+        let names: Vec<String> = peers
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| s(&p["name"]))
+            .collect();
+        let checks = names.iter().map(|n| {
+            let paths = paths.clone();
+            let n = n.clone();
+            async move {
+                let r = tokio::time::timeout(Duration::from_secs(12), ipc::call(&paths, &Ctl::Ping { peer: n.clone() })).await;
+                (n, r)
+            }
+        });
+        for (n, r) in futures_join_all(checks).await {
+            match r {
+                Ok(Ok(v)) => ok(format!("peer {n} reachable ({} ms)", v["rtt_ms"])),
+                _ => println!("! peer {n} is not reachable right now (offline, or its agentlink is not running)"),
+            }
+        }
+    }
+    println!();
+    if problems == 0 {
+        println!("Everything looks good.");
+    } else {
+        println!("{problems} problem(s) found; see the hints above.");
+    }
+    Ok(())
+}
+
+async fn futures_join_all<F: std::future::Future>(futs: impl Iterator<Item = F>) -> Vec<F::Output>
+where
+    F: Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = futs.map(tokio::spawn).collect();
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(v) = h.await {
+            out.push(v);
+        }
+    }
+    out
+}
+
+async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
+    if purge {
+        require_human("uninstall --purge")?;
+    }
+    if ipc::daemon_running(paths).await {
+        let _ = ipc::call(paths, &Ctl::Shutdown).await;
+        ipc::wait_stopped(paths, Duration::from_secs(15)).await;
+        println!("✓ Stopped the daemon");
+    }
+    if autostart::disable(paths)? {
+        println!("✓ Removed the login item");
+    }
+    for agent in setup::ALL {
+        if agent.installed() && matches!(setup::unregister(agent), Ok(true)) {
+            println!("✓ Disconnected {}", agent.display());
+        }
+    }
+    if purge {
+        let home = &paths.home;
+        let user_home = dirs::home_dir();
+        if home.parent().is_none() || user_home.as_deref() == Some(home.as_path()) {
+            bail!("refusing to delete {}", home.display());
+        }
+        if home.exists() {
+            std::fs::remove_dir_all(home)?;
+            println!("✓ Deleted {} (identity, peers, settings)", home.display());
+        }
+    } else {
+        println!("Your identity and peers are kept in {} (delete with --purge).", paths.home.display());
+    }
+    println!("To remove the program itself: rm {}", setup::exe()?.display());
     Ok(())
 }

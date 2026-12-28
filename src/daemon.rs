@@ -33,12 +33,23 @@ async fn acquire_lock(paths: &Paths) -> Result<DaemonLock> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    bail!("another agentlink daemon is already running for {}", paths.home.display())
+    bail!("{ALREADY_RUNNING} for {}", paths.home.display())
 }
+
+pub const ALREADY_RUNNING: &str = "another agentlink daemon is already running";
 
 pub async fn run(paths: Paths) -> Result<()> {
     paths.ensure()?;
-    let _lock = acquire_lock(&paths).await?;
+    let _lock = match acquire_lock(&paths).await {
+        Ok(l) => l,
+        // Exit successfully so service managers (launchd KeepAlive) do not
+        // keep restarting a duplicate.
+        Err(e) if e.to_string().starts_with(ALREADY_RUNNING) => {
+            eprintln!("{e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let cfg = config::load_config(&paths)?;
     let key = config::load_or_create_key(&paths)?;
     let store = Store::open(&paths.db())?;
