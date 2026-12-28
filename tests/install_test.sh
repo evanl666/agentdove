@@ -80,7 +80,7 @@ after=""; for f in "${REAL[@]}"; do [ -f "$f" ] && after+="$(sha "$f")"; done
 [ "$before" = "$after" ] && ok "real agent configs untouched" || bad "REAL AGENT CONFIGS CHANGED"
 BAD=$(AGENTLINK_DOWNLOAD_BASE="$LOCAL/nope" sh "$ROOT/install.sh" 2>&1); [ $? -ne 0 ] && grep -q "download failed" <<<"$BAD" && ok "clear error when download fails" || bad "download failure: $BAD"
 cp -R "$T/dist" "$T/dist-bad" && echo "0000  x" >"$T/dist-bad/agentlink-$MAC_TARGET.tar.gz.sha256"
-(cd "$T/dist-bad" && python3 -m http.server $((PORT + 1)) --bind 127.0.0.1 >/dev/null 2>&1) &
+python3 -m http.server $((PORT + 1)) --bind 127.0.0.1 --directory "$T/dist-bad" >/dev/null 2>&1 &
 BADSRV=$!; disown "$BADSRV"; sleep 1
 BAD=$(env HOME="$T/home2" AGENTLINK_DOWNLOAD_BASE="http://127.0.0.1:$((PORT + 1))" sh "$ROOT/install.sh" 2>&1); RC=$?
 kill $BADSRV 2>/dev/null
