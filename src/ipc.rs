@@ -1,0 +1,274 @@
+//! Local control API between the daemon and its clients (CLI, MCP server).
+//! Transport: a Unix socket inside the 0700 agentlink home, mode 0600, so only
+//! the owning user can talk to the daemon. One JSON request line per connection.
+
+use std::{
+    os::unix::{fs::PermissionsExt, io::AsRawFd},
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+use crate::{config::Paths, proto::Mode};
+
+pub const MAX_CTL_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Ctl {
+    Status,
+    Peers,
+    Ping {
+        peer: String,
+    },
+    MyShares,
+    RemoteShares {
+        peer: String,
+    },
+    Ls {
+        peer: String,
+        share: String,
+        path: String,
+        recursive: bool,
+        limit: Option<usize>,
+    },
+    Read {
+        peer: String,
+        share: String,
+        path: String,
+        offset: u64,
+        max_bytes: u64,
+    },
+    Fetch {
+        peer: String,
+        share: String,
+        path: String,
+        dest: String,
+        /// When set, `dest` must resolve inside this directory (agent sandbox).
+        confine: Option<String>,
+        max_bytes: Option<u64>,
+        /// Replace existing local files.
+        #[serde(default)]
+        overwrite: bool,
+    },
+    Write {
+        peer: String,
+        share: String,
+        path: String,
+        content: Option<String>,
+        source: Option<String>,
+        /// When set, `source` must resolve inside this directory (agent sandbox).
+        confine: Option<String>,
+    },
+    Send {
+        peer: String,
+        text: String,
+    },
+    Inbox {
+        include_read: bool,
+        limit: usize,
+        mark_read: bool,
+    },
+    RequestAccess {
+        peer: String,
+        share: String,
+        mode: Mode,
+        reason: String,
+    },
+    Requests {
+        all: bool,
+    },
+    // ---- owner actions (never exposed to agents through MCP) ----
+    ShareAdd {
+        name: String,
+        path: String,
+        listed: bool,
+        excludes: Vec<String>,
+        allow_broad: bool,
+    },
+    ShareRemove {
+        name: String,
+    },
+    Invite {
+        share: Option<String>,
+        mode: Option<Mode>,
+        ttl_secs: i64,
+        label: Option<String>,
+    },
+    Join {
+        code: String,
+        as_name: Option<String>,
+    },
+    Decide {
+        id: String,
+        approve: bool,
+        mode: Option<Mode>,
+        expires_secs: Option<i64>,
+    },
+    Grant {
+        peer: String,
+        share: String,
+        mode: Mode,
+        expires_secs: Option<i64>,
+    },
+    Grants,
+    Revoke {
+        id: String,
+    },
+    PeerRemove {
+        peer: String,
+    },
+    PeerRename {
+        peer: String,
+        new_name: String,
+    },
+    Log {
+        limit: usize,
+    },
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct CtlResp {
+    pub ok: bool,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+pub async fn call(paths: &Paths, ctl: &Ctl) -> Result<Value> {
+    let mut s = UnixStream::connect(paths.socket())
+        .await
+        .context("agentlink daemon is not running")?;
+    let mut line = serde_json::to_vec(ctl)?;
+    line.push(b'\n');
+    s.write_all(&line).await?;
+    s.shutdown().await?;
+    let mut buf = Vec::new();
+    s.take(MAX_CTL_BYTES).read_to_end(&mut buf).await?;
+    let resp: CtlResp = serde_json::from_slice(&buf).context("bad response from daemon")?;
+    if resp.ok {
+        Ok(resp.data)
+    } else {
+        Err(anyhow!(resp.error.unwrap_or_else(|| "unknown error".into())))
+    }
+}
+
+pub async fn daemon_running(paths: &Paths) -> bool {
+    UnixStream::connect(paths.socket()).await.is_ok()
+}
+
+/// True while some daemon process (starting, running or shutting down) holds
+/// the lock for this agentlink home.
+pub fn lock_held(paths: &Paths) -> bool {
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.lock())
+    else {
+        return false;
+    };
+    // SAFETY: valid fd owned by `f`; the lock is released when `f` is dropped.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
+/// Waits for a stopping daemon to fully exit.
+pub async fn wait_stopped(paths: &Paths, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !daemon_running(paths).await && !lock_held(paths) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Starts the daemon in the background if it is not already running.
+pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
+    if daemon_running(paths).await {
+        return Ok(());
+    }
+    paths.ensure()?;
+    let exe = std::env::current_exe().context("locating agentlink executable")?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("up")
+        .env("AGENTLINK_HOME", &paths.home)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe; detaches the daemon from the
+        // caller's session so it survives the agent / terminal exiting.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().context("starting agentlink daemon")?;
+    for _ in 0..200 {
+        if daemon_running(paths).await {
+            // Reap the child in the background if it ever exits.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if daemon_running(paths).await {
+                return Ok(());
+            }
+            if lock_held(paths) {
+                // Another daemon won the race and is still starting up.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            bail!(
+                "agentlink daemon exited ({status}); see {}",
+                paths.log().display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!(
+        "agentlink daemon did not start within 20s; see {}",
+        paths.log().display()
+    )
+}
+
+pub async fn call_auto(paths: &Paths, ctl: &Ctl) -> Result<Value> {
+    ensure_daemon(paths).await?;
+    call(paths, ctl).await
+}
+
+pub fn bind(path: &Path) -> Result<UnixListener> {
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let l = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(l)
+}
+
+pub async fn read_request(stream: &mut UnixStream) -> Result<Ctl> {
+    let mut reader = BufReader::new(stream).take(MAX_CTL_BYTES);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    Ok(serde_json::from_str(line.trim())?)
+}

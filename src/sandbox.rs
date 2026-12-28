@@ -1,0 +1,723 @@
+//! Confines every remote file operation to a share's root directory.
+//!
+//! Guarantees (for remote peers):
+//! * only relative paths without `..` are accepted;
+//! * symlinks are resolved and must stay inside the share root;
+//! * secret-looking files (keys, .env, .git, ...) are invisible and unwritable,
+//!   matched case-insensitively and on every path prefix;
+//! * only regular files and directories are exposed;
+//! * writes never follow a symlink at the target and never create symlinks.
+
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+
+use crate::proto::Entry;
+
+pub const DEFAULT_EXCLUDES: &[&str] = &[
+    "**/.git",
+    "**/.ssh",
+    "**/.gnupg",
+    "**/.aws",
+    "**/.azure",
+    "**/.kube",
+    "**/.docker",
+    "**/.config/gcloud",
+    "**/.agentlink",
+    "**/.env",
+    "**/.env.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/id_rsa*",
+    "**/id_dsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.netrc",
+    "**/.git-credentials",
+    "**/*.kdbx",
+    "**/*.agentlink-partial",
+    "**/*.agentlink-tmp*",
+];
+
+/// Additional names that must never be *written* by a peer (into a share) or
+/// by a download (into a local directory): files that tools execute or load
+/// automatically when a folder is opened or a shell starts.
+pub const DANGEROUS_WRITES: &[&str] = &[
+    "**/.vscode",
+    "**/.idea",
+    "**/.claude",
+    "**/.cursor",
+    "**/.codex",
+    "**/.copilot",
+    "**/.mcp.json",
+    "**/.envrc",
+    "**/.gitmodules",
+    "**/.bashrc",
+    "**/.bash_profile",
+    "**/.bash_login",
+    "**/.profile",
+    "**/.zshrc",
+    "**/.zshenv",
+    "**/.zprofile",
+    "**/.zlogin",
+    "**/.config/fish",
+    // Agent instruction / memory / skill / hook files that agents load as
+    // trusted guidance or execute (e.g. Copilot CLI .github/hooks, Codex
+    // AGENTS.override.md, .agents/skills). Whole directories are covered so
+    // new agent features do not reopen the gap.
+    "**/CLAUDE*.md",
+    "**/AGENT*.md",
+    "**/GEMINI*.md",
+    "**/.gemini",
+    "**/.github",
+    "**/.agents",
+    "**/.agent",
+    "**/.cursorrules",
+    "**/.windsurfrules",
+    "**/.windsurf",
+    "**/.clinerules",
+    "**/.roo",
+    "**/.continue",
+    // Hook runners that execute repository files on commit.
+    "**/.husky",
+    "**/.pre-commit-config.yaml",
+    // Without a HEAD (or a commondir/gitdir pointer) git never treats a
+    // directory as a repository, so planted git config cannot run commands.
+    "**/HEAD",
+    "**/commondir",
+    "**/gitdir",
+];
+
+/// Approximates Unicode case folding (e.g. U+017F `ſ` -> `s`, U+212A Kelvin
+/// sign -> `k`), which case-insensitive filesystems such as APFS apply when
+/// looking up names. Exclusion globs are matched against both the raw and the
+/// folded spelling so lookalikes cannot sneak past them.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            // Full case folding maps both to "ss" (APFS resolves `.ẞh` to `.ssh`).
+            '\u{DF}' | '\u{1E9E}' => out.push_str("ss"),
+            _ => out.extend(c.to_uppercase().flat_map(|u| u.to_lowercase())),
+        }
+    }
+    out
+}
+
+fn matches_any(set: &GlobSet, comps: &[String]) -> bool {
+    let folded: Vec<String> = comps.iter().map(|c| fold(c)).collect();
+    (1..=comps.len()).any(|i| set.is_match(comps[..i].join("/")) || set.is_match(folded[..i].join("/")))
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SandboxError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    fn not_found() -> Self {
+        Self::new("not_found", "no such file or directory in this share")
+    }
+}
+
+impl std::fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+impl From<std::io::Error> for SandboxError {
+    fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Self::not_found()
+        } else {
+            Self::new("io_error", e.to_string())
+        }
+    }
+}
+
+type SResult<T> = Result<T, SandboxError>;
+
+pub fn build_excludes(extra: &[String]) -> anyhow::Result<GlobSet> {
+    build_globs(DEFAULT_EXCLUDES.iter().copied().chain(extra.iter().map(|s| s.as_str())))
+}
+
+/// Patterns that may never be written: secrets plus auto-executed config.
+pub fn build_write_excludes(extra: &[String]) -> anyhow::Result<GlobSet> {
+    build_globs(
+        DEFAULT_EXCLUDES
+            .iter()
+            .chain(DANGEROUS_WRITES.iter())
+            .copied()
+            .chain(extra.iter().map(|s| s.as_str())),
+    )
+}
+
+fn build_globs<'a>(patterns: impl Iterator<Item = &'a str>) -> anyhow::Result<GlobSet> {
+    let mut b = GlobSetBuilder::new();
+    for p in patterns {
+        let pat = if p.starts_with("**/") || p.starts_with('/') {
+            p.trim_start_matches('/').to_string()
+        } else {
+            format!("**/{p}")
+        };
+        b.add(
+            GlobBuilder::new(&pat)
+                .literal_separator(true)
+                .case_insensitive(true)
+                .build()?,
+        );
+    }
+    Ok(b.build()?)
+}
+
+/// Splits a share-relative path into safe components. A leading `/` is treated
+/// as the share root. `..`, NUL and backslashes are rejected.
+pub fn normalize_rel(rel: &str) -> SResult<Vec<String>> {
+    if rel.len() > 4096 {
+        return Err(SandboxError::new("invalid_path", "path is too long"));
+    }
+    if rel.contains('\\') || rel.chars().any(|c| c.is_control()) {
+        return Err(SandboxError::new(
+            "invalid_path",
+            "path contains a forbidden character",
+        ));
+    }
+    let mut out = Vec::new();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                return Err(SandboxError::new(
+                    "invalid_path",
+                    "'..' is not allowed in share paths",
+                ));
+            }
+            p => out.push(p.to_string()),
+        }
+    }
+    if out.len() > 64 {
+        return Err(SandboxError::new("invalid_path", "path is too deep"));
+    }
+    Ok(out)
+}
+
+fn rel_components(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mtime(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub struct Resolved {
+    pub abs: PathBuf,
+    pub rel: String,
+    pub meta: fs::Metadata,
+}
+
+impl Resolved {
+    pub fn entry(&self) -> Entry {
+        Entry {
+            path: self.rel.clone(),
+            kind: if self.meta.is_dir() { "dir" } else { "file" }.into(),
+            size: if self.meta.is_dir() { 0 } else { self.meta.len() },
+            mtime: mtime(&self.meta),
+        }
+    }
+}
+
+pub struct Share {
+    pub name: String,
+    pub root: PathBuf,
+    excludes: GlobSet,
+    write_excludes: GlobSet,
+    /// Canonical directories that must never be exposed (agentlink's own state).
+    forbidden: Vec<PathBuf>,
+}
+
+impl Share {
+    /// Hides `dir` (e.g. the agentlink home with the node's secret key) even if
+    /// it lies inside the share.
+    pub fn forbid(mut self, dir: &Path) -> Self {
+        if let Ok(c) = fs::canonicalize(dir) {
+            self.forbidden.push(c);
+        }
+        self
+    }
+
+    fn is_forbidden(&self, p: &Path) -> bool {
+        self.forbidden.iter().any(|f| p.starts_with(f))
+    }
+
+    pub fn open(name: &str, path: &Path, extra_excludes: &[String]) -> SResult<Self> {
+        let root = fs::canonicalize(path).map_err(|_| {
+            SandboxError::new("share_unavailable", "the shared directory is not available")
+        })?;
+        if !root.is_dir() {
+            return Err(SandboxError::new(
+                "share_unavailable",
+                "the shared path is not a directory",
+            ));
+        }
+        let excludes = build_excludes(extra_excludes)
+            .map_err(|e| SandboxError::new("config_error", e.to_string()))?;
+        let write_excludes = build_write_excludes(extra_excludes)
+            .map_err(|e| SandboxError::new("config_error", e.to_string()))?;
+        Ok(Self {
+            name: name.to_string(),
+            root,
+            excludes,
+            write_excludes,
+            forbidden: Vec::new(),
+        })
+    }
+
+    pub fn is_excluded(&self, comps: &[String]) -> bool {
+        matches_any(&self.excludes, comps)
+    }
+
+    fn is_write_excluded(&self, comps: &[String]) -> bool {
+        matches_any(&self.write_excludes, comps)
+    }
+
+    /// Canonical path inside the root, or None if it escapes.
+    fn inside(&self, canon: &Path) -> Option<Vec<String>> {
+        if self.is_forbidden(canon) {
+            return None;
+        }
+        canon
+            .strip_prefix(&self.root)
+            .ok()
+            .map(rel_components)
+    }
+
+    pub fn resolve_existing(&self, rel: &str) -> SResult<Resolved> {
+        let comps = normalize_rel(rel)?;
+        if self.is_excluded(&comps) {
+            return Err(SandboxError::not_found());
+        }
+        let joined = comps.iter().fold(self.root.clone(), |p, c| p.join(c));
+        let canon = fs::canonicalize(&joined).map_err(|_| SandboxError::not_found())?;
+        let real = self.inside(&canon).ok_or_else(SandboxError::not_found)?;
+        if self.is_excluded(&real) {
+            return Err(SandboxError::not_found());
+        }
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(SandboxError::not_found());
+        }
+        Ok(Resolved {
+            abs: canon,
+            rel: comps.join("/"),
+            meta,
+        })
+    }
+
+    pub fn resolve_file(&self, rel: &str) -> SResult<Resolved> {
+        let r = self.resolve_existing(rel)?;
+        if !r.meta.is_file() {
+            return Err(SandboxError::new("not_a_file", "path is a directory"));
+        }
+        Ok(r)
+    }
+
+    pub fn list(&self, rel: &str, recursive: bool, limit: usize) -> SResult<(Vec<Entry>, bool)> {
+        let start = self.resolve_existing(rel)?;
+        if start.meta.is_file() {
+            return Ok((vec![start.entry()], false));
+        }
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        let mut stack = vec![(start.abs.clone(), start.rel.clone())];
+        'outer: while let Some((dir, drel)) = stack.pop() {
+            let mut items: Vec<_> = match fs::read_dir(&dir) {
+                Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+                Err(_) => continue,
+            };
+            items.sort_by_key(|e| e.file_name());
+            for de in items {
+                let Some(name) = de.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if name.contains('\\') || name.chars().any(|c| c.is_control()) {
+                    continue;
+                }
+                let crel = if drel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{drel}/{name}")
+                };
+                let comps: Vec<String> = crel.split('/').map(|s| s.to_string()).collect();
+                if self.is_excluded(&comps) || self.is_forbidden(&de.path()) {
+                    continue;
+                }
+                let Ok(ft) = de.file_type() else { continue };
+                let (meta, follow) = if ft.is_symlink() {
+                    let Ok(canon) = fs::canonicalize(de.path()) else {
+                        continue;
+                    };
+                    match self.inside(&canon) {
+                        Some(real) if !self.is_excluded(&real) => {}
+                        _ => continue,
+                    }
+                    match fs::metadata(&canon) {
+                        Ok(m) => (m, false),
+                        Err(_) => continue,
+                    }
+                } else {
+                    match de.metadata() {
+                        Ok(m) => (m, true),
+                        Err(_) => continue,
+                    }
+                };
+                if !meta.is_dir() && !meta.is_file() {
+                    continue;
+                }
+                entries.push(Entry {
+                    path: crel.clone(),
+                    kind: if meta.is_dir() { "dir" } else { "file" }.into(),
+                    size: if meta.is_dir() { 0 } else { meta.len() },
+                    mtime: mtime(&meta),
+                });
+                if entries.len() >= limit {
+                    truncated = true;
+                    break 'outer;
+                }
+                if recursive && follow && meta.is_dir() {
+                    stack.push((de.path(), crel));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((entries, truncated))
+    }
+
+    /// Validates a write target, creating missing parent directories inside
+    /// the share. Returns the absolute target path (with on-disk parent names).
+    pub fn prepare_write(&self, rel: &str) -> SResult<PathBuf> {
+        let forbidden_path = || {
+            SandboxError::new(
+                "forbidden_path",
+                "this path matches a protected pattern and cannot be written",
+            )
+        };
+        let comps = normalize_rel(rel)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(SandboxError::new("invalid_path", "a file path is required"));
+        };
+        if self.is_write_excluded(&comps) {
+            return Err(forbidden_path());
+        }
+        let mut cur = self.root.clone();
+        for c in parents {
+            let next = cur.join(c);
+            match fs::symlink_metadata(&next) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    let canon = fs::canonicalize(&next)
+                        .map_err(|_| SandboxError::new("invalid_path", "broken symlink in path"))?;
+                    match self.inside(&canon) {
+                        Some(real) if !self.is_write_excluded(&real) && canon.is_dir() => cur = canon,
+                        _ => {
+                            return Err(SandboxError::new(
+                                "invalid_path",
+                                "path leaves the share through a symlink",
+                            ));
+                        }
+                    }
+                }
+                Ok(m) if m.is_dir() => cur = next,
+                Ok(_) => {
+                    return Err(SandboxError::new(
+                        "invalid_path",
+                        "a parent path component is not a directory",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&next)?;
+                    cur = next;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Re-check using the names the filesystem actually resolved to: on
+        // case/Unicode-insensitive filesystems a lookalike spelling can open an
+        // existing protected directory.
+        let real_parent = fs::canonicalize(&cur)?;
+        let parent_comps = self
+            .inside(&real_parent)
+            .ok_or_else(|| SandboxError::new("invalid_path", "path leaves the share"))?;
+        let mut all = parent_comps.clone();
+        all.push(last.clone());
+        if self.is_write_excluded(&all) {
+            return Err(forbidden_path());
+        }
+        let target = real_parent.join(last);
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => Err(SandboxError::new(
+                "invalid_path",
+                "refusing to write through a symlink",
+            )),
+            Ok(m) if m.is_dir() => Err(SandboxError::new("invalid_path", "path is a directory")),
+            Ok(m) if !m.is_file() => Err(SandboxError::new(
+                "invalid_path",
+                "path is not a regular file",
+            )),
+            Ok(_) => {
+                // Existing file: check the on-disk spelling of its name too.
+                let real = fs::canonicalize(&target)?;
+                match self.inside(&real) {
+                    Some(rc) if !self.is_write_excluded(&rc) => Ok(target),
+                    _ => Err(forbidden_path()),
+                }
+            }
+            Err(_) => Ok(target),
+        }
+    }
+}
+
+/// Validates a peer-supplied relative path for writing into a local directory
+/// (downloads): safe components only, no secrets, no auto-executed config.
+pub fn local_write_rel(rel: &str) -> anyhow::Result<Vec<String>> {
+    // Error messages deliberately do not echo the (peer-controlled) path.
+    let comps = normalize_rel(rel).map_err(|e| anyhow::anyhow!("unsafe path: {}", e.message))?;
+    if comps.is_empty() {
+        anyhow::bail!("empty path");
+    }
+    if is_protected_local(&comps)? {
+        anyhow::bail!("refusing to write a protected path (secrets, git internals, agent or editor config)");
+    }
+    Ok(comps)
+}
+
+/// True if writing these components locally would touch a protected name.
+pub fn is_protected_local(comps: &[String]) -> anyhow::Result<bool> {
+    let set = build_write_excludes(&[])?;
+    Ok(matches_any(&set, comps))
+}
+
+/// Directories in a listing that look like a git repository (bare layout:
+/// HEAD + config + objects/refs). Writing their `config`/`hooks` locally would
+/// let the sender run commands when someone runs git there.
+pub fn bare_repo_dirs(paths: &[String]) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+    for p in paths {
+        // Fold directory names too: on case-insensitive filesystems `app/`
+        // and `APP/` are the same directory.
+        let comps: Vec<String> = p.split('/').map(fold).collect();
+        for i in 0..comps.len() {
+            let dir = comps[..i].join("/");
+            seen.entry(dir).or_default().insert(comps[i].clone());
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, names)| {
+            names.contains("head")
+                && names.contains("config")
+                && (names.contains("objects") || names.contains("refs"))
+        })
+        .map(|(d, _)| d)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn setup() -> (tempdir::Dir, Share) {
+        let d = tempdir::Dir::new();
+        let root = d.path().join("share");
+        fs::create_dir_all(root.join("docs/sub")).unwrap();
+        fs::write(root.join("docs/a.md"), "hello").unwrap();
+        fs::write(root.join("docs/sub/b.md"), "bee").unwrap();
+        fs::write(root.join(".env"), "SECRET=1").unwrap();
+        fs::write(root.join("docs/.ENV.local"), "SECRET=2").unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "x").unwrap();
+        fs::write(root.join("server.KEY"), "k").unwrap();
+        fs::write(d.path().join("outside.txt"), "outside").unwrap();
+        symlink(d.path().join("outside.txt"), root.join("escape.txt")).unwrap();
+        symlink(d.path(), root.join("escape_dir")).unwrap();
+        symlink(root.join(".env"), root.join("innocent.txt")).unwrap();
+        symlink(root.join("docs/a.md"), root.join("alias.md")).unwrap();
+        let share = Share::open("s", &root, &["*.secret".to_string()]).unwrap();
+        (d, share)
+    }
+
+    #[test]
+    fn rejects_traversal_and_bad_chars() {
+        for bad in ["../x", "docs/../../x", "a\\b", "a\0b", "evil\x1b[31m.txt", "a\nb"] {
+            assert!(normalize_rel(bad).is_err(), "{bad}");
+        }
+        assert_eq!(normalize_rel("/docs/./a.md").unwrap(), vec!["docs", "a.md"]);
+    }
+
+    #[test]
+    fn reads_are_confined() {
+        let (_d, s) = setup();
+        assert_eq!(s.resolve_file("docs/a.md").unwrap().rel, "docs/a.md");
+        assert_eq!(s.resolve_file("alias.md").unwrap().meta.len(), 5);
+        for hidden in [
+            ".env",
+            "docs/.ENV.local",
+            ".git/config",
+            "server.KEY",
+            "escape.txt",
+            "escape_dir/outside.txt",
+            "innocent.txt",
+        ] {
+            let e = s.resolve_existing(hidden).err().unwrap_or_else(|| panic!("{hidden} visible"));
+            assert_eq!(e.code, "not_found", "{hidden}");
+        }
+    }
+
+    #[test]
+    fn listing_hides_protected_and_escaping_entries() {
+        let (_d, s) = setup();
+        let (entries, truncated) = s.list("", true, 100).unwrap();
+        let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(!truncated);
+        assert_eq!(paths, vec!["alias.md", "docs", "docs/a.md", "docs/sub", "docs/sub/b.md"]);
+        let (entries, truncated) = s.list("", true, 2).unwrap();
+        assert!(truncated);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn writes_are_confined() {
+        let (d, s) = setup();
+        let t = s.prepare_write("new/dir/file.md").unwrap();
+        assert!(t.starts_with(&s.root));
+        assert!(s.root.join("new/dir").is_dir());
+        for (bad, code) in [
+            (".env", "forbidden_path"),
+            ("x/.git/hooks/pre-commit", "forbidden_path"),
+            ("notes.secret", "forbidden_path"),
+            ("escape.txt", "invalid_path"),
+            ("escape_dir/pwn.txt", "invalid_path"),
+            ("docs", "invalid_path"),
+            ("../pwn", "invalid_path"),
+            ("", "invalid_path"),
+        ] {
+            let e = s.prepare_write(bad).err().unwrap_or_else(|| panic!("{bad} writable"));
+            assert_eq!(e.code, code, "{bad}");
+        }
+        assert!(!d.path().join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn forbidden_dir_is_invisible() {
+        let (_d, s) = setup();
+        let state = s.root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("secret.key"), "k").unwrap();
+        fs::write(state.join("state.db"), "db").unwrap();
+        let s = s.forbid(&state);
+        assert_eq!(s.resolve_existing("state/state.db").err().unwrap().code, "not_found");
+        assert_eq!(s.resolve_existing("state").err().unwrap().code, "not_found");
+        let (entries, _) = s.list("", true, 100).unwrap();
+        assert!(entries.iter().all(|e| !e.path.starts_with("state")));
+        assert!(s.prepare_write("state/x").is_err());
+    }
+
+    #[test]
+    fn unicode_lookalikes_cannot_bypass_patterns() {
+        let (_d, s) = setup();
+        fs::write(s.root.join("master.key"), "secret").unwrap();
+        // U+212A KELVIN SIGN and U+017F LONG S fold to 'k' and 's'.
+        for bad in ["master.\u{212A}ey", "x/.\u{17F}\u{17F}h/authorized_keys", "id_r\u{17F}a", ".git/HEAD"] {
+            let e = s.prepare_write(bad).err().unwrap_or_else(|| panic!("{bad} writable"));
+            assert_eq!(e.code, "forbidden_path", "{bad}");
+        }
+        assert_eq!(fs::read_to_string(s.root.join("master.key")).unwrap(), "secret");
+        assert!(s.is_excluded(&["\u{212A}ube".into()]) == false);
+        assert!(s.is_excluded(&[".\u{212A}ube".into()]));
+    }
+
+    #[test]
+    fn auto_executed_config_is_not_writable() {
+        let (_d, s) = setup();
+        for bad in [".vscode/tasks.json", "sub/.claude/settings.json", ".envrc", ".zshrc", ".mcp.json", ".gitmodules"] {
+            assert_eq!(s.prepare_write(bad).err().unwrap().code, "forbidden_path", "{bad}");
+        }
+        // ...but reading such files is fine.
+        fs::create_dir_all(s.root.join(".vscode")).unwrap();
+        fs::write(s.root.join(".vscode/settings.json"), "{}").unwrap();
+        assert!(s.resolve_file(".vscode/settings.json").is_ok());
+    }
+
+    #[test]
+    fn local_download_paths_are_validated() {
+        assert_eq!(local_write_rel("a/b.txt").unwrap(), vec!["a", "b.txt"]);
+        for bad in [
+            "../x", "", ".git/config", "d/.env", ".vscode/tasks.json", "x/.G\u{131}t/config", "a\x1bb",
+            "CLAUDE.md", "sub/agents.md", ".github/copilot-instructions.md", ".cursorrules",
+            "repo/HEAD", "repo/head", "wt/gitdir", "x/.\u{1E9E}h/config", "x/.\u{DF}h/authorized_keys",
+            ".husky/pre-commit", ".github/workflows/ci.yml", ".github/hooks/x.json",
+            "sub/AGENTS.override.md", ".agents/skills/x/SKILL.md", ".github/agents/a.md", "CLAUDE.local.md",
+        ] {
+            assert!(local_write_rel(bad).is_err(), "{bad:?}");
+        }
+        let dirs = bare_repo_dirs(&[
+            "evil/HEAD".into(), "evil/config".into(), "evil/objects/ab".into(),
+            "ok/HEAD".into(), "ok/readme".into(),
+            "app/HEAD".into(), "APP/config".into(), "App/refs/x".into(),
+        ]);
+        assert!(dirs.contains("evil") && dirs.contains("app") && !dirs.contains("ok"));
+    }
+
+    /// Minimal temp dir helper (avoids an extra dependency).
+    mod tempdir {
+        pub struct Dir(std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let mut b = [0u8; 8];
+                getrandom::fill(&mut b).unwrap();
+                let p = std::env::temp_dir().join(format!(
+                    "agentlink-test-{}",
+                    data_encoding::HEXLOWER.encode(&b)
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                Self(std::fs::canonicalize(p).unwrap())
+            }
+            pub fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}

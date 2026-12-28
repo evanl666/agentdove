@@ -1,0 +1,2095 @@
+use std::{
+    collections::{HashMap, HashSet},
+    io::SeekFrom,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use std::os::unix::fs::MetadataExt;
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{Connection, RecvStream, SendStream},
+    protocol::{AcceptError, ProtocolHandler},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::{Notify, Semaphore},
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::Paths,
+    notify,
+    proto::{
+        ALPN, Entry, GrantInfo, MAX_LIST_ENTRIES, MAX_MESSAGE_BYTES, MAX_REASON_BYTES, Mode,
+        RemoteShare, Req, Resp, clean_text, read_frame, write_frame,
+    },
+    localfs::{Dir, Kind},
+    sandbox::{SandboxError, Share, bare_repo_dirs, fold, local_write_rel},
+    store::{MessageRow, RequestRow, Store, new_id, now, random_token},
+};
+
+pub const MAX_WRITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PENDING_PER_PEER: usize = 5;
+pub const MAX_UNREAD_PER_PEER: i64 = 1000;
+pub const MAX_STREAMS_PER_PEER: usize = 16;
+pub const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BACKUP_BYTES: u64 = 1024 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// A transfer that makes no progress for this long is aborted.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MESSAGE_TTL_SECS: i64 = 7 * 24 * 3600;
+/// Writes and backups must leave at least this much disk space free.
+const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Concurrent connections from unpaired machines (they may only redeem invites).
+const MAX_STRANGER_CONNS: usize = 32;
+
+/// Bytes available to unprivileged users on the filesystem holding `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid NUL-terminated path and st is a valid out pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Error returned to a remote peer. Never contains local filesystem paths.
+#[derive(Debug)]
+pub struct PErr {
+    code: String,
+    message: String,
+}
+
+impl PErr {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+    fn into_resp(self) -> Resp {
+        Resp::Err {
+            code: self.code,
+            message: self.message,
+        }
+    }
+}
+
+impl From<SandboxError> for PErr {
+    fn from(e: SandboxError) -> Self {
+        Self::new(e.code, e.message)
+    }
+}
+
+impl From<anyhow::Error> for PErr {
+    fn from(e: anyhow::Error) -> Self {
+        warn!("internal error serving peer: {e:#}");
+        Self::new("internal", "the peer hit an internal error")
+    }
+}
+
+impl From<rusqlite::Error> for PErr {
+    fn from(e: rusqlite::Error) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+
+type PResult<T> = std::result::Result<T, PErr>;
+
+/// Invite codes carry the inviter's public key (so the joiner authenticates
+/// the inviter), a relay URL for reachability, and a single-use secret. IP
+/// addresses are only included when no relay is available, so codes pasted in
+/// chats do not leak network details.
+#[derive(Serialize, Deserialize)]
+struct InviteCode {
+    v: u8,
+    i: EndpointId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<iroh::RelayUrl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    d: Vec<std::net::SocketAddr>,
+    t: String,
+    n: String,
+}
+
+impl InviteCode {
+    fn addr(&self) -> EndpointAddr {
+        let addrs = self
+            .r
+            .iter()
+            .cloned()
+            .map(iroh::TransportAddr::Relay)
+            .chain(self.d.iter().copied().map(iroh::TransportAddr::Ip));
+        EndpointAddr::from_parts(self.i, addrs)
+    }
+}
+
+pub const INVITE_PREFIX: &str = "al1";
+
+pub fn encode_invite(addr: &EndpointAddr, token: &str, name: &str) -> Result<String> {
+    let relay = addr.relay_urls().next().cloned();
+    let direct = if relay.is_none() {
+        addr.ip_addrs().copied().collect()
+    } else {
+        Vec::new()
+    };
+    let json = serde_json::to_vec(&InviteCode {
+        v: 1,
+        i: addr.id,
+        r: relay,
+        d: direct,
+        t: token.to_string(),
+        n: name.to_string(),
+    })?;
+    Ok(format!(
+        "{INVITE_PREFIX}{}",
+        data_encoding::BASE64URL_NOPAD.encode(&json)
+    ))
+}
+
+fn decode_invite(code: &str) -> Result<InviteCode> {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let body = code
+        .strip_prefix(INVITE_PREFIX)
+        .context("not an agentlink invite code (expected it to start with al1)")?;
+    let bytes = data_encoding::BASE64URL_NOPAD
+        .decode(body.as_bytes())
+        .context("invite code is corrupted (was it copied completely?)")?;
+    let inv: InviteCode = serde_json::from_slice(&bytes).context("invite code is corrupted")?;
+    if inv.v != 1 {
+        bail!("unsupported invite version {}", inv.v);
+    }
+    Ok(inv)
+}
+
+pub enum WriteSource {
+    Bytes(Vec<u8>),
+    /// An already-opened regular file (opened without following symlinks
+    /// when the path came from an agent).
+    File(std::fs::File),
+}
+
+/// Where a download goes: `rel` below `root`. Only `root` itself may be a
+/// symlink (when `follow_root`); everything below is opened with O_NOFOLLOW.
+pub struct FetchTarget {
+    pub root: PathBuf,
+    pub follow_root: bool,
+    pub rel: Vec<String>,
+}
+
+impl FetchTarget {
+    pub fn display(&self) -> String {
+        let mut p = self.root.clone();
+        for c in &self.rel {
+            p.push(c);
+        }
+        p.display().to_string()
+    }
+}
+
+pub struct Node {
+    pub paths: Paths,
+    pub name: String,
+    pub endpoint: Endpoint,
+    store: Mutex<Store>,
+    conns: tokio::sync::Mutex<HashMap<EndpointId, Connection>>,
+    pub shutdown: Notify,
+    pub outbox_kick: Notify,
+    dialog_lock: tokio::sync::Mutex<()>,
+    peer_limits: Mutex<HashMap<EndpointId, Arc<Semaphore>>>,
+    invite_failures: Mutex<HashMap<EndpointId, (u32, i64)>>,
+    stranger_conns: Arc<Semaphore>,
+    active: Mutex<HashMap<EndpointId, Vec<Connection>>>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node").field("name", &self.name).finish()
+    }
+}
+
+pub fn short_id(id: &str) -> String {
+    id.chars().take(10).collect()
+}
+
+impl Node {
+    pub fn new(paths: Paths, name: String, endpoint: Endpoint, store: Store) -> Self {
+        Self {
+            paths,
+            name,
+            endpoint,
+            store: Mutex::new(store),
+            conns: Default::default(),
+            shutdown: Notify::new(),
+            outbox_kick: Notify::new(),
+            dialog_lock: Default::default(),
+            peer_limits: Default::default(),
+            invite_failures: Default::default(),
+            stranger_conns: Arc::new(Semaphore::new(MAX_STRANGER_CONNS)),
+            active: Default::default(),
+        }
+    }
+
+    pub fn db(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// Name we use for a peer id (contact name or short id).
+    pub fn peer_label(&self, id: &str) -> String {
+        match self.db().contact_by_id(id) {
+            Ok(Some(c)) => c.name,
+            _ => short_id(id),
+        }
+    }
+
+    /// Resolves a contact by name (or full endpoint id).
+    pub fn resolve_peer(&self, who: &str) -> Result<(EndpointId, String)> {
+        let db = self.db();
+        let c = match db.contact_by_name(who)? {
+            Some(c) => c,
+            None => db.contact_by_id(who)?.ok_or_else(|| {
+                anyhow!("unknown peer {who:?}; known peers: {}", {
+                    let names: Vec<String> =
+                        db.contacts().unwrap_or_default().into_iter().map(|c| c.name).collect();
+                    if names.is_empty() { "(none yet — pair with `agentlink invite` / `agentlink join`)".to_string() } else { names.join(", ") }
+                })
+            })?,
+        };
+        let id: EndpointId = c.id.parse().context("stored peer id is invalid")?;
+        Ok((id, c.name))
+    }
+
+    fn register_conn(&self, id: EndpointId, conn: &Connection) {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let list = active.entry(id).or_default();
+        list.retain(|c| c.close_reason().is_none());
+        list.push(conn.clone());
+    }
+
+    /// Immediately drops every connection to/from a peer (used on removal).
+    pub async fn disconnect(&self, id: EndpointId) {
+        let conns = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id)
+            .unwrap_or_default();
+        for c in conns {
+            c.close(2u32.into(), b"removed");
+        }
+        if let Some(c) = self.conns.lock().await.remove(&id) {
+            c.close(2u32.into(), b"removed");
+        }
+    }
+
+    fn peer_semaphore(&self, id: EndpointId) -> Arc<Semaphore> {
+        self.peer_limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(id)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_STREAMS_PER_PEER)))
+            .clone()
+    }
+
+    /// Stores a notice generated by this node (trusted) in the local inbox.
+    fn local_notice(&self, peer: &str, body: String, data: Option<Value>) {
+        let _ = self.db().add_message(&MessageRow {
+            id: new_id(),
+            direction: "in".into(),
+            peer: peer.into(),
+            kind: "notice".into(),
+            body,
+            data,
+            created_at: now(),
+            read: false,
+            delivered: true,
+        });
+    }
+
+    // =====================================================================
+    // Server side
+    // =====================================================================
+
+    async fn serve_stream(
+        self: Arc<Self>,
+        peer: EndpointId,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let req: Req = tokio::time::timeout(HEADER_TIMEOUT, read_frame(&mut recv))
+            .await
+            .map_err(|_| anyhow!("timed out waiting for request"))??;
+        let peer_s = peer.to_string();
+        let is_contact = self.db().contact_by_id(&peer_s)?.is_some();
+        if !is_contact {
+            let resp = match req {
+                Req::RedeemInvite { token, name, addr } => self
+                    .on_redeem(peer, &token, &name, addr)
+                    .unwrap_or_else(PErr::into_resp),
+                other => {
+                    self.db().audit(
+                        &peer_s,
+                        op_name(&other),
+                        None,
+                        None,
+                        false,
+                        Some("rejected: not a paired peer"),
+                    );
+                    PErr::new(
+                        "not_paired",
+                        "this node does not know you; ask its owner for an invite code",
+                    )
+                    .into_resp()
+                }
+            };
+            write_frame(&mut send, &resp).await?;
+            send.finish()?;
+            return Ok(());
+        }
+        let _ = self.db().touch_contact(&peer_s);
+        match req {
+            Req::Read {
+                share,
+                path,
+                offset,
+                len,
+            } => {
+                self.serve_read(&peer_s, &share, &path, offset, len, &mut send)
+                    .await?
+            }
+            Req::Write { share, path, len } => {
+                self.serve_write(&peer_s, &share, &path, len, &mut send, &mut recv)
+                    .await?
+            }
+            other => {
+                let resp = self
+                    .handle_simple(peer, &peer_s, other)
+                    .unwrap_or_else(PErr::into_resp);
+                write_frame(&mut send, &resp).await?;
+            }
+        }
+        send.finish()?;
+        Ok(())
+    }
+
+    fn handle_simple(self: &Arc<Self>, peer: EndpointId, peer_s: &str, req: Req) -> PResult<Resp> {
+        match req {
+            Req::Hello { addr } => {
+                if let Some(a) = addr.filter(|a| a.id == peer) {
+                    if let Ok(j) = serde_json::to_string(&a) {
+                        self.db().set_contact_addr(peer_s, &j)?;
+                    }
+                }
+                Ok(Resp::Hello {
+                    name: self.name.clone(),
+                })
+            }
+            Req::RedeemInvite { token, name, addr } => self.on_redeem(peer, &token, &name, addr),
+            Req::Message {
+                id,
+                kind,
+                body,
+                data,
+                sent_at,
+            } => self.on_message(peer_s, id, kind, body, data, sent_at),
+            Req::RequestAccess {
+                id,
+                share,
+                mode,
+                reason,
+            } => self.on_request_access(peer_s, &id, &share, mode, &reason),
+            Req::ListShares => self.on_list_shares(peer_s),
+            Req::List {
+                share,
+                path,
+                recursive,
+                limit,
+            } => {
+                let sh = self.check_access(peer_s, &share, Mode::Read)?;
+                let res = sh.list(&path, recursive, limit.clamp(1, MAX_LIST_ENTRIES));
+                self.db()
+                    .audit(peer_s, "list", Some(&share), Some(&path), res.is_ok(), None);
+                let (entries, truncated) = res?;
+                Ok(Resp::Entries { entries, truncated })
+            }
+            Req::Stat { share, path } => {
+                let sh = self.check_access(peer_s, &share, Mode::Read)?;
+                let r = sh.resolve_existing(&path)?;
+                Ok(Resp::Stat { entry: r.entry() })
+            }
+            Req::Read { .. } | Req::Write { .. } => {
+                Err(PErr::new("bad_request", "unexpected request"))
+            }
+        }
+    }
+
+    fn check_access(&self, peer: &str, share: &str, need: Mode) -> PResult<Share> {
+        let (row, grant) = {
+            let db = self.db();
+            (db.share(share)?, db.effective_grant(peer, share)?)
+        };
+        let row = match (row, &grant) {
+            (Some(r), Some(_)) => r,
+            (Some(r), None) if r.listed => {
+                return Err(PErr::new(
+                    "forbidden",
+                    format!("you have no access to share '{share}'; use request_access to ask its owner"),
+                ));
+            }
+            _ => return Err(PErr::new("not_found", format!("no such share '{share}'"))),
+        };
+        let grant = grant.expect("checked above");
+        if grant.mode < need {
+            return Err(PErr::new(
+                "forbidden",
+                format!(
+                    "your access to share '{share}' is read-only; use request_access with mode=write"
+                ),
+            ));
+        }
+        Ok(Share::open(&row.name, Path::new(&row.path), &row.excludes)?.forbid(&self.paths.home))
+    }
+
+    fn on_redeem(
+        &self,
+        peer: EndpointId,
+        token: &str,
+        name: &str,
+        addr: Option<EndpointAddr>,
+    ) -> PResult<Resp> {
+        let peer_s = peer.to_string();
+        {
+            let mut fails = self.invite_failures.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((n, since)) = fails.get(&peer) {
+                if *n >= 10 && now() - since < 600 {
+                    return Err(PErr::new("rate_limited", "too many invalid invite attempts"));
+                }
+            }
+            fails.retain(|_, (_, since)| now() - *since < 600);
+        }
+        let inv = self.db().redeem_invite(token)?;
+        let Some(inv) = inv else {
+            let mut fails = self.invite_failures.lock().unwrap_or_else(|p| p.into_inner());
+            let e = fails.entry(peer).or_insert((0, now()));
+            e.0 += 1;
+            drop(fails);
+            self.db()
+                .audit(&peer_s, "join", None, None, false, Some("invalid invite"));
+            return Err(PErr::new(
+                "invalid_invite",
+                "invite code is invalid, expired or already used",
+            ));
+        };
+        let remote_name = clean_text(name, 64);
+        let hint = inv.label.clone().unwrap_or_else(|| remote_name.clone());
+        let (contact, grant) = {
+            let db = self.db();
+            // Only accept an address that belongs to the authenticated peer.
+            let addr_json = addr
+                .filter(|a| a.id == peer)
+                .and_then(|a| serde_json::to_string(&a).ok());
+            let contact = db.add_contact(&peer_s, &hint, addr_json.as_deref())?;
+            let grant = match (&inv.share, inv.mode) {
+                (Some(share), Some(mode)) if db.share(share)?.is_some() => {
+                    let g = db.add_grant(&peer_s, share, mode, None)?;
+                    Some(GrantInfo {
+                        share: g.share,
+                        mode: g.mode,
+                        expires_at: g.expires_at,
+                    })
+                }
+                _ => None,
+            };
+            db.audit(
+                &peer_s,
+                "join",
+                inv.share.as_deref(),
+                None,
+                true,
+                Some(&format!("invite redeemed by '{remote_name}'")),
+            );
+            (contact, grant)
+        };
+        let access = grant
+            .as_ref()
+            .map(|g| format!(" with {} access to '{}'", g.mode, g.share))
+            .unwrap_or_default();
+        let body = format!(
+            "{} ({}) joined using your invite{access}. Remove them any time with `agentlink peers rm {}`.",
+            contact.name,
+            short_id(&peer_s),
+            contact.name
+        );
+        notify::notify("agentlink: new peer", &body);
+        self.local_notice(&peer_s, body, Some(json!({"type": "peer_joined"})));
+        Ok(Resp::Invited {
+            name: self.name.clone(),
+            grant,
+        })
+    }
+
+    fn on_message(
+        &self,
+        peer: &str,
+        id: String,
+        kind: String,
+        body: String,
+        data: Option<Value>,
+        sent_at: i64,
+    ) -> PResult<Resp> {
+        if id.is_empty() || id.len() > 64 {
+            return Err(PErr::new("bad_request", "invalid message id"));
+        }
+        if kind != "text" && kind != "event" {
+            return Err(PErr::new("bad_request", "invalid message kind"));
+        }
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err(PErr::new(
+                "too_large",
+                format!("messages are limited to {MAX_MESSAGE_BYTES} bytes"),
+            ));
+        }
+        if data.as_ref().map(|d| d.to_string().len()).unwrap_or(0) > 16 * 1024 {
+            return Err(PErr::new("too_large", "message data too large"));
+        }
+        let db = self.db();
+        if db.unread_from(peer)? >= MAX_UNREAD_PER_PEER {
+            return Err(PErr::new(
+                "rate_limited",
+                "the recipient's inbox is full; wait for them to read it",
+            ));
+        }
+        let created_at = if (sent_at - now()).abs() < 86400 { sent_at } else { now() };
+        let inserted = db.add_message(&MessageRow {
+            id,
+            direction: "in".into(),
+            peer: peer.into(),
+            kind: kind.clone(),
+            body,
+            data: data.clone(),
+            created_at,
+            read: false,
+            delivered: true,
+        })?;
+        if inserted && kind == "event" {
+            if let Some(d) = data {
+                apply_event(&db, peer, &d);
+            }
+        }
+        Ok(Resp::Ok)
+    }
+
+    fn on_request_access(
+        self: &Arc<Self>,
+        peer: &str,
+        remote_id: &str,
+        share: &str,
+        mode: Mode,
+        reason: &str,
+    ) -> PResult<Resp> {
+        if remote_id.is_empty() || remote_id.len() > 64 {
+            return Err(PErr::new("bad_request", "invalid request id"));
+        }
+        let reason = clean_text(reason, MAX_REASON_BYTES).replace(['\n', '\t'], " ");
+        let (req, peer_name, share_path) = {
+            let db = self.db();
+            let row = db.share(share)?;
+            let grant = db.effective_grant(peer, share)?;
+            let row = match (row, &grant) {
+                (Some(r), _) if r.listed || grant.is_some() => r,
+                _ => return Err(PErr::new("not_found", format!("no such share '{share}'"))),
+            };
+            if let Some(g) = grant {
+                if g.mode >= mode {
+                    return Ok(Resp::AlreadyGranted {
+                        grant: GrantInfo {
+                            share: g.share,
+                            mode: g.mode,
+                            expires_at: g.expires_at,
+                        },
+                    });
+                }
+            }
+            let pending = db.pending_in_from(peer)?;
+            if let Some(p) = pending.iter().find(|p| p.share == share && p.mode == mode) {
+                // Echo the requester's own id; our local ids stay private.
+                return Ok(Resp::Pending {
+                    request_id: p.remote_id.clone().unwrap_or_default(),
+                });
+            }
+            if pending.len() >= MAX_PENDING_PER_PEER {
+                return Err(PErr::new(
+                    "rate_limited",
+                    "too many pending requests; wait for the owner to respond",
+                ));
+            }
+            let req = RequestRow {
+                id: new_id(),
+                direction: "in".into(),
+                peer: peer.into(),
+                share: share.into(),
+                mode,
+                reason: reason.clone(),
+                status: "pending".into(),
+                remote_id: Some(remote_id.into()),
+                created_at: now(),
+                decided_at: None,
+            };
+            db.add_request(&req)?;
+            db.audit(peer, "request_access", Some(share), None, true, Some(mode.as_str()));
+            let name = db
+                .contact_by_id(peer)?
+                .map(|c| c.name)
+                .unwrap_or_else(|| short_id(peer));
+            (req, name, row.path)
+        };
+        // Peer-written text (the reason) is kept out of the trusted notice body.
+        let body = format!(
+            "{peer_name} requests {} access to your share '{}'. Only a human may decide: use the \
+             dialog, or `agentlink requests` (shows their stated reason) then `agentlink approve {}` \
+             or `agentlink deny {}`.",
+            req.mode, req.share, req.id, req.id
+        );
+        self.local_notice(
+            peer,
+            body,
+            Some(json!({"type": "access_request", "request_id": req.id, "share": req.share,
+                        "mode": req.mode, "reason": reason})),
+        );
+        self.prompt_approval(req.clone(), peer_name, share_path);
+        Ok(Resp::Pending {
+            request_id: remote_id.to_string(),
+        })
+    }
+
+    fn prompt_approval(self: &Arc<Self>, req: RequestRow, peer_name: String, share_path: String) {
+        let summary = format!(
+            "{peer_name} requests {} access to '{}'. Run: agentlink approve {}",
+            req.mode, req.share, req.id
+        );
+        if !notify::dialogs_enabled() {
+            notify::notify("agentlink: access request", &summary);
+            return;
+        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _guard = node.dialog_lock.lock().await;
+            if !matches!(node.db().request(&req.id), Ok(Some(r)) if r.status == "pending") {
+                return;
+            }
+            let text = format!(
+                "\"{peer_name}\" (key {}…) is asking for {} access to your shared folder \"{}\":\n{}\n\n\
+                 Their reason (written by them, may be misleading):\n{}\n\n\
+                 You can also decide later in a terminal:\n  agentlink approve {}\n  agentlink deny {}",
+                short_id(&req.peer),
+                req.mode.as_str().to_uppercase(),
+                req.share,
+                share_path,
+                req.reason,
+                req.id,
+                req.id
+            );
+            let buttons: &'static [&'static str] = match req.mode {
+                Mode::Write => &["Deny", "Allow read only", "Allow write"],
+                Mode::Read => &["Deny", "Allow read"],
+            };
+            let choice = notify::dialog(text, buttons, Duration::from_secs(600)).await;
+            let decision = match choice.as_deref() {
+                Some("Allow write") => Some((true, Mode::Write)),
+                Some("Allow read") | Some("Allow read only") => Some((true, Mode::Read)),
+                Some("Deny") => Some((false, Mode::Read)),
+                _ => None,
+            };
+            if let Some((approve, mode)) = decision {
+                if let Err(e) = node.decide(&req.id, approve, Some(mode), None).await {
+                    debug!("dialog decision for {} ignored: {e:#}", req.id);
+                }
+            }
+        });
+    }
+
+    fn on_list_shares(&self, peer: &str) -> PResult<Resp> {
+        let db = self.db();
+        let mut out = Vec::new();
+        for s in db.shares()? {
+            let grant = db.effective_grant(peer, &s.name)?;
+            if grant.is_none() && !s.listed {
+                continue;
+            }
+            out.push(RemoteShare {
+                name: s.name,
+                access: grant.as_ref().map(|g| g.mode),
+                expires_at: grant.and_then(|g| g.expires_at),
+                listed: s.listed,
+            });
+        }
+        Ok(Resp::Shares { shares: out })
+    }
+
+    async fn serve_read(
+        &self,
+        peer: &str,
+        share: &str,
+        path: &str,
+        offset: u64,
+        len: Option<u64>,
+        send: &mut SendStream,
+    ) -> Result<()> {
+        let resolved = self
+            .check_access(peer, share, Mode::Read)
+            .and_then(|sh| sh.resolve_file(path).map_err(PErr::from));
+        let r = match resolved {
+            Ok(r) => r,
+            Err(e) => {
+                self.db()
+                    .audit(peer, "read", Some(share), Some(path), false, Some(&e.code));
+                write_frame(send, &e.into_resp()).await?;
+                return Ok(());
+            }
+        };
+        // O_NOFOLLOW: the canonical path has no symlink in its last component,
+        // so refuse if one was swapped in after resolution. O_NONBLOCK avoids
+        // hanging on a FIFO swapped in the same way.
+        let mut f = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&r.abs)
+            .await
+        {
+            Ok(f) => f,
+            Err(_) => {
+                write_frame(send, &PErr::new("not_found", "file disappeared").into_resp()).await?;
+                return Ok(());
+            }
+        };
+        let meta = f.metadata().await?;
+        if !meta.is_file() {
+            write_frame(send, &PErr::new("not_found", "not a regular file").into_resp()).await?;
+            return Ok(());
+        }
+        let size = meta.len();
+        let offset = offset.min(size);
+        let len = len.map(|l| l.min(size - offset)).unwrap_or(size - offset);
+        f.seek(SeekFrom::Start(offset)).await?;
+        let mtime = r.entry().mtime;
+        write_frame(send, &Resp::Data { len, size, mtime }).await?;
+        let mut copied = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut last_check = tokio::time::Instant::now();
+        while copied < len {
+            let want = (len - copied).min(buf.len() as u64) as usize;
+            let n = f.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            tokio::time::timeout(IDLE_TIMEOUT, send.write_all(&buf[..n]))
+                .await
+                .map_err(|_| anyhow!("reader stalled"))??;
+            copied += n as u64;
+            // Long transfers stop as soon as access is revoked.
+            if last_check.elapsed() > Duration::from_secs(2) {
+                if self.check_access(peer, share, Mode::Read).is_err() {
+                    bail!("access revoked during transfer");
+                }
+                last_check = tokio::time::Instant::now();
+            }
+        }
+        self.db().audit(
+            peer,
+            "read",
+            Some(share),
+            Some(path),
+            copied == len,
+            Some(&format!("{copied} bytes from offset {offset}")),
+        );
+        if copied != len {
+            bail!("file shrank while reading");
+        }
+        Ok(())
+    }
+
+    async fn serve_write(
+        &self,
+        peer: &str,
+        share: &str,
+        path: &str,
+        len: u64,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        let prepared = self
+            .check_access(peer, share, Mode::Write)
+            .and_then(|sh| {
+                if len > MAX_WRITE_BYTES {
+                    return Err(PErr::new(
+                        "too_large",
+                        format!("writes are limited to {MAX_WRITE_BYTES} bytes"),
+                    ));
+                }
+                if free_space(&sh.root).is_some_and(|free| free < len.saturating_add(MIN_FREE_BYTES)) {
+                    return Err(PErr::new("no_space", "the owner's disk is too full for this write"));
+                }
+                Ok((sh.prepare_write(path)?, sh))
+            });
+        let (target, sh) = match prepared {
+            Ok(t) => t,
+            Err(e) => {
+                self.db()
+                    .audit(peer, "write", Some(share), Some(path), false, Some(&e.code));
+                write_frame(send, &e.into_resp()).await?;
+                return Ok(());
+            }
+        };
+        write_frame(send, &Resp::Ready).await?;
+
+        let fname = target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = target.with_file_name(format!(".{fname}.agentlink-tmp-{}", new_id()));
+        let result: Result<()> = async {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)
+                .await?;
+            // Bound how long a peer may hold the upload open: no stalls longer
+            // than IDLE_TIMEOUT and an overall floor of 32 KiB/s.
+            let deadline = Duration::from_secs(120 + len / (32 * 1024));
+            let n = tokio::time::timeout(deadline, copy_idle(&mut (&mut *recv).take(len), &mut f, IDLE_TIMEOUT))
+                .await
+                .map_err(|_| anyhow!("upload too slow"))??;
+            if n != len {
+                bail!("connection ended after {n} of {len} bytes");
+            }
+            let mut extra = [0u8; 1];
+            let more = tokio::time::timeout(Duration::from_secs(30), recv.read(&mut extra))
+                .await
+                .map_err(|_| anyhow!("timed out waiting for end of upload"))?
+                .map_err(|_| anyhow!("the connection was lost during the transfer"))?;
+            if matches!(more, Some(n) if n > 0) {
+                bail!("peer sent more data than announced");
+            }
+            f.sync_all().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            self.db().audit(
+                peer,
+                "write",
+                Some(share),
+                Some(path),
+                false,
+                Some(&format!("{e:#}")),
+            );
+            write_frame(send, &PErr::new("incomplete", "upload was incomplete").into_resp())
+                .await?;
+            return Ok(());
+        }
+        // Access may have been revoked, the peer removed or the share
+        // replaced while the body was in flight: re-authorize before commit.
+        match self.check_access(peer, share, Mode::Write) {
+            Ok(now_sh) if now_sh.root == sh.root => {}
+            _ => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                self.db().audit(peer, "write", Some(share), Some(path), false, Some("revoked during upload"));
+                write_frame(send, &PErr::new("revoked", "access was revoked during the upload").into_resp()).await?;
+                return Ok(());
+            }
+        }
+        // Re-validate the path right before the rename in case the tree changed.
+        if let Err(e) = sh.prepare_write(path) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            write_frame(send, &PErr::from(e).into_resp()).await?;
+            return Ok(());
+        }
+        let backup = self.backup_existing(&sh, &target, path);
+        tokio::fs::rename(&tmp, &target).await?;
+        self.db().audit(
+            peer,
+            "write",
+            Some(share),
+            Some(path),
+            true,
+            Some(&match backup {
+                Some(b) => format!("{len} bytes; previous version saved to {}", b.display()),
+                None => format!("{len} bytes"),
+            }),
+        );
+        write_frame(send, &Resp::Written { size: len }).await?;
+        Ok(())
+    }
+
+    fn backup_existing(&self, sh: &Share, target: &Path, rel: &str) -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(target).ok()?;
+        if !meta.is_file() || meta.len() > MAX_BACKUP_BYTES {
+            return None;
+        }
+        if free_space(&self.paths.home).is_none_or(|free| free < meta.len().saturating_add(MIN_FREE_BYTES)) {
+            return None;
+        }
+        let dest = self
+            .paths
+            .backups()
+            .join(&sh.name)
+            .join(format!("{}-{}", now(), new_id()))
+            .join(rel.trim_start_matches('/'));
+        std::fs::create_dir_all(dest.parent()?).ok()?;
+        std::fs::copy(target, &dest).ok()?;
+        Some(dest)
+    }
+
+    // =====================================================================
+    // Access decisions (human-initiated)
+    // =====================================================================
+
+    pub async fn decide(
+        self: &Arc<Self>,
+        id: &str,
+        approve: bool,
+        mode: Option<Mode>,
+        expires_at: Option<i64>,
+    ) -> Result<Value> {
+        let (req, grant) = {
+            let db = self.db();
+            let req = db
+                .request(id)?
+                .filter(|r| r.direction == "in")
+                .ok_or_else(|| anyhow!("no incoming access request with id {id}"))?;
+            if req.status != "pending" {
+                bail!("request {id} is already {}", req.status);
+            }
+            if approve {
+                if db.share(&req.share)?.is_none() {
+                    db.set_request_status(id, "cancelled")?;
+                    bail!("share '{}' no longer exists", req.share);
+                }
+                if db.contact_by_id(&req.peer)?.is_none() {
+                    db.set_request_status(id, "cancelled")?;
+                    bail!("the requesting peer was removed");
+                }
+                let mode = mode.unwrap_or(req.mode).min(req.mode);
+                let g = db.add_grant(&req.peer, &req.share, mode, expires_at)?;
+                db.set_request_status(id, "approved")?;
+                db.audit(&req.peer, "approve", Some(&req.share), None, true, Some(mode.as_str()));
+                (req, Some(g))
+            } else {
+                db.set_request_status(id, "denied")?;
+                db.audit(&req.peer, "deny", Some(&req.share), None, true, None);
+                (req, None)
+            }
+        };
+        let (body, data) = match &grant {
+            Some(g) => (
+                format!(
+                    "Approved your request: you now have {} access to share '{}'{}.",
+                    g.mode,
+                    g.share,
+                    expiry_text(g.expires_at)
+                ),
+                json!({"type": "access_decision", "request_id": req.remote_id, "share": g.share,
+                       "decision": "approved", "mode": g.mode, "expires_at": g.expires_at}),
+            ),
+            None => (
+                format!(
+                    "Denied your request for {} access to share '{}'.",
+                    req.mode, req.share
+                ),
+                json!({"type": "access_decision", "request_id": req.remote_id, "share": req.share,
+                       "decision": "denied"}),
+            ),
+        };
+        self.queue_message(&req.peer, "event", body, Some(data));
+        Ok(json!({
+            "request": id,
+            "peer": self.peer_label(&req.peer),
+            "share": req.share,
+            "decision": if grant.is_some() { "approved" } else { "denied" },
+            "grant": grant,
+        }))
+    }
+
+    pub fn grant_direct(
+        self: &Arc<Self>,
+        peer: &str,
+        share: &str,
+        mode: Mode,
+        expires_at: Option<i64>,
+    ) -> Result<Value> {
+        let (id, name) = self.resolve_peer(peer)?;
+        let id_s = id.to_string();
+        let g = {
+            let db = self.db();
+            if db.share(share)?.is_none() {
+                bail!("no share named '{share}'");
+            }
+            let g = db.add_grant(&id_s, share, mode, expires_at)?;
+            db.audit(&id_s, "grant", Some(share), None, true, Some(mode.as_str()));
+            g
+        };
+        self.queue_message(
+            &id_s,
+            "event",
+            format!(
+                "Gave you {} access to share '{}'{}.",
+                mode,
+                share,
+                expiry_text(expires_at)
+            ),
+            Some(json!({"type": "grant_issued", "share": share, "mode": mode, "expires_at": expires_at})),
+        );
+        Ok(json!({"grant": g, "peer": name}))
+    }
+
+    pub fn revoke(self: &Arc<Self>, grant_id: &str) -> Result<Value> {
+        let g = {
+            let db = self.db();
+            let g = db
+                .grant(grant_id)?
+                .ok_or_else(|| anyhow!("no active grant with id {grant_id}"))?;
+            db.revoke_grant(grant_id)?;
+            db.audit(&g.peer, "revoke", Some(&g.share), None, true, None);
+            g
+        };
+        // Tell the peer only if no other grant on the share remains.
+        let remaining = self.db().effective_grant(&g.peer, &g.share)?;
+        let data = match &remaining {
+            None => json!({"type": "grant_revoked", "share": g.share}),
+            Some(r) => json!({"type": "grant_issued", "share": r.share, "mode": r.mode, "expires_at": r.expires_at}),
+        };
+        self.queue_message(
+            &g.peer,
+            "event",
+            format!("Revoked your {} access to share '{}'.", g.mode, g.share),
+            Some(data),
+        );
+        Ok(json!({"revoked": grant_id, "peer": self.peer_label(&g.peer), "share": g.share}))
+    }
+
+    // =====================================================================
+    // Client side
+    // =====================================================================
+
+    fn addr_for(&self, id: EndpointId) -> EndpointAddr {
+        let stored = self
+            .db()
+            .contact_by_id(&id.to_string())
+            .ok()
+            .flatten()
+            .and_then(|c| c.addr)
+            .and_then(|a| serde_json::from_str::<EndpointAddr>(&a).ok())
+            .filter(|a| a.id == id);
+        stored.unwrap_or_else(|| EndpointAddr::new(id))
+    }
+
+    async fn connection(&self, id: EndpointId, fresh: bool) -> Result<(Connection, bool)> {
+        if !fresh {
+            if let Some(c) = self.conns.lock().await.get(&id) {
+                if c.close_reason().is_none() {
+                    return Ok((c.clone(), true));
+                }
+            }
+        }
+        let addr = self.addr_for(id);
+        let label = self.peer_label(&id.to_string());
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
+            .await
+            .map_err(|_| anyhow!("timed out connecting to {label} (is its agentlink daemon running?)"))?
+            .map_err(|e| net_err(&label, &anyhow!(e)))?;
+        self.conns.lock().await.insert(id, conn.clone());
+        let announce = conn.clone();
+        let my_addr = self.endpoint.addr();
+        tokio::spawn(async move {
+            let res: Result<()> = async {
+                let (mut s, mut r) = announce.open_bi().await?;
+                write_frame(&mut s, &Req::Hello { addr: Some(my_addr) }).await?;
+                s.finish()?;
+                let _: Resp = tokio::time::timeout(HEADER_TIMEOUT, read_frame(&mut r))
+                    .await
+                    .map_err(|_| anyhow!("timeout"))??;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = res {
+                debug!("address announcement failed: {e:#}");
+            }
+        });
+        Ok((conn, false))
+    }
+
+    /// Opens a stream, transparently replacing a dead cached connection.
+    async fn open(&self, id: EndpointId) -> Result<(SendStream, RecvStream, bool)> {
+        let (conn, cached) = self.connection(id, false).await?;
+        match conn.open_bi().await {
+            Ok((s, r)) => Ok((s, r, cached)),
+            Err(e) if cached => {
+                debug!("cached connection unusable ({e}), reconnecting");
+                let (conn, _) = self.connection(id, true).await?;
+                let (s, r) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| net_err(&self.peer_label(&id.to_string()), &anyhow!(e)))?;
+                Ok((s, r, false))
+            }
+            Err(e) => Err(net_err(&self.peer_label(&id.to_string()), &anyhow!(e))),
+        }
+    }
+
+    /// Sends a request header and reads the first response frame. If a cached
+    /// connection turns out to be dead (e.g. the peer restarted or dropped us),
+    /// retries once on a fresh connection. Safe because nothing beyond the
+    /// header has been sent yet. `finish` closes our side after the header.
+    async fn start(&self, id: EndpointId, req: &Req, finish: bool) -> Result<(SendStream, RecvStream, Resp)> {
+        for attempt in 0..2 {
+            let (mut s, mut r, cached) = self.open(id).await?;
+            let res: Result<Resp> = async {
+                write_frame(&mut s, req).await?;
+                if finish {
+                    s.finish()?;
+                }
+                tokio::time::timeout(HEADER_TIMEOUT, read_frame(&mut r))
+                    .await
+                    .map_err(|_| anyhow!("timed out waiting for {}", self.peer_label(&id.to_string())))?
+            }
+            .await;
+            match res {
+                Ok(resp) => return Ok((s, r, resp)),
+                Err(_) if cached && attempt == 0 => {
+                    debug!("cached connection failed; retrying on a fresh one");
+                    self.conns.lock().await.remove(&id);
+                }
+                Err(e) => return Err(net_err(&self.peer_label(&id.to_string()), &e)),
+            }
+        }
+        unreachable!("second attempt always returns")
+    }
+
+    pub async fn rpc(&self, id: EndpointId, req: &Req) -> Result<Resp> {
+        Ok(self.start(id, req, true).await?.2)
+    }
+
+    fn remote_err(&self, peer_name: &str, resp: Resp) -> anyhow::Error {
+        match resp {
+            Resp::Err { code, .. } => {
+                let (code, text) = describe_code(&code);
+                anyhow!("{peer_name} refused: {text} ({code})")
+            }
+            _ => anyhow!("unexpected response from {peer_name}"),
+        }
+    }
+
+    pub async fn ping(&self, who: &str) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        let start = std::time::Instant::now();
+        match self.rpc(id, &Req::Hello { addr: None }).await? {
+            Resp::Hello { .. } => Ok(json!({
+                "peer": name,
+                "rtt_ms": start.elapsed().as_millis() as u64,
+            })),
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    pub async fn remote_shares(&self, who: &str) -> Result<Vec<RemoteShare>> {
+        let (id, name) = self.resolve_peer(who)?;
+        match self.rpc(id, &Req::ListShares).await? {
+            Resp::Shares { mut shares } => {
+                // Share names come from the peer: accept only well-formed ones.
+                shares.retain(|s| crate::config::valid_name(&s.name));
+                let db = self.db();
+                let id_s = id.to_string();
+                let mut seen = HashSet::new();
+                for s in &shares {
+                    seen.insert(s.name.clone());
+                    match s.access {
+                        Some(m) => db.set_held(&id_s, &s.name, m, s.expires_at)?,
+                        None => db.remove_held(&id_s, &s.name)?,
+                    }
+                }
+                for h in db.held()?.into_iter().filter(|h| h.peer == id_s) {
+                    if !seen.contains(&h.share) {
+                        db.remove_held(&id_s, &h.share)?;
+                    }
+                }
+                Ok(shares)
+            }
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    pub async fn remote_list(
+        &self,
+        who: &str,
+        share: &str,
+        path: &str,
+        recursive: bool,
+        limit: usize,
+    ) -> Result<(Vec<Entry>, bool)> {
+        let (id, name) = self.resolve_peer(who)?;
+        let req = Req::List {
+            share: share.into(),
+            path: path.into(),
+            recursive,
+            limit,
+        };
+        match self.rpc(id, &req).await? {
+            Resp::Entries { entries, truncated } => Ok((entries, truncated)),
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    pub async fn remote_stat(&self, who: &str, share: &str, path: &str) -> Result<Entry> {
+        let (id, name) = self.resolve_peer(who)?;
+        let req = Req::Stat {
+            share: share.into(),
+            path: path.into(),
+        };
+        match self.rpc(id, &req).await? {
+            Resp::Stat { entry } => Ok(entry),
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    /// Reads up to `max` bytes (capped at MAX_READ_BYTES). Returns (bytes, total size).
+    pub async fn remote_read(
+        &self,
+        who: &str,
+        share: &str,
+        path: &str,
+        offset: u64,
+        max: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        let (id, name) = self.resolve_peer(who)?;
+        let max = max.min(MAX_READ_BYTES);
+        let req = Req::Read {
+            share: share.into(),
+            path: path.into(),
+            offset,
+            len: Some(max),
+        };
+        let (_s, mut r, resp) = self.start(id, &req, true).await?;
+        let Resp::Data { len, size, .. } = resp else {
+            return Err(self.remote_err(&name, resp));
+        };
+        if len > max {
+            bail!("{name} sent more data than requested");
+        }
+        let mut buf = Vec::with_capacity(len as usize);
+        (&mut r)
+            .take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| net_err(&name, &anyhow!(e)))?;
+        if buf.len() as u64 != len {
+            bail!("transfer from {name} was cut short");
+        }
+        Ok((buf, size))
+    }
+
+    /// Downloads a file or directory into `target`. Returns a summary.
+    pub async fn fetch(
+        &self,
+        who: &str,
+        share: &str,
+        path: &str,
+        target: &FetchTarget,
+        overwrite: bool,
+        max_total: u64,
+    ) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        let entry = self.remote_stat(who, share, path).await?;
+        let root = Dir::open(&target.root, target.follow_root)
+            .with_context(|| format!("opening {}", target.root.display()))?;
+        let shown = target.display();
+        if entry.kind == "dir" {
+            let (entries, truncated) = self
+                .remote_list(who, share, path, true, MAX_LIST_ENTRIES)
+                .await?;
+            let base = crate::sandbox::normalize_rel(path)
+                .map_err(|e| anyhow!("{e}"))?
+                .join("/");
+            let dest = root
+                .walk(&target.rel, true)
+                .with_context(|| format!("creating {shown}"))?;
+            // A project root is full of files that tools load automatically;
+            // never spill a peer's directory tree straight into one.
+            if dest.kind(".git")?.is_some() {
+                bail!(
+                    "{shown} is the root of a git repository; download directories into a subdirectory instead (e.g. {}/from-{name})",
+                    shown.trim_end_matches('/')
+                );
+            }
+            let dest_real = dest.real_path().ok();
+            let rels: Vec<String> = entries
+                .iter()
+                .filter_map(|e| {
+                    if base.is_empty() {
+                        Some(e.path.clone())
+                    } else {
+                        e.path.strip_prefix(&format!("{base}/")).map(|s| s.to_string())
+                    }
+                })
+                .collect();
+            let repos = bare_repo_dirs(&rels);
+            let mut files = 0u64;
+            let mut bytes = 0u64;
+            let mut skipped = Vec::new();
+            for e in entries.iter().filter(|e| e.kind == "file") {
+                let sub = if base.is_empty() {
+                    e.path.as_str()
+                } else {
+                    match e.path.strip_prefix(&format!("{base}/")) {
+                        Some(s) => s,
+                        None => {
+                            skipped.push(format!("{}: outside the requested directory", clean_text(&e.path, 200)));
+                            continue;
+                        }
+                    }
+                };
+                let comps = match local_write_rel(sub) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        skipped.push(clean_text(&err.to_string(), 300));
+                        continue;
+                    }
+                };
+                let (fname, parents) = comps.split_last().expect("non-empty");
+                let folded: Vec<String> = parents.iter().map(|p| fold(p)).collect();
+                if repos.contains(&folded.join("/")) && matches!(fold(fname).as_str(), "config" | "head")
+                    || folded.iter().enumerate().any(|(i, p)| {
+                        p == "hooks" && repos.contains(&folded[..i].join("/"))
+                    })
+                {
+                    skipped.push(format!("{sub}: looks like git repository internals (refused)"));
+                    continue;
+                }
+                if bytes + e.size > max_total {
+                    skipped.push(format!("stopped: size limit of {max_total} bytes reached"));
+                    break;
+                }
+                let leaf = match dest.walk(parents, true) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        skipped.push(format!("{sub}: {err}"));
+                        continue;
+                    }
+                };
+                // Re-check with the directory names the filesystem actually
+                // resolved (case/Unicode-insensitive lookups can land in an
+                // existing protected directory).
+                let on_disk_ok = match (dest_real.as_ref(), leaf.real_path()) {
+                    (Some(base_real), Ok(leaf_real)) => match leaf_real.strip_prefix(base_real) {
+                        Ok(rel) => {
+                            let mut comps: Vec<String> = rel
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect();
+                            comps.push(fname.clone());
+                            !crate::sandbox::is_protected_local(&comps)?
+                        }
+                        Err(_) => false,
+                    },
+                    _ => false,
+                };
+                if !on_disk_ok {
+                    skipped.push(format!("{sub}: refused (resolves to a protected location)"));
+                    continue;
+                }
+                match self
+                    .fetch_file(id, &name, share, &e.path, e, &leaf, fname, overwrite, max_total - bytes)
+                    .await
+                {
+                    Ok(n) => {
+                        files += 1;
+                        bytes += n;
+                    }
+                    Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
+                }
+            }
+            Ok(json!({
+                "peer": name, "share": share, "path": path, "dest": shown,
+                "files": files, "bytes": bytes, "truncated_listing": truncated, "skipped": skipped,
+            }))
+        } else {
+            if entry.size > max_total {
+                bail!("file is {} bytes, above the {max_total} byte limit", entry.size);
+            }
+            let remote_name = entry.path.rsplit('/').next().unwrap_or("download").to_string();
+            let into_dir = target.rel.is_empty() || root.walk(&target.rel, false).is_ok();
+            let (leaf, fname, shown) = if into_dir {
+                let comps = local_write_rel(&remote_name)?;
+                let dir = root.walk(&target.rel, false)?;
+                (dir, comps[0].clone(), format!("{}/{}", shown.trim_end_matches('/'), comps[0]))
+            } else {
+                let (fname, parents) = target.rel.split_last().expect("non-empty");
+                (root.walk(parents, true)?, fname.clone(), shown)
+            };
+            let n = self
+                .fetch_file(id, &name, share, &entry.path, &entry, &leaf, &fname, overwrite, max_total)
+                .await?;
+            Ok(json!({"peer": name, "share": share, "path": path, "dest": shown, "files": 1, "bytes": n}))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_file(
+        &self,
+        id: EndpointId,
+        name: &str,
+        share: &str,
+        rpath: &str,
+        entry: &Entry,
+        leaf: &Dir,
+        fname: &str,
+        overwrite: bool,
+        max: u64,
+    ) -> Result<u64> {
+        match leaf.kind(fname)? {
+            Some((Kind::File, _)) if !overwrite => {
+                bail!("already exists (pass overwrite to replace it)")
+            }
+            Some((Kind::File, _)) | None => {}
+            Some(_) => bail!("destination exists and is not a regular file"),
+        }
+        let partial = format!("{fname}.agentlink-partial");
+        let marker = format!("{fname}.agentlink-partial.json");
+        let want = json!({"size": entry.size, "mtime": entry.mtime, "share": share, "path": rpath, "peer": id.to_string()})
+            .to_string();
+        for attempt in 0..2 {
+            // Resume only from a partial file we created ourselves (matching
+            // marker, a single link, not a symlink); otherwise start fresh.
+            let mut resumed = None;
+            if attempt == 0 && leaf.read_small(&marker, 4096).ok().as_deref() == Some(want.as_bytes()) {
+                if let Ok(f) = leaf.open_file(&partial, libc::O_WRONLY | libc::O_APPEND, 0) {
+                    let m = f.metadata()?;
+                    if m.nlink() == 1 && m.len() <= entry.size {
+                        resumed = Some((f, m.len()));
+                    }
+                }
+            }
+            let (f, offset) = match resumed {
+                Some(x) => x,
+                None => {
+                    match leaf.kind(&partial)? {
+                        Some((Kind::Dir, _)) => bail!("refusing to replace directory {partial}"),
+                        Some(_) => leaf.remove(&partial)?,
+                        None => {}
+                    }
+                    leaf.write_small(&marker, want.as_bytes())?;
+                    let f = leaf.open_file(
+                        &partial,
+                        libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL,
+                        0o644,
+                    )?;
+                    (f, 0)
+                }
+            };
+            let req = Req::Read {
+                share: share.into(),
+                path: rpath.into(),
+                offset,
+                len: None,
+            };
+            let (_s, mut r, resp) = self.start(id, &req, true).await?;
+            let Resp::Data { len, size, mtime } = resp else {
+                return Err(self.remote_err(name, resp));
+            };
+            if (size != entry.size || mtime != entry.mtime) && offset > 0 && attempt == 0 {
+                drop(f);
+                let _ = leaf.remove(&partial);
+                let _ = leaf.remove(&marker);
+                continue; // file changed remotely: restart from scratch
+            }
+            if offset + len != size || size > max {
+                drop(f);
+                let _ = leaf.remove(&marker);
+                if offset == 0 {
+                    let _ = leaf.remove(&partial);
+                }
+                bail!("{name} sent an inconsistent or oversized file");
+            }
+            let mut f = tokio::fs::File::from_std(f);
+            let n = copy_idle(&mut (&mut r).take(len), &mut f, IDLE_TIMEOUT).await?;
+            f.sync_all().await?;
+            drop(f);
+            if n != len {
+                bail!("transfer interrupted after {} of {size} bytes; run fetch again to resume", offset + n);
+            }
+            match leaf.kind(fname)? {
+                Some((Kind::File, _)) if !overwrite => bail!("already exists (pass overwrite to replace it)"),
+                Some((Kind::File, _)) | None => {}
+                Some(_) => bail!("destination exists and is not a regular file"),
+            }
+            leaf.rename(&partial, fname)?;
+            let _ = leaf.remove(&marker);
+            return Ok(size);
+        }
+        bail!("file kept changing on {name} while downloading")
+    }
+
+    pub async fn remote_write(
+        &self,
+        who: &str,
+        share: &str,
+        path: &str,
+        source: WriteSource,
+    ) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        let len = match &source {
+            WriteSource::Bytes(b) => b.len() as u64,
+            WriteSource::File(f) => f.metadata()?.len(),
+        };
+        if len > MAX_WRITE_BYTES {
+            bail!("file is too large to upload ({len} bytes)");
+        }
+        let req = Req::Write {
+            share: share.into(),
+            path: path.into(),
+            len,
+        };
+        let (mut s, mut r, resp) = self.start(id, &req, false).await?;
+        if !matches!(resp, Resp::Ready) {
+            let _ = s.finish();
+            return Err(self.remote_err(&name, resp));
+        }
+        let lost = |e: std::io::Error| net_err(&name, &anyhow!(e));
+        match source {
+            WriteSource::Bytes(b) => s.write_all(&b).await.map_err(|e| lost(e.into()))?,
+            WriteSource::File(f) => {
+                let f = tokio::fs::File::from_std(f);
+                let n = tokio::io::copy(&mut f.take(len), &mut s).await.map_err(lost)?;
+                if n != len {
+                    bail!("the file changed size while uploading");
+                }
+            }
+        }
+        s.finish().map_err(|e| net_err(&name, &anyhow!(e)))?;
+        let resp: Resp = tokio::time::timeout(Duration::from_secs(300), read_frame(&mut r))
+            .await
+            .map_err(|_| anyhow!("timed out waiting for {name} to confirm the write"))?
+            .map_err(|e| net_err(&name, &e))?;
+        match resp {
+            Resp::Written { size } => Ok(json!({"peer": name, "share": share, "path": path, "bytes": size})),
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    pub async fn request_access(
+        &self,
+        who: &str,
+        share: &str,
+        mode: Mode,
+        reason: &str,
+    ) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        let id_s = id.to_string();
+        if reason.trim().is_empty() {
+            bail!("a reason is required so the owner can decide");
+        }
+        let reason = clean_text(reason, MAX_REASON_BYTES).replace(['\n', '\t'], " ");
+        let local_id = new_id();
+        let req = Req::RequestAccess {
+            id: local_id.clone(),
+            share: share.into(),
+            mode,
+            reason: reason.clone(),
+        };
+        let resp = self.rpc(id, &req).await?;
+        let db = self.db();
+        let row = |status: &str, remote: Option<String>| RequestRow {
+            id: local_id.clone(),
+            direction: "out".into(),
+            peer: id_s.clone(),
+            share: share.into(),
+            mode,
+            reason: reason.clone(),
+            status: status.into(),
+            remote_id: remote,
+            created_at: now(),
+            decided_at: None,
+        };
+        match resp {
+            Resp::Pending { request_id } => {
+                if let Some(existing) = db.out_request_by_remote(&id_s, &request_id)? {
+                    return Ok(json!({"status": "pending", "request_id": existing.id, "peer": name,
+                        "note": "an identical request is already waiting for the owner"}));
+                }
+                db.add_request(&row("pending", None))?;
+                Ok(json!({"status": "pending", "request_id": local_id, "peer": name,
+                    "note": "the owner must approve; you will get an inbox event when they decide"}))
+            }
+            Resp::AlreadyGranted { grant } => {
+                db.set_held(&id_s, share, grant.mode, grant.expires_at)?;
+                Ok(json!({"status": "already_granted", "peer": name,
+                          "grant": {"share": share, "mode": grant.mode, "expires_at": grant.expires_at}}))
+            }
+            other => {
+                drop(db);
+                Err(self.remote_err(&name, other))
+            }
+        }
+    }
+
+    /// Queues a message for delivery by the outbox loop.
+    pub fn queue_message(&self, peer: &str, kind: &str, body: String, data: Option<Value>) -> String {
+        let id = new_id();
+        let _ = self.db().add_message(&MessageRow {
+            id: id.clone(),
+            direction: "out".into(),
+            peer: peer.into(),
+            kind: kind.into(),
+            body,
+            data,
+            created_at: now(),
+            read: true,
+            delivered: false,
+        });
+        self.outbox_kick.notify_one();
+        id
+    }
+
+    pub async fn send_text(&self, who: &str, text: &str) -> Result<Value> {
+        let (id, name) = self.resolve_peer(who)?;
+        if text.trim().is_empty() {
+            bail!("message is empty");
+        }
+        if text.len() > MAX_MESSAGE_BYTES {
+            bail!("message is too long (max {MAX_MESSAGE_BYTES} bytes)");
+        }
+        let msg_id = new_id();
+        let m = MessageRow {
+            id: msg_id.clone(),
+            direction: "out".into(),
+            peer: id.to_string(),
+            kind: "text".into(),
+            body: text.into(),
+            data: None,
+            created_at: now(),
+            read: true,
+            delivered: false,
+        };
+        self.db().add_message(&m)?;
+        match tokio::time::timeout(Duration::from_secs(25), self.deliver(&m)).await {
+            Ok(Ok(())) => {
+                self.db().mark_delivered(&m.peer, &msg_id)?;
+                Ok(json!({"status": "delivered", "to": name, "id": msg_id}))
+            }
+            Ok(Err(e)) if is_permanent(&e) => {
+                self.db().mark_delivered(&m.peer, &msg_id)?;
+                Err(e)
+            }
+            Ok(Err(e)) => Ok(json!({"status": "queued", "to": name, "id": msg_id,
+                "note": format!("{name} is not reachable right now ({}); it will be delivered automatically when they come online",
+                    clean_text(&format!("{e:#}"), 200).replace('\n', " "))})),
+            Err(_) => Ok(json!({"status": "queued", "to": name, "id": msg_id,
+                "note": format!("{name} is not reachable right now; it will be delivered automatically when they come online")})),
+        }
+    }
+
+    async fn deliver(&self, m: &MessageRow) -> Result<()> {
+        let id: EndpointId = m.peer.parse()?;
+        let req = Req::Message {
+            id: m.id.clone(),
+            kind: m.kind.clone(),
+            body: m.body.clone(),
+            data: m.data.clone(),
+            sent_at: m.created_at,
+        };
+        let name = self.peer_label(&m.peer);
+        match self.rpc(id, &req).await? {
+            Resp::Ok => Ok(()),
+            other => Err(self.remote_err(&name, other)),
+        }
+    }
+
+    pub async fn outbox_loop(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                _ = self.outbox_kick.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+                _ = self.shutdown.notified() => return,
+            }
+            let pending = match self.db().undelivered() {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("outbox: {e:#}");
+                    continue;
+                }
+            };
+            let mut unreachable = HashSet::new();
+            for m in pending {
+                if unreachable.contains(&m.peer) {
+                    continue;
+                }
+                if now() - m.created_at > MESSAGE_TTL_SECS {
+                    let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    continue;
+                }
+                match tokio::time::timeout(Duration::from_secs(30), self.deliver(&m)).await {
+                    Ok(Ok(())) => {
+                        let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    }
+                    Ok(Err(e)) if is_permanent(&e) => {
+                        warn!("dropping message {} to {}: {e:#}", m.id, m.peer);
+                        let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    }
+                    Ok(Err(e)) => {
+                        debug!("outbox: {} unreachable: {e:#}", m.peer);
+                        unreachable.insert(m.peer.clone());
+                    }
+                    Err(_) => {
+                        unreachable.insert(m.peer.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn current_addr(&self) -> EndpointAddr {
+        let addr = self.endpoint.addr();
+        if addr.relay_urls().next().is_some() {
+            return addr;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(8), self.endpoint.online()).await;
+        self.endpoint.addr()
+    }
+
+    pub async fn create_invite(
+        &self,
+        share: Option<String>,
+        mode: Option<Mode>,
+        ttl_secs: i64,
+        label: Option<String>,
+    ) -> Result<Value> {
+        let mode = match (&share, mode) {
+            (Some(s), m) => {
+                if self.db().share(s)?.is_none() {
+                    bail!("no share named '{s}' (create it with `agentlink share add`)");
+                }
+                Some(m.unwrap_or(Mode::Read))
+            }
+            (None, Some(_)) => bail!("--mode needs --share"),
+            (None, None) => None,
+        };
+        if let Some(l) = &label {
+            if !crate::config::valid_name(l) {
+                bail!("invalid peer name {l:?} (use lowercase letters, digits, - and _)");
+            }
+        }
+        if !(60..=30 * 86400).contains(&ttl_secs) {
+            bail!("invite lifetime must be between 1 minute and 30 days");
+        }
+        let token = random_token();
+        let expires_at = now() + ttl_secs;
+        {
+            let db = self.db();
+            db.purge_invites()?;
+            db.add_invite(&token, share.as_deref(), mode, expires_at, label.as_deref())?;
+        }
+        let addr = self.current_addr().await;
+        let code = encode_invite(&addr, &token, &self.name)?;
+        Ok(json!({"code": code, "share": share, "mode": mode, "expires_at": expires_at,
+                  "single_use": true, "reachable_via_relay": addr.relay_urls().next().is_some()}))
+    }
+
+    pub async fn join(&self, code: &str, as_name: Option<String>) -> Result<Value> {
+        let inv = decode_invite(code)?;
+        let id = inv.i;
+        if id == self.id() {
+            bail!("this is your own invite code");
+        }
+        if let Some(n) = &as_name {
+            if !crate::config::valid_name(n) {
+                bail!("invalid peer name {n:?} (use lowercase letters, digits, - and _)");
+            }
+            if let Some(c) = self.db().contact_by_name(n)? {
+                if c.id != id.to_string() {
+                    bail!("you already have a different peer named '{n}'");
+                }
+            }
+        }
+        // Invites are single use, so never retry; use a dedicated connection.
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inv.addr(), ALPN))
+            .await
+            .map_err(|_| anyhow!("timed out connecting to the inviter (is their agentlink running?)"))?
+            .map_err(|e| net_err("the inviter", &anyhow!(e)))?;
+        let resp: Result<Resp> = async {
+            let (mut s, mut r) = conn.open_bi().await?;
+            write_frame(
+                &mut s,
+                &Req::RedeemInvite {
+                    token: inv.t.clone(),
+                    name: self.name.clone(),
+                    addr: Some(self.current_addr().await),
+                },
+            )
+            .await?;
+            s.finish()?;
+            tokio::time::timeout(HEADER_TIMEOUT, read_frame(&mut r))
+                .await
+                .map_err(|_| anyhow!("timed out waiting for the inviter"))?
+        }
+        .await;
+        conn.close(0u32.into(), b"joined");
+        let resp = resp.map_err(|e| net_err("the inviter", &e))?;
+        let (remote_name, grant) = match resp {
+            Resp::Invited { name, grant } => (
+                crate::config::sanitize_name(&clean_text(&name, 64)),
+                grant.filter(|g| crate::config::valid_name(&g.share)),
+            ),
+            other => return Err(self.remote_err("inviter", other)),
+        };
+        let addr_json = serde_json::to_string(&inv.addr())?;
+        let contact = {
+            let db = self.db();
+            let hint = as_name.clone().unwrap_or_else(|| remote_name.clone());
+            let mut c = db.add_contact(&id.to_string(), &hint, Some(&addr_json))?;
+            if let Some(n) = as_name {
+                if c.name != n {
+                    db.rename_contact(&c.id, &n)?;
+                    c.name = n;
+                }
+            }
+            if let Some(g) = &grant {
+                db.set_held(&c.id, &g.share, g.mode, g.expires_at)?;
+            }
+            c
+        };
+        info!("paired with {} ({})", contact.name, id);
+        Ok(json!({"peer": contact.name, "id": id.to_string(), "their_name": remote_name, "grant": grant}))
+    }
+}
+
+/// Replaces a network-layer error with fixed text. QUIC close frames carry a
+/// free-form reason chosen by the remote side; it must never reach a user's
+/// terminal or an agent, so only the category is kept.
+fn net_err(peer: &str, e: &anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<serde_json::Error>().is_some() {
+        return anyhow!("{peer} sent an invalid response");
+    }
+    let s = format!("{e:#}").to_ascii_lowercase();
+    if s.contains("oversized frame") {
+        anyhow!("{peer} sent an invalid response")
+    } else if s.contains("closed by peer") || s.contains("aborted by peer") || s.contains("closed by remote") {
+        anyhow!("the connection was closed by {peer}")
+    } else if s.contains("timed out") || s.contains("timeout") {
+        anyhow!("the connection to {peer} timed out (is its agentlink daemon running?)")
+    } else if s.contains("reset") {
+        anyhow!("the connection to {peer} was reset")
+    } else {
+        anyhow!("the connection to {peer} failed")
+    }
+}
+
+/// Copies until EOF, aborting if no data arrives for `idle`. Read-side
+/// (network) errors are reported with fixed text.
+async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = tokio::time::timeout(idle, r.read(&mut buf))
+            .await
+            .map_err(|_| anyhow!("transfer stalled"))?
+            .map_err(|_| anyhow!("the connection was lost during the transfer"))?;
+        if n == 0 {
+            return Ok(total);
+        }
+        w.write_all(&buf[..n]).await?;
+        total += n as u64;
+    }
+}
+
+/// Local, fixed descriptions for protocol error codes, so text chosen by a
+/// remote peer never reaches the user's terminal or agent as an error message.
+fn describe_code(code: &str) -> (&'static str, &'static str) {
+    match code {
+        "not_found" => ("not_found", "no such share or file (or you have no access to it)"),
+        "forbidden" => ("forbidden", "no access, or read-only access, to this share; ask the owner with request_access"),
+        "invalid_path" => ("invalid_path", "invalid or unsafe path"),
+        "forbidden_path" => ("forbidden_path", "that path is protected and cannot be written"),
+        "not_a_file" => ("not_a_file", "that path is a directory"),
+        "rate_limited" => ("rate_limited", "rate limited; try again later"),
+        "too_large" => ("too_large", "too large"),
+        "incomplete" => ("incomplete", "the transfer was incomplete"),
+        "busy" => ("busy", "the peer is busy; try again"),
+        "not_paired" => ("not_paired", "the peer does not know you (never paired, or you were removed)"),
+        "invalid_invite" => ("invalid_invite", "invite code is invalid, expired or already used"),
+        "share_unavailable" => ("share_unavailable", "the shared folder is currently unavailable on the peer"),
+        "no_space" => ("no_space", "the peer's disk is too full"),
+        "revoked" => ("revoked", "access was revoked during the transfer"),
+        "bad_request" => ("bad_request", "the peer rejected the request as malformed"),
+        "internal" => ("internal", "the peer hit an internal error"),
+        "io_error" => ("io_error", "the peer hit a file system error"),
+        _ => ("unknown", "the peer refused the request"),
+    }
+}
+
+fn is_permanent(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    ["(not_paired)", "(bad_request)", "(too_large)"]
+        .iter()
+        .any(|c| s.contains(c))
+}
+
+fn expiry_text(expires_at: Option<i64>) -> String {
+    match expires_at {
+        Some(t) => format!(
+            " until {}",
+            humantime::format_rfc3339_seconds(
+                std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64)
+            )
+        ),
+        None => String::new(),
+    }
+}
+
+fn op_name(req: &Req) -> &'static str {
+    match req {
+        Req::Hello { .. } => "hello",
+        Req::RedeemInvite { .. } => "join",
+        Req::Message { .. } => "message",
+        Req::RequestAccess { .. } => "request_access",
+        Req::ListShares => "list_shares",
+        Req::List { .. } => "list",
+        Req::Stat { .. } => "stat",
+        Req::Read { .. } => "read",
+        Req::Write { .. } => "write",
+    }
+}
+
+/// Applies a structured event from `peer`. Events can only affect our cached
+/// view of that same peer's shares, so a malicious peer cannot forge grants
+/// on anyone else's behalf.
+fn apply_event(db: &Store, peer: &str, d: &Value) {
+    let s = |k: &str| d.get(k).and_then(|v| v.as_str()).map(|v| v.to_string());
+    let share = match s("share") {
+        Some(sh) if crate::config::valid_name(&sh) => sh,
+        _ => return,
+    };
+    let mode = s("mode").and_then(|m| Mode::parse(&m).ok());
+    let expires_at = d.get("expires_at").and_then(|v| v.as_i64());
+    match s("type").as_deref() {
+        Some("access_decision") => {
+            let approved = s("decision").as_deref() == Some("approved");
+            if let Some(rid) = s("request_id") {
+                if let Ok(Some(r)) = db.out_request_by_remote(peer, &rid) {
+                    let _ = db.set_request_status(&r.id, if approved { "approved" } else { "denied" });
+                }
+            }
+            if approved {
+                if let Some(m) = mode {
+                    let _ = db.set_held(peer, &share, m, expires_at);
+                }
+            }
+        }
+        Some("grant_issued") => {
+            if let Some(m) = mode {
+                let _ = db.set_held(peer, &share, m, expires_at);
+            }
+        }
+        Some("grant_revoked") => {
+            let _ = db.remove_held(peer, &share);
+        }
+        _ => {}
+    }
+}
+
+/// iroh protocol handler.
+#[derive(Debug, Clone)]
+pub struct Handler(pub Arc<Node>);
+
+impl ProtocolHandler for Handler {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let node = self.0.clone();
+        let peer = conn.remote_id();
+        let is_contact = matches!(node.db().contact_by_id(&peer.to_string()), Ok(Some(_)));
+        if !is_contact {
+            // Strangers get exactly one stream, which may only redeem an invite.
+            let Ok(_slot) = node.stranger_conns.clone().try_acquire_owned() else {
+                conn.close(1u32.into(), b"busy");
+                return Ok(());
+            };
+            if let Ok(Ok((send, recv))) =
+                tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await
+            {
+                if let Err(e) = node.clone().serve_stream(peer, send, recv).await {
+                    debug!("stranger stream from {peer}: {e:#}");
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+            }
+            conn.close(0u32.into(), b"done");
+            return Ok(());
+        }
+        node.register_conn(peer, &conn);
+        let sem = node.peer_semaphore(peer);
+        loop {
+            let (mut send, recv) = match conn.accept_bi().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                tokio::spawn(async move {
+                    let _ = write_frame(
+                        &mut send,
+                        &PErr::new("busy", "too many concurrent requests").into_resp(),
+                    )
+                    .await;
+                    let _ = send.finish();
+                });
+                continue;
+            };
+            let node = node.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = node.serve_stream(peer, send, recv).await {
+                    debug!("stream from {peer}: {e:#}");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn prune_backups(paths: &Paths, max_age_secs: i64) {
+    let Ok(shares) = std::fs::read_dir(paths.backups()) else {
+        return;
+    };
+    for share in shares.flatten() {
+        let Ok(versions) = std::fs::read_dir(share.path()) else {
+            continue;
+        };
+        for v in versions.flatten() {
+            let ts = v
+                .file_name()
+                .to_string_lossy()
+                .split('-')
+                .next()
+                .and_then(|t| t.parse::<i64>().ok());
+            if matches!(ts, Some(t) if now() - t > max_age_secs) {
+                let _ = std::fs::remove_dir_all(v.path());
+            }
+        }
+    }
+}

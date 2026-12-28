@@ -1,0 +1,831 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::proto::Mode;
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).expect("OS random number generator unavailable");
+    b
+}
+
+/// Short human-typable id for requests, grants and messages.
+pub fn new_id() -> String {
+    data_encoding::BASE32_NOPAD
+        .encode(&random_bytes::<5>())
+        .to_ascii_lowercase()
+}
+
+/// 128-bit secret used in invite codes.
+pub fn random_token() -> String {
+    data_encoding::BASE32_NOPAD
+        .encode(&random_bytes::<16>())
+        .to_ascii_lowercase()
+}
+
+/// Invite tokens are stored hashed so a leaked database cannot be used to join.
+pub fn token_hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Contact {
+    pub id: String,
+    pub name: String,
+    #[serde(skip)]
+    pub addr: Option<String>,
+    pub added_at: i64,
+    pub last_seen: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShareRow {
+    pub name: String,
+    pub path: String,
+    pub listed: bool,
+    pub excludes: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrantRow {
+    pub id: String,
+    pub peer: String,
+    pub share: String,
+    pub mode: Mode,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HeldRow {
+    pub peer: String,
+    pub share: String,
+    pub mode: Mode,
+    pub expires_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct InviteRow {
+    pub share: Option<String>,
+    pub mode: Option<Mode>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestRow {
+    pub id: String,
+    pub direction: String,
+    pub peer: String,
+    pub share: String,
+    pub mode: Mode,
+    pub reason: String,
+    pub status: String,
+    pub remote_id: Option<String>,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageRow {
+    pub id: String,
+    pub direction: String,
+    pub peer: String,
+    pub kind: String,
+    pub body: String,
+    pub data: Option<serde_json::Value>,
+    pub created_at: i64,
+    pub read: bool,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditRow {
+    pub ts: i64,
+    pub peer: String,
+    pub op: String,
+    pub share: Option<String>,
+    pub path: Option<String>,
+    pub ok: bool,
+    pub detail: Option<String>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn mode_of(s: String) -> Mode {
+    if s == "write" { Mode::Write } else { Mode::Read }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS contacts(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, addr TEXT,
+                added_at INTEGER NOT NULL, last_seen INTEGER);
+            CREATE TABLE IF NOT EXISTS shares(
+                name TEXT PRIMARY KEY, path TEXT NOT NULL, listed INTEGER NOT NULL,
+                excludes TEXT NOT NULL, created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS grants(
+                id TEXT PRIMARY KEY, peer TEXT NOT NULL, share TEXT NOT NULL, mode TEXT NOT NULL,
+                expires_at INTEGER, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS grants_peer ON grants(peer, share);
+            CREATE TABLE IF NOT EXISTS held(
+                peer TEXT NOT NULL, share TEXT NOT NULL, mode TEXT NOT NULL, expires_at INTEGER,
+                updated_at INTEGER NOT NULL, PRIMARY KEY(peer, share));
+            CREATE TABLE IF NOT EXISTS invites(
+                token_hash TEXT PRIMARY KEY, share TEXT, mode TEXT, expires_at INTEGER NOT NULL,
+                uses_left INTEGER NOT NULL, label TEXT, created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS requests(
+                id TEXT PRIMARY KEY, direction TEXT NOT NULL, peer TEXT NOT NULL, share TEXT NOT NULL,
+                mode TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, remote_id TEXT,
+                created_at INTEGER NOT NULL, decided_at INTEGER);
+            CREATE TABLE IF NOT EXISTS messages(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, direction TEXT NOT NULL,
+                peer TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, data TEXT,
+                created_at INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+                delivered INTEGER NOT NULL DEFAULT 1, attempts INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(direction, peer, id));
+            CREATE TABLE IF NOT EXISTS audit(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, peer TEXT NOT NULL,
+                op TEXT NOT NULL, share TEXT, path TEXT, ok INTEGER NOT NULL, detail TEXT);
+            "#,
+        )?;
+        conn.execute(
+            "DELETE FROM audit WHERE seq <= (SELECT MAX(seq) FROM audit) - 100000",
+            [],
+        )?;
+        // Housekeeping: old read messages and settled requests.
+        conn.execute(
+            "DELETE FROM messages WHERE read=1 AND delivered=1 AND created_at < ?1",
+            [now() - 30 * 86400],
+        )?;
+        conn.execute(
+            "DELETE FROM requests WHERE status != 'pending' AND created_at < ?1",
+            [now() - 90 * 86400],
+        )?;
+        Ok(Self { conn })
+    }
+
+    // ---- contacts ----
+
+    fn contact_from_row(r: &rusqlite::Row) -> rusqlite::Result<Contact> {
+        Ok(Contact {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            addr: r.get(2)?,
+            added_at: r.get(3)?,
+            last_seen: r.get(4)?,
+        })
+    }
+
+    pub fn contact_by_id(&self, id: &str) -> Result<Option<Contact>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,name,addr,added_at,last_seen FROM contacts WHERE id=?1",
+                [id],
+                Self::contact_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn contact_by_name(&self, name: &str) -> Result<Option<Contact>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,name,addr,added_at,last_seen FROM contacts WHERE name=?1",
+                [name],
+                Self::contact_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn contacts(&self) -> Result<Vec<Contact>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id,name,addr,added_at,last_seen FROM contacts ORDER BY name")?;
+        let rows = st.query_map([], Self::contact_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Adds a contact (or returns the existing one), choosing a unique name.
+    pub fn add_contact(&self, id: &str, name_hint: &str, addr: Option<&str>) -> Result<Contact> {
+        if let Some(c) = self.contact_by_id(id)? {
+            if addr.is_some() {
+                self.conn
+                    .execute("UPDATE contacts SET addr=?2 WHERE id=?1", params![id, addr])?;
+            }
+            return Ok(c);
+        }
+        let base = crate::config::sanitize_name(name_hint);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.contact_by_name(&name)?.is_some() {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        self.conn.execute(
+            "INSERT INTO contacts(id,name,addr,added_at,last_seen) VALUES(?1,?2,?3,?4,?4)",
+            params![id, name, addr, now()],
+        )?;
+        Ok(self.contact_by_id(id)?.expect("just inserted"))
+    }
+
+    pub fn set_contact_addr(&self, id: &str, addr: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE contacts SET addr=?2 WHERE id=?1", params![id, addr])?;
+        Ok(())
+    }
+
+    pub fn rename_contact(&self, id: &str, new_name: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE contacts SET name=?2 WHERE id=?1", params![id, new_name])?;
+        Ok(())
+    }
+
+    pub fn touch_contact(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE contacts SET last_seen=?2 WHERE id=?1", params![id, now()])?;
+        Ok(())
+    }
+
+    /// Removes a contact and everything tied to it: grants we issued to it,
+    /// grants we hold from it, pending requests and undelivered messages.
+    pub fn remove_contact(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM contacts WHERE id=?1", [id])?;
+        tx.execute("UPDATE grants SET revoked=1 WHERE peer=?1", [id])?;
+        tx.execute("DELETE FROM held WHERE peer=?1", [id])?;
+        tx.execute(
+            "UPDATE requests SET status='cancelled', decided_at=?2 WHERE peer=?1 AND status='pending'",
+            params![id, now()],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE peer=?1 AND direction='out' AND delivered=0",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- shares ----
+
+    pub fn add_share(&self, s: &ShareRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO shares(name,path,listed,excludes,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                s.name,
+                s.path,
+                s.listed,
+                serde_json::to_string(&s.excludes)?,
+                s.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_share(&self, name: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute("DELETE FROM shares WHERE name=?1", [name])?;
+        tx.execute("UPDATE grants SET revoked=1 WHERE share=?1", [name])?;
+        tx.execute(
+            "UPDATE requests SET status='cancelled', decided_at=?2 WHERE share=?1 AND direction='in' AND status='pending'",
+            params![name, now()],
+        )?;
+        tx.execute("DELETE FROM invites WHERE share=?1", [name])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    fn share_from_row(r: &rusqlite::Row) -> rusqlite::Result<ShareRow> {
+        let ex: String = r.get(3)?;
+        Ok(ShareRow {
+            name: r.get(0)?,
+            path: r.get(1)?,
+            listed: r.get(2)?,
+            excludes: serde_json::from_str(&ex).unwrap_or_default(),
+            created_at: r.get(4)?,
+        })
+    }
+
+    pub fn share(&self, name: &str) -> Result<Option<ShareRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name,path,listed,excludes,created_at FROM shares WHERE name=?1",
+                [name],
+                Self::share_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn shares(&self) -> Result<Vec<ShareRow>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name,path,listed,excludes,created_at FROM shares ORDER BY name")?;
+        let rows = st.query_map([], Self::share_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- grants we issued (authoritative) ----
+
+    pub fn add_grant(
+        &self,
+        peer: &str,
+        share: &str,
+        mode: Mode,
+        expires_at: Option<i64>,
+    ) -> Result<GrantRow> {
+        let id = new_id();
+        let created_at = now();
+        self.conn.execute(
+            "INSERT INTO grants(id,peer,share,mode,expires_at,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id, peer, share, mode.as_str(), expires_at, created_at],
+        )?;
+        Ok(GrantRow {
+            id,
+            peer: peer.into(),
+            share: share.into(),
+            mode,
+            expires_at,
+            created_at,
+        })
+    }
+
+    fn grant_from_row(r: &rusqlite::Row) -> rusqlite::Result<GrantRow> {
+        Ok(GrantRow {
+            id: r.get(0)?,
+            peer: r.get(1)?,
+            share: r.get(2)?,
+            mode: mode_of(r.get(3)?),
+            expires_at: r.get(4)?,
+            created_at: r.get(5)?,
+        })
+    }
+
+    /// Active (not revoked, not expired) grants, optionally for one peer.
+    pub fn active_grants(&self, peer: Option<&str>) -> Result<Vec<GrantRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id,peer,share,mode,expires_at,created_at FROM grants
+             WHERE revoked=0 AND (expires_at IS NULL OR expires_at > ?1)
+               AND (?2 IS NULL OR peer=?2)
+             ORDER BY share, peer",
+        )?;
+        let rows = st.query_map(params![now(), peer], Self::grant_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The strongest active grant a peer holds on a share.
+    pub fn effective_grant(&self, peer: &str, share: &str) -> Result<Option<GrantRow>> {
+        Ok(self
+            .active_grants(Some(peer))?
+            .into_iter()
+            .filter(|g| g.share == share)
+            .max_by_key(|g| (g.mode, g.expires_at.unwrap_or(i64::MAX))))
+    }
+
+    pub fn grant(&self, id: &str) -> Result<Option<GrantRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,peer,share,mode,expires_at,created_at FROM grants WHERE id=?1 AND revoked=0",
+                [id],
+                Self::grant_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn revoke_grant(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("UPDATE grants SET revoked=1 WHERE id=?1 AND revoked=0", [id])?
+            > 0)
+    }
+
+    // ---- grants we hold (informational cache, authoritative copy is remote) ----
+
+    pub fn set_held(&self, peer: &str, share: &str, mode: Mode, expires_at: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO held(peer,share,mode,expires_at,updated_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(peer,share) DO UPDATE SET mode=?3, expires_at=?4, updated_at=?5",
+            params![peer, share, mode.as_str(), expires_at, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_held(&self, peer: &str, share: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM held WHERE peer=?1 AND share=?2", [peer, share])?;
+        Ok(())
+    }
+
+    pub fn held(&self) -> Result<Vec<HeldRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT peer,share,mode,expires_at,updated_at FROM held
+             WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY peer, share",
+        )?;
+        let rows = st.query_map([now()], |r| {
+            Ok(HeldRow {
+                peer: r.get(0)?,
+                share: r.get(1)?,
+                mode: mode_of(r.get(2)?),
+                expires_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- invites ----
+
+    pub fn add_invite(
+        &self,
+        token: &str,
+        share: Option<&str>,
+        mode: Option<Mode>,
+        expires_at: i64,
+        label: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO invites(token_hash,share,mode,expires_at,uses_left,label,created_at)
+             VALUES(?1,?2,?3,?4,1,?5,?6)",
+            params![
+                token_hash(token),
+                share,
+                mode.map(|m| m.as_str()),
+                expires_at,
+                label,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically consumes a single-use invite. Returns None if the token is
+    /// unknown, used or expired.
+    pub fn redeem_invite(&self, token: &str) -> Result<Option<InviteRow>> {
+        let h = token_hash(token);
+        let tx = self.conn.unchecked_transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT share,mode,expires_at,label FROM invites
+                 WHERE token_hash=?1 AND uses_left > 0 AND expires_at > ?2",
+                params![h, now()],
+                |r| {
+                    let mode: Option<String> = r.get(1)?;
+                    Ok(InviteRow {
+                        share: r.get(0)?,
+                        mode: mode.map(mode_of),
+                        label: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            tx.execute(
+                "UPDATE invites SET uses_left = uses_left - 1 WHERE token_hash=?1",
+                [&h],
+            )?;
+        }
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn purge_invites(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM invites WHERE uses_left <= 0 OR expires_at <= ?1",
+            [now()],
+        )?;
+        Ok(())
+    }
+
+    // ---- access requests ----
+
+    pub fn add_request(&self, r: &RequestRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO requests(id,direction,peer,share,mode,reason,status,remote_id,created_at,decided_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                r.id,
+                r.direction,
+                r.peer,
+                r.share,
+                r.mode.as_str(),
+                r.reason,
+                r.status,
+                r.remote_id,
+                r.created_at,
+                r.decided_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn request_from_row(r: &rusqlite::Row) -> rusqlite::Result<RequestRow> {
+        Ok(RequestRow {
+            id: r.get(0)?,
+            direction: r.get(1)?,
+            peer: r.get(2)?,
+            share: r.get(3)?,
+            mode: mode_of(r.get(4)?),
+            reason: r.get(5)?,
+            status: r.get(6)?,
+            remote_id: r.get(7)?,
+            created_at: r.get(8)?,
+            decided_at: r.get(9)?,
+        })
+    }
+
+    const REQ_COLS: &'static str =
+        "id,direction,peer,share,mode,reason,status,remote_id,created_at,decided_at";
+
+    pub fn request(&self, id: &str) -> Result<Option<RequestRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {} FROM requests WHERE id=?1", Self::REQ_COLS),
+                [id],
+                Self::request_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn requests(&self, direction: &str, pending_only: bool) -> Result<Vec<RequestRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM requests WHERE direction=?1 AND (?2=0 OR status='pending')
+             ORDER BY created_at DESC LIMIT 200",
+            Self::REQ_COLS
+        ))?;
+        let rows = st.query_map(params![direction, pending_only], Self::request_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pending_in_from(&self, peer: &str) -> Result<Vec<RequestRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM requests WHERE direction='in' AND peer=?1 AND status='pending'",
+            Self::REQ_COLS
+        ))?;
+        let rows = st.query_map([peer], Self::request_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn out_request_by_remote(&self, peer: &str, remote_id: &str) -> Result<Option<RequestRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM requests WHERE direction='out' AND peer=?1 AND (remote_id=?2 OR id=?2)",
+                    Self::REQ_COLS
+                ),
+                [peer, remote_id],
+                Self::request_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn set_request_status(&self, id: &str, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE requests SET status=?2, decided_at=?3 WHERE id=?1",
+            params![id, status, now()],
+        )?;
+        Ok(())
+    }
+
+    // ---- messages ----
+
+    /// Stores a message. Returns false if it is a duplicate (same peer + id).
+    pub fn add_message(&self, m: &MessageRow) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO messages(id,direction,peer,kind,body,data,created_at,read,delivered)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                m.id,
+                m.direction,
+                m.peer,
+                m.kind,
+                m.body,
+                m.data.as_ref().map(|d| d.to_string()),
+                m.created_at,
+                m.read,
+                m.delivered
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    fn message_from_row(r: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
+        let data: Option<String> = r.get(5)?;
+        Ok(MessageRow {
+            id: r.get(0)?,
+            direction: r.get(1)?,
+            peer: r.get(2)?,
+            kind: r.get(3)?,
+            body: r.get(4)?,
+            data: data.and_then(|d| serde_json::from_str(&d).ok()),
+            created_at: r.get(6)?,
+            read: r.get(7)?,
+            delivered: r.get(8)?,
+        })
+    }
+
+    const MSG_COLS: &'static str = "id,direction,peer,kind,body,data,created_at,read,delivered";
+
+    /// Incoming messages, oldest first. Marks returned messages as read when asked.
+    pub fn inbox(&self, include_read: bool, limit: usize, mark_read: bool) -> Result<Vec<MessageRow>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(i64, MessageRow)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
+                 ORDER BY seq DESC LIMIT ?2",
+                Self::MSG_COLS
+            ))?;
+            let rows = st.query_map(params![include_read, limit as i64], |r| {
+                let seq: i64 = r.get(0)?;
+                let data: Option<String> = r.get(6)?;
+                Ok((
+                    seq,
+                    MessageRow {
+                        id: r.get(1)?,
+                        direction: r.get(2)?,
+                        peer: r.get(3)?,
+                        kind: r.get(4)?,
+                        body: r.get(5)?,
+                        data: data.and_then(|d| serde_json::from_str(&d).ok()),
+                        created_at: r.get(7)?,
+                        read: r.get(8)?,
+                        delivered: r.get(9)?,
+                    },
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if mark_read {
+            for (seq, _) in &rows {
+                tx.execute("UPDATE messages SET read=1 WHERE seq=?1", [seq])?;
+            }
+        }
+        tx.commit()?;
+        let mut out: Vec<MessageRow> = rows.into_iter().map(|(_, m)| m).collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn unread_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn unread_from(&self, peer: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0 AND peer=?1",
+            [peer],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn undelivered(&self) -> Result<Vec<MessageRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM messages WHERE direction='out' AND delivered=0 ORDER BY seq",
+            Self::MSG_COLS
+        ))?;
+        let rows = st.query_map([], Self::message_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_delivered(&self, peer: &str, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET delivered=1 WHERE direction='out' AND peer=?1 AND id=?2",
+            [peer, id],
+        )?;
+        Ok(())
+    }
+
+    // ---- audit ----
+
+    pub fn audit(
+        &self,
+        peer: &str,
+        op: &str,
+        share: Option<&str>,
+        path: Option<&str>,
+        ok: bool,
+        detail: Option<&str>,
+    ) {
+        let _ = self.conn.execute(
+            "INSERT INTO audit(ts,peer,op,share,path,ok,detail) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![now(), peer, op, share, path, ok, detail],
+        );
+    }
+
+    pub fn audit_log(&self, limit: usize) -> Result<Vec<AuditRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT ts,peer,op,share,path,ok,detail FROM audit ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(AuditRow {
+                ts: r.get(0)?,
+                peer: r.get(1)?,
+                op: r.get(2)?,
+                share: r.get(3)?,
+                path: r.get(4)?,
+                ok: r.get(5)?,
+                detail: r.get(6)?,
+            })
+        })?;
+        let mut out: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Store {
+        let p = std::env::temp_dir().join(format!("agentlink-store-{}.db", new_id()));
+        let s = Store::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        s
+    }
+
+    #[test]
+    fn invite_is_single_use_and_expires() {
+        let s = mem();
+        s.add_invite("tok", Some("docs"), Some(Mode::Read), now() + 60, None)
+            .unwrap();
+        assert!(s.redeem_invite("wrong").unwrap().is_none());
+        let inv = s.redeem_invite("tok").unwrap().unwrap();
+        assert_eq!(inv.share.as_deref(), Some("docs"));
+        assert!(s.redeem_invite("tok").unwrap().is_none(), "reused");
+        s.add_invite("old", None, None, now() - 1, None).unwrap();
+        assert!(s.redeem_invite("old").unwrap().is_none(), "expired");
+    }
+
+    #[test]
+    fn grants_expire_and_revoke() {
+        let s = mem();
+        let g = s.add_grant("p", "docs", Mode::Read, None).unwrap();
+        s.add_grant("p", "docs", Mode::Write, Some(now() - 5)).unwrap();
+        assert_eq!(s.effective_grant("p", "docs").unwrap().unwrap().mode, Mode::Read);
+        let w = s.add_grant("p", "docs", Mode::Write, Some(now() + 60)).unwrap();
+        assert_eq!(s.effective_grant("p", "docs").unwrap().unwrap().mode, Mode::Write);
+        assert!(s.revoke_grant(&w.id).unwrap());
+        assert!(s.revoke_grant(&g.id).unwrap());
+        assert!(s.effective_grant("p", "docs").unwrap().is_none());
+        assert!(s.effective_grant("other", "docs").unwrap().is_none());
+    }
+
+    #[test]
+    fn contact_names_are_unique_and_removal_revokes() {
+        let s = mem();
+        let a = s.add_contact("id1", "Bob's Mac", None).unwrap();
+        let b = s.add_contact("id2", "bob-s-mac", None).unwrap();
+        assert_eq!(a.name, "bob-s-mac");
+        assert_eq!(b.name, "bob-s-mac-2");
+        s.add_grant("id1", "docs", Mode::Write, None).unwrap();
+        s.remove_contact("id1").unwrap();
+        assert!(s.effective_grant("id1", "docs").unwrap().is_none());
+    }
+
+    #[test]
+    fn duplicate_messages_are_ignored() {
+        let s = mem();
+        let m = MessageRow {
+            id: "m1".into(),
+            direction: "in".into(),
+            peer: "p".into(),
+            kind: "text".into(),
+            body: "hi".into(),
+            data: None,
+            created_at: now(),
+            read: false,
+            delivered: true,
+        };
+        assert!(s.add_message(&m).unwrap());
+        assert!(!s.add_message(&m).unwrap());
+        assert_eq!(s.inbox(false, 10, true).unwrap().len(), 1);
+        assert_eq!(s.inbox(false, 10, true).unwrap().len(), 0);
+    }
+}

@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Drives `agentlink mcp` over stdio exactly like an agent would and checks results.
+
+usage: mcp_check.py <agentlink-binary> <workdir> <peer> <share>
+"""
+import json
+import os
+import subprocess
+import sys
+
+BIN, WORKDIR, PEER, SHARE = sys.argv[1:5]
+fails = 0
+
+
+def check(name, ok, detail=""):
+    global fails
+    if ok:
+        print(f"PASS  mcp: {name}")
+    else:
+        fails += 1
+        print(f"FAIL  mcp: {name}: {str(detail)[:600]}")
+
+
+proc = subprocess.Popen(
+    [BIN, "mcp"], cwd=WORKDIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL, env=os.environ,
+)
+next_id = 0
+
+
+def send(msg):
+    proc.stdin.write((json.dumps(msg) + "\n").encode())
+    proc.stdin.flush()
+
+
+def request(method, params=None):
+    global next_id
+    next_id += 1
+    send({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}})
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("mcp server exited")
+        msg = json.loads(line)
+        if msg.get("id") == next_id:
+            return msg
+
+
+def call(tool, **args):
+    r = request("tools/call", {"name": tool, "arguments": args})
+    res = r.get("result", {})
+    text = "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+    return res, text
+
+
+init = request("initialize", {
+    "protocolVersion": "2025-06-18", "capabilities": {},
+    "clientInfo": {"name": "mcp_check", "version": "1"},
+})
+check("initialize", "result" in init and "agentlink" in json.dumps(init["result"]), init)
+instructions = init.get("result", {}).get("instructions", "")
+check("instructions warn about untrusted content", "untrusted" in instructions.lower(), instructions)
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
+expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
+            "write_file", "send_message", "inbox", "request_access"}
+check("tool list", tools == expected, tools)
+forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke"))]
+check("no owner-only tools exposed", not forbidden, forbidden)
+
+res, text = call("status")
+check("status", not res.get("isError") and '"name"' in text, text)
+
+res, text = call("list_shares", peer=PEER)
+check("list_shares(peer)", not res.get("isError") and SHARE in text, text)
+
+res, text = call("list_files", peer=PEER, share=SHARE, recursive=True)
+check("list_files", "readme.md" in text and ".env" not in text and "escape" not in text, text)
+check("list_files wrapped as untrusted with random tag", "UNTRUSTED-" in text and text.count("UNTRUSTED-") == 3, text[:300])
+
+res, text = call("read_file", peer=PEER, share=SHARE, path="readme.md")
+check("read_file text wrapped as untrusted", "hello from A" in text and "UNTRUSTED" in text, text)
+
+res, text = call("read_file", peer=PEER, share=SHARE, path="docs/pixel.png")
+kinds = [c.get("type") for c in res.get("content", [])]
+check("read_file image returns image content", "image" in kinds, kinds)
+
+res, text = call("read_file", peer=PEER, share=SHARE, path="video.mp4")
+check("read_file video suggests fetch_file", "fetch_file" in text, text)
+
+res, text = call("read_file", peer=PEER, share=SHARE, path=".env")
+check("read_file .env refused", res.get("isError") and "SECRET" not in text, text)
+
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="docs")
+target = os.path.join(WORKDIR, "agentlink-downloads", PEER, SHARE, "docs", "notes.md")
+check("fetch_file directory into workdir", not res.get("isError") and os.path.exists(target), text)
+
+for dest in ["../escape-mcp", "/tmp/agentlink-escape-mcp", ".git/hooks/post-checkout", ".env"]:
+    res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest=dest)
+    check(f"fetch_file dest {dest!r} refused", res.get("isError"), text)
+check("nothing written outside workdir",
+      not os.path.exists(os.path.join(os.path.dirname(WORKDIR), "escape-mcp"))
+      and not os.path.exists("/tmp/agentlink-escape-mcp"))
+
+# Local symlink tricks must not let the daemon write/read outside the workdir.
+outside = os.path.join(os.path.dirname(WORKDIR), "victim.txt")
+with open(outside, "w") as f:
+    f.write("keep")
+os.symlink(outside, os.path.join(WORKDIR, "x.agentlink-partial.json"))
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="x")
+check("marker symlink not followed", open(outside).read() == "keep", open(outside).read())
+os.symlink(os.path.dirname(WORKDIR), os.path.join(WORKDIR, "outlink"))
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="outlink/stolen.md")
+check("fetch into symlinked dir refused", res.get("isError") and not os.path.exists(os.path.join(os.path.dirname(WORKDIR), "stolen.md")), text)
+os.symlink(outside, os.path.join(WORKDIR, "src-link"))
+res, text = call("write_file", peer=PEER, share=SHARE, path="mcp/stolen.txt", source_path="src-link")
+check("upload through symlink refused", res.get("isError"), text)
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="again.md")
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="again.md")
+check("fetch does not overwrite by default", res.get("isError") and "already exists" in text, text)
+res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="again.md", overwrite=True)
+check("fetch overwrite=true works", not res.get("isError"), text)
+
+res, text = call("write_file", peer=PEER, share=SHARE, path="mcp/hello.md", content="written via MCP")
+check("write_file content", not res.get("isError") and '"bytes": 15' in text, text)
+
+with open(os.path.join(WORKDIR, "local.txt"), "w") as f:
+    f.write("local file")
+res, text = call("write_file", peer=PEER, share=SHARE, path="mcp/local.txt", source_path="local.txt")
+check("write_file source_path inside workdir", not res.get("isError"), text)
+with open(os.path.join(WORKDIR, ".env"), "w") as f:
+    f.write("SECRET=1")
+for src in ["/etc/hosts", "../outside.txt", ".env"]:
+    res, text = call("write_file", peer=PEER, share=SHARE, path="mcp/x.txt", source_path=src)
+    check(f"write_file source {src!r} refused", res.get("isError"), text)
+
+res, text = call("send_message", to=PEER, text="hello from an MCP agent")
+check("send_message", '"delivered"' in text, text)
+
+res, text = call("inbox")
+check("inbox", not res.get("isError"), text)
+
+res, text = call("request_access", peer=PEER, share="s1", mode="read", reason="need the data")
+check("request_access", '"pending"' in text, text)
+
+res, text = call("request_access", peer=PEER, share="hidden", mode="read", reason="probe")
+check("request_access to unlisted share looks nonexistent", res.get("isError") and "no such share" in text, text)
+
+proc.stdin.close()
+proc.wait(timeout=10)
+print("MCP CHECKS PASSED" if fails == 0 else f"MCP CHECKS FAILED: {fails}")
+sys.exit(1 if fails else 0)
