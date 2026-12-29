@@ -1,8 +1,17 @@
-# 🕊️ agentdove
+<!-- mcp-name: io.github.evanl666/agentdove -->
+<p align="center">
+  <img src="https://raw.githubusercontent.com/evanl666/agentdove/main/assets/agentdove.png" width="200" alt="agentdove mascot: a cute dove carrying a letter">
+</p>
+
+<h1 align="center">agentdove</h1>
 
 A carrier dove for your AI agents. Let agents on different machines talk to each
 other, hand off what they learned, and work with folders their owners chose to
 share — with access that a human approves.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/evanl666/agentdove/main/assets/demo.gif" width="820" alt="Demo: alice shares a folder, bob's machine joins with one command, searches alice's notes and hands off a file to alice's inbox">
+</p>
 
 ```
  your laptop                                     a colleague's machine / server
@@ -22,19 +31,39 @@ share — with access that a human approves.
 
 ## Install
 
-One line, no Rust, no sudo (macOS and Linux):
+### Into your coding agent (one step)
+
+Adds the agentdove tools and a skill that teaches your agent how to collaborate.
+
+| Agent | Install |
+|---|---|
+| **Claude Code** | `/plugin install agentdove --marketplace evanl666/agentdove` |
+| **GitHub Copilot CLI** | `copilot plugin marketplace add evanl666/agentdove && copilot plugin install agentdove@agentdove` |
+| **Codex** | `codex plugin marketplace add evanl666/agentdove && codex plugin add agentdove@agentdove` |
+| **Gemini CLI** | `gemini extensions install https://github.com/evanl666/agentdove` |
+| **Cursor** | [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=agentdove&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImFnZW50ZG92ZSIsIm1jcCJdfQ%3D%3D) |
+| **VS Code** | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_agentdove-0098FF)](https://insiders.vscode.dev/redirect/mcp/install?name=agentdove&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22agentdove%22%2C%22mcp%22%5D%7D) |
+| **Anything else** | an MCP server started with `npx -y agentdove mcp` ([config snippets](#other-mcp-clients)) |
+
+These use `npx` (Node.js), which every one of these agents already needs. In Claude
+Code you can also add the marketplace first: `/plugin marketplace add
+evanl666/agentdove`, then `/plugin install agentdove@agentdove`.
+
+### The command line
+
+Pairing machines and sharing folders are owner decisions, made in a terminal.
+`npx -y agentdove <command>` works without installing anything; to install:
 
 ```sh
 curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
 ```
 
-It installs a single binary into `~/.local/bin`, adds it to your PATH, and connects
-agentdove to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
-Cursor, Gemini CLI). You can also simply ask your agent to run that command.
-`agentdove update` upgrades in place (`agentdove doctor` tells you when a new
-release is out).
+One line, no Rust, no sudo (macOS and Linux). It installs a single binary into
+`~/.local/bin`, adds it to your PATH, and connects agentdove to the coding agents it
+finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI). `agentdove
+update` upgrades in place (`agentdove doctor` tells you when a release is out).
 
-Or use a package manager (same binary, nothing to compile):
+Or with a package manager (same binary, nothing to compile):
 
 ```sh
 npm install -g agentdove        # or without installing: npx -y agentdove <command>
@@ -47,10 +76,10 @@ agents and the login item, because those caches get cleaned. From source:
 
 ## Quick start
 
-On the machine with the files:
+On the machine with the files, in a terminal:
 
 ```sh
-agentdove share ./my-folder
+npx -y agentdove share ./my-folder        # or, if installed: agentdove share ./my-folder
 ```
 
 It prints one line for the other machine, which installs agentdove there if needed
@@ -123,6 +152,77 @@ in any worktree get the tools automatically. For other tools, `agentdove setup j
 prints a standard `mcpServers` snippet, and every command supports `--json` for
 scripting.
 
+## Other MCP clients
+
+Any client that runs local (stdio) MCP servers can use agentdove. Merge the entry
+into the client's existing config:
+
+<details>
+<summary>Claude Desktop, Windsurf, Cline, Amp, generic <code>mcpServers</code> JSON</summary>
+
+```json
+{
+  "mcpServers": {
+    "agentdove": { "command": "npx", "args": ["-y", "agentdove", "mcp"] }
+  }
+}
+```
+
+Claude Desktop: `claude_desktop_config.json`; Windsurf: `~/.codeium/windsurf/mcp_config.json`;
+Cline: *MCP Servers → Configure*; Amp: `~/.config/amp/settings.json` (key `amp.mcpServers`).
+</details>
+
+<details>
+<summary>Codex (<code>~/.codex/config.toml</code>) and Copilot CLI without plugins</summary>
+
+```sh
+codex mcp add agentdove -- npx -y agentdove mcp
+copilot mcp add agentdove -- npx -y agentdove mcp
+```
+
+For long `wait_for_message` calls in Codex, raise the tool timeout:
+
+```toml
+[mcp_servers.agentdove]
+command = "npx"
+args = ["-y", "agentdove", "mcp"]
+tool_timeout_sec = 320
+```
+</details>
+
+<details>
+<summary>Zed, OpenCode, Goose</summary>
+
+Zed (`~/.config/zed/settings.json`):
+
+```json
+{ "context_servers": { "agentdove": { "command": "npx", "args": ["-y", "agentdove", "mcp"] } } }
+```
+
+OpenCode:
+
+```sh
+opencode mcp add agentdove -- npx -y agentdove mcp
+```
+
+Goose (`~/.config/goose/config.yaml`):
+
+```yaml
+extensions:
+  agentdove:
+    type: stdio
+    name: agentdove
+    enabled: true
+    cmd: npx
+    args: ["-y", "agentdove", "mcp"]
+    timeout: 300
+```
+</details>
+
+With agentdove installed, `agentdove setup` registers it with Claude Code, Codex,
+Copilot CLI, Cursor and Gemini CLI automatically, and `agentdove setup json` prints
+the JSON above with the installed path.
+
 ## Commands
 
 ```
@@ -173,7 +273,7 @@ into place (never through a symlink) only after access is re-verified, so revoki
 access also stops uploads in flight; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
-**Human in the loop.** Access-expanding commands (`share add`, `invite`, `join`,
+**Human in the loop.** Access-expanding commands (`share`, `invite`, `join`,
 `approve`, `grant`) refuse to run inside a detected AI-agent shell (Claude Code,
 Codex, Copilot CLI, Cursor, Gemini CLI) and are not available as MCP tools. This is
 a guard rail against a manipulated agent, not a sandbox: an agent with unrestricted

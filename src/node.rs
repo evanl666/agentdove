@@ -283,6 +283,8 @@ pub struct Node {
     active: Mutex<HashMap<EndpointId, Vec<Connection>>>,
     /// Bytes of pushed files currently being received, per peer.
     receiving: Mutex<HashMap<String, u64>>,
+    /// Local files being downloaded right now (one download per file).
+    fetching: Mutex<HashSet<PathBuf>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -313,6 +315,7 @@ impl Node {
             stranger_conns: Arc::new(Semaphore::new(MAX_STRANGER_CONNS)),
             active: Default::default(),
             receiving: Default::default(),
+            fetching: Default::default(),
         }
     }
 
@@ -341,7 +344,12 @@ impl Node {
                 anyhow!("unknown peer {who:?}; known peers: {}", {
                     let names: Vec<String> =
                         db.contacts().unwrap_or_default().into_iter().map(|c| c.name).collect();
-                    if names.is_empty() { "(none yet — pair with `agentdove invite` / `agentdove join`)".to_string() } else { names.join(", ") }
+                    if names.is_empty() {
+                        let cli = crate::setup::cli();
+                        format!("(none yet — pair with `{cli} invite` / `{cli} join`)")
+                    } else {
+                        names.join(", ")
+                    }
                 })
             })?,
         };
@@ -648,9 +656,10 @@ impl Node {
             .map(|g| format!(" with {} access to '{}'", g.mode, g.share))
             .unwrap_or_default();
         let body = format!(
-            "{} ({}) joined using your invite{access}. Remove them any time with `agentdove peers rm {}`.",
+            "{} ({}) joined using your invite{access}. Remove them any time with `{} peers rm {}`.",
             contact.name,
             short_id(&peer_s),
+            crate::setup::cli(),
             contact.name
         );
         notify::notify("agentdove: new peer", &body);
@@ -792,10 +801,11 @@ impl Node {
             (req, name, row.path)
         };
         // Peer-written text (the reason) is kept out of the trusted notice body.
+        let cli = crate::setup::cli();
         let body = format!(
             "{peer_name} requests {} access to your share '{}'. Only a human may decide: use the \
-             dialog, or `agentdove requests` (shows their stated reason) then `agentdove approve {}` \
-             or `agentdove deny {}`.",
+             dialog, or `{cli} requests` (shows their stated reason) then `{cli} approve {}` \
+             or `{cli} deny {}`.",
             req.mode, req.share, req.id, req.id
         );
         self.local_notice(
@@ -998,21 +1008,37 @@ impl Node {
                 return Ok(());
             }
         };
+        // Short temp name: `.<name>.<suffix>` could exceed the 255-byte limit.
+        let tmp = target.with_file_name(format!(".agentdove-tmp-{}", new_id()));
+        // An overwritten file keeps its permissions (a private file stays private).
+        let mode = std::fs::symlink_metadata(&target)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0o644, |m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);
+        // Open before saying Ready, so a refusal is reported precisely and the
+        // peer never uploads for nothing.
+        let opened = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .await;
+        let mut f = match opened {
+            Ok(f) => f,
+            Err(e) => {
+                let err = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    PErr::new("permission_denied", "the owner's machine does not allow writing there")
+                } else {
+                    PErr::new("io_error", "the owner's machine could not create the file")
+                };
+                self.db().audit(peer, "write", Some(share), Some(path), false, Some(&format!("{e}")));
+                write_frame(send, &err.into_resp()).await?;
+                return Ok(());
+            }
+        };
         write_frame(send, &Resp::Ready).await?;
-
-        let fname = target
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = target.with_file_name(format!(".{fname}.agentdove-tmp-{}", new_id()));
         let result: Result<()> = async {
-            let mut f = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)
-                .await?;
             // Bound how long a peer may hold the upload open: no stalls longer
             // than IDLE_TIMEOUT and an overall floor of 32 KiB/s.
             let deadline = Duration::from_secs(120 + len / (32 * 1024));
@@ -1498,6 +1524,17 @@ impl Node {
             let mut files = 0u64;
             let mut bytes = 0u64;
             let mut skipped = Vec::new();
+            // Empty directories come along too.
+            for e in entries.iter().filter(|e| e.kind == "dir") {
+                let sub = if base.is_empty() { Some(e.path.as_str()) } else { e.path.strip_prefix(&format!("{base}/")) };
+                if let Some(comps) = sub.and_then(|s| local_write_rel(s).ok()) {
+                    let _ = dest.walk(&comps, true);
+                }
+            }
+            // On a case-insensitive disk (the macOS default) two names that
+            // differ only in case would overwrite each other.
+            let insensitive = dest_real.as_deref().is_some_and(case_insensitive);
+            let mut seen: HashMap<String, String> = HashMap::new();
             for e in entries.iter().filter(|e| e.kind == "file") {
                 let sub = if base.is_empty() {
                     e.path.as_str()
@@ -1517,6 +1554,16 @@ impl Node {
                         continue;
                     }
                 };
+                if insensitive {
+                    let key = comps.iter().map(|c| fold(c)).collect::<Vec<_>>().join("/");
+                    if let Some(first) = seen.get(&key) {
+                        skipped.push(format!(
+                            "{sub}: not downloaded, same name as {first} on this case-insensitive disk"
+                        ));
+                        continue;
+                    }
+                    seen.insert(key, sub.to_string());
+                }
                 let (fname, parents) = comps.split_last().expect("non-empty");
                 let folded: Vec<String> = parents.iter().map(|p| fold(p)).collect();
                 if repos.contains(&folded.join("/")) && matches!(fold(fname).as_str(), "config" | "head")
@@ -1571,9 +1618,18 @@ impl Node {
                     Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
                 }
             }
+            // A sync keeps local files the peer no longer has, but says so.
+            let not_on_peer: Vec<String> = match (sync, dest_real.as_deref()) {
+                (true, Some(d)) if !truncated => {
+                    let remote: HashSet<String> = rels.iter().cloned().collect();
+                    local_files(d, 20_000).into_iter().filter(|f| !remote.contains(f)).collect()
+                }
+                _ => Vec::new(),
+            };
             Ok(json!({
                 "peer": name, "share": share, "path": path, "dest": shown,
                 "files": files, "unchanged": unchanged, "bytes": bytes, "truncated_listing": truncated, "skipped": skipped,
+                "not_on_peer": not_on_peer,
             }))
         } else {
             if entry.size > max_total {
@@ -1586,7 +1642,7 @@ impl Node {
                 .await?;
             Ok(json!({"peer": name, "share": share, "path": path, "dest": shown,
                       "files": u64::from(n.is_some()), "unchanged": u64::from(n.is_none()),
-                      "bytes": n.unwrap_or(0)}))
+                      "bytes": n.unwrap_or(0), "truncated_listing": false, "skipped": [], "not_on_peer": []}))
         }
     }
 
@@ -1604,12 +1660,30 @@ impl Node {
         sync: bool,
         max: u64,
     ) -> Result<Option<u64>> {
+        // One download per local file: two would append to the same partial.
+        let key = leaf.real_path().unwrap_or_default().join(fname);
+        if !self.fetching.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+            bail!("a download to this file is already in progress (wait for it, or stop the daemon to cancel it)");
+        }
+        struct Done<'a>(&'a Node, PathBuf);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetching.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+            }
+        }
+        let _done = Done(self, key);
         // In sync mode an identical local copy (same size and mtime, which we
-        // set from the remote on download) is left alone; changed ones are replaced.
+        // set from the remote on download) is left alone; changed ones are
+        // replaced, unless the local copy is newer than the peer's: then it
+        // was edited here and is kept.
+        let replace = overwrite;
         let overwrite = overwrite || sync;
         match leaf.stat(fname)? {
             Some((Kind::File, size, mtime)) if sync && size == entry.size && mtime == entry.mtime => {
                 return Ok(None);
+            }
+            Some((Kind::File, _, mtime)) if sync && !replace && mtime > entry.mtime => {
+                bail!("changed here since it was downloaded; kept your version (pass overwrite to replace it)")
             }
             Some((Kind::File, _, _)) if !overwrite => {
                 bail!("already exists (pass overwrite to replace it)")
@@ -1617,8 +1691,14 @@ impl Node {
             Some((Kind::File, _, _)) | None => {}
             Some(_) => bail!("destination exists and is not a regular file"),
         }
-        let partial = format!("{fname}.agentdove-partial");
-        let marker = format!("{fname}.agentdove-partial.json");
+        // `<name>.agentdove-partial` (resumable across versions), or a short
+        // name derived from it when that would exceed the 255-byte limit.
+        let (partial, marker) = if fname.len() + ".agentdove-partial.json".len() <= 255 {
+            (format!("{fname}.agentdove-partial"), format!("{fname}.agentdove-partial.json"))
+        } else {
+            let tag = &blake3::hash(fname.as_bytes()).to_hex()[..16];
+            (format!(".agentdove-{tag}.partial"), format!(".agentdove-{tag}.partial.json"))
+        };
         let want = json!({"size": entry.size, "mtime": entry.mtime, "share": share, "path": rpath, "peer": id.to_string()})
             .to_string();
         for attempt in 0..2 {
@@ -1656,8 +1736,34 @@ impl Node {
                 offset,
                 len: None,
             };
-            let (_s, mut r, resp) = self.start(id, &req, true).await?;
+            if let (Ok(dir), true) = (leaf.real_path(), offset < entry.size) {
+                let need = entry.size - offset;
+                if free_space(&dir).is_some_and(|free| free < need.saturating_add(16 * 1024 * 1024)) {
+                    drop(f);
+                    if offset == 0 {
+                        let _ = leaf.remove(&partial);
+                        let _ = leaf.remove(&marker);
+                    }
+                    bail!("not enough free disk space here for {need} more bytes");
+                }
+            }
+            let (_s, mut r, resp) = match self.start(id, &req, true).await {
+                Ok(x) => x,
+                Err(e) => {
+                    drop(f);
+                    if offset == 0 {
+                        let _ = leaf.remove(&partial);
+                        let _ = leaf.remove(&marker);
+                    }
+                    return Err(e);
+                }
+            };
             let Resp::Data { len, size, mtime } = resp else {
+                drop(f);
+                if offset == 0 {
+                    let _ = leaf.remove(&partial);
+                    let _ = leaf.remove(&marker);
+                }
                 return Err(self.remote_err(name, resp));
             };
             if (size != entry.size || mtime != entry.mtime) && offset > 0 && attempt == 0 {
@@ -1675,7 +1781,20 @@ impl Node {
                 bail!("{name} sent an inconsistent or oversized file");
             }
             let mut f = tokio::fs::File::from_std(f);
-            let n = copy_idle(&mut (&mut r).take(len), &mut f, IDLE_TIMEOUT).await?;
+            let copied = copy_idle(&mut (&mut r).take(len), &mut f, IDLE_TIMEOUT).await;
+            let n = match copied {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(f);
+                    // A full disk: don't leave the disk full of a partial file.
+                    if e.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(libc::ENOSPC) {
+                        let _ = leaf.remove(&partial);
+                        let _ = leaf.remove(&marker);
+                        bail!("your disk is full");
+                    }
+                    return Err(e);
+                }
+            };
             f.sync_all().await?;
             if n == len {
                 let mtime = std::time::UNIX_EPOCH + Duration::from_secs(entry.mtime.max(0) as u64);
@@ -1968,10 +2087,15 @@ impl Node {
             delivered,
         };
         let attempt = file.try_clone()?;
-        match self
-            .push_file(id, &peer_name, &msg_id, attempt, &comps[0], note, reply_to.clone())
-            .await
-        {
+        // Queue behind older undelivered messages to this peer (order).
+        let behind = self.db().has_pending_out(&id.to_string())?;
+        let pushed = if behind {
+            Err(PushErr::Retry(anyhow!("queued behind earlier messages")))
+        } else {
+            self.push_file(id, &peer_name, &msg_id, attempt, &comps[0], note, reply_to.clone())
+                .await
+        };
+        match pushed {
             Ok(size) => {
                 self.db().add_message(&row(true, size))?;
                 Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": size}))
@@ -1996,8 +2120,16 @@ impl Node {
                 }
                 self.db().add_message(&row(false, len))?;
                 self.outbox_kick.notify_one();
-                Ok(json!({"status": "queued", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len,
-                    "note": format!("{peer_name} is not reachable right now; the file will be delivered automatically when they come online")}))
+                let why = format!("{e:#}");
+                let note = if behind {
+                    format!("queued behind earlier messages to {peer_name}; it is sent automatically, in order")
+                } else if why.contains("(rate_limited)") || why.contains("(no_space)") || why.contains("(busy)") {
+                    format!("{peer_name} cannot take it right now ({}); it is retried automatically for up to 7 days",
+                        clean_text(&why, 200).replace('\n', " "))
+                } else {
+                    format!("{peer_name} is not reachable right now; the file will be delivered automatically when they come online")
+                };
+                Ok(json!({"status": "queued", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len, "note": note}))
             }
         }
     }
@@ -2040,7 +2172,10 @@ impl Node {
         let fname = m.data.as_ref().and_then(|d| d["file"].as_str()).unwrap_or("").to_string();
         let comps = local_write_rel(&fname).map_err(|_| anyhow!("the received file has an unsafe name"))?;
         let src_path = self.received_dir(&m.peer, &m.id).join(&comps[0]);
-        let mut src = std::fs::File::open(&src_path).map_err(|_| anyhow!("the received file is no longer available"))?;
+        let mut src = std::fs::File::open(&src_path).map_err(|_| match m.data.as_ref().and_then(|d| d["saved_to"].as_str()) {
+            Some(to) => anyhow!("already saved to {}", clean_text(to, 500)),
+            None => anyhow!("the received file is no longer available"),
+        })?;
         let root = Dir::open(&target.root, target.follow_root)
             .with_context(|| format!("opening {}", target.root.display()))?;
         let (leaf, name, shown) = file_target(&root, target, &comps[0])?;
@@ -2049,7 +2184,7 @@ impl Node {
             Some((Kind::File, _)) | None => {}
             Some(_) => bail!("{shown} exists and is not a regular file"),
         }
-        let tmp = format!(".{name}.agentdove-tmp-{}", new_id());
+        let tmp = format!(".agentdove-tmp-{}", new_id());
         let mut out = leaf.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
         let n = std::io::copy(&mut src, &mut out);
         let n = match n {
@@ -2060,8 +2195,12 @@ impl Node {
             }
         };
         drop(out);
+        drop(src);
         leaf.rename(&tmp, &name)?;
         self.db().mark_read(&m.peer, &m.id)?;
+        // Saving moves the file out of the inbox, which frees the sender's quota.
+        self.db().mark_saved(&m.peer, &m.id, &shown)?;
+        let _ = std::fs::remove_dir_all(self.received_dir(&m.peer, &m.id));
         Ok(json!({"saved": shown, "bytes": n, "from": self.peer_label(&m.peer)}))
     }
 
@@ -2237,14 +2376,22 @@ impl Node {
             read: true,
             delivered: false,
         };
+        // Older messages to this peer still waiting: queue behind them, so
+        // messages to one peer always arrive in order.
+        let behind = self.db().has_pending_out(&m.peer)?;
         self.db().add_message(&m)?;
+        if behind {
+            self.outbox_kick.notify_one();
+            return Ok(json!({"status": "queued", "to": name, "id": msg_id,
+                "note": format!("queued behind earlier messages to {name} that are not delivered yet; it is sent automatically, in order")}));
+        }
         match tokio::time::timeout(Duration::from_secs(25), self.deliver(&m)).await {
             Ok(Ok(())) => {
                 self.db().mark_delivered(&m.peer, &msg_id)?;
                 Ok(json!({"status": "delivered", "to": name, "id": msg_id}))
             }
             Ok(Err(e)) if is_permanent(&e) => {
-                self.db().mark_delivered(&m.peer, &msg_id)?;
+                self.db().mark_failed(&m.peer, &msg_id, &clean_text(&format!("{e:#}"), 300))?;
                 Err(e)
             }
             Ok(Err(e)) => Ok(json!({"status": "queued", "to": name, "id": msg_id,
@@ -2298,6 +2445,7 @@ impl Node {
                 }
             };
             self.gc_outbox(&pending);
+            self.gc_received();
             let mut queues: Vec<(String, Vec<MessageRow>)> = Vec::new();
             for m in pending {
                 match queues.iter_mut().find(|(p, _)| *p == m.peer) {
@@ -2337,13 +2485,12 @@ impl Node {
                 continue;
             }
             if now() - m.created_at > MESSAGE_TTL_SECS {
-                let _ = self.db().mark_delivered(&m.peer, &m.id);
+                let _ = self.db().mark_failed(&m.peer, &m.id, "not delivered within 7 days");
                 self.drop_outbox(&m);
-                if m.kind == "file" {
-                    self.local_notice(&m.peer, format!(
-                        "A file you sent to {} could not be delivered within 7 days and was dropped.",
-                        self.peer_label(&m.peer)), None);
-                }
+                self.local_notice(&m.peer, format!(
+                    "A {} you sent to {} could not be delivered within 7 days and was dropped (id {}).",
+                    if m.kind == "file" { "file" } else { "message" },
+                    self.peer_label(&m.peer), m.id), None);
                 continue;
             }
             // Files may take a while to upload; text messages are small.
@@ -2356,12 +2503,14 @@ impl Node {
                 }
                 Ok(Err(e)) if is_permanent(&e) => {
                     warn!("dropping message {} to {}: {e:#}", m.id, m.peer);
-                    let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    let reason = clean_text(&format!("{e:#}"), 300);
+                    let _ = self.db().mark_failed(&m.peer, &m.id, &reason);
                     self.drop_outbox(&m);
-                    if m.kind == "file" {
-                        self.local_notice(&m.peer, format!(
-                            "{} refused a file you queued for them.", self.peer_label(&m.peer)), None);
-                    }
+                    self.local_notice(&m.peer, format!(
+                        "{} did not accept the {} you queued for them (id {}): {reason}",
+                        self.peer_label(&m.peer),
+                        if m.kind == "file" { "file" } else { "message" },
+                        m.id), None);
                 }
                 Ok(Err(e)) => {
                     debug!("outbox: {} unreachable: {e:#}", m.peer);
@@ -2371,6 +2520,36 @@ impl Node {
             }
         }
         sent
+    }
+
+    /// Removes received files whose message is gone (expired after 30 days,
+    /// contact removed), so they stop counting against the sender's quota.
+    fn gc_received(&self) {
+        let Ok(peers) = std::fs::read_dir(self.paths.home.join("received")) else {
+            return;
+        };
+        for p in peers.flatten() {
+            let Ok(msgs) = std::fs::read_dir(p.path()) else { continue };
+            let mut empty = true;
+            for m in msgs.flatten() {
+                let id = m.file_name().to_string_lossy().into_owned();
+                let known = self.db().incoming_message(&id).ok().flatten().is_some_and(|row| row.kind == "file");
+                let old = m
+                    .metadata()
+                    .and_then(|md| md.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if !known && old {
+                    let _ = std::fs::remove_dir_all(m.path());
+                } else {
+                    empty = false;
+                }
+            }
+            if empty {
+                let _ = std::fs::remove_dir(p.path());
+            }
+        }
     }
 
     /// Removes queued files whose message is gone (contact removed, crash
@@ -2526,7 +2705,7 @@ impl Node {
         let mode = match (&share, mode) {
             (Some(s), m) => {
                 if self.db().share(s)?.is_none() {
-                    bail!("no share named '{s}' (create it with `agentdove share add`)");
+                    bail!("no share named '{s}' (create it with `{} share <folder>`)", crate::setup::cli());
                 }
                 Some(m.unwrap_or(Mode::Read))
             }
@@ -2553,7 +2732,7 @@ impl Node {
         }
         let addr = self.current_addr().await;
         let code = encode_invite(&addr, &token)?;
-        Ok(json!({"code": code, "share": share, "mode": mode, "expires_at": expires_at,
+        Ok(json!({"id": &crate::store::token_hash(&token)[..10], "code": code, "share": share, "mode": mode, "expires_at": expires_at,
                   "uses": uses, "access_seconds": grant_secs,
                   "reachable_via_relay": addr.relay_urls().next().is_some()}))
     }
@@ -2743,6 +2922,51 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
 
 /// Copies until EOF, aborting if no data arrives for `idle`. Read-side
 /// (network) errors are reported with fixed text.
+/// Whether names on this volume are compared case-insensitively.
+fn case_insensitive(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: valid C string; pathconf only reads it.
+            return unsafe { libc::pathconf(c.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0;
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// Regular files below `dir` (relative paths, no symlinks followed, our own
+/// temporary files left out), up to `limit`.
+fn local_files(dir: &Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((d, prefix)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if out.len() >= limit {
+                return out;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".agentdove-") || name.ends_with(".agentdove-partial") || name.ends_with(".agentdove-partial.json") {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push((e.path(), rel)),
+                Ok(t) if t.is_file() => out.push(rel),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2773,6 +2997,8 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "invalid_path" => ("invalid_path", "invalid or unsafe path"),
         "forbidden_path" => ("forbidden_path", "that path is protected and cannot be written"),
         "not_a_file" => ("not_a_file", "that path is a directory"),
+        "read_only" => ("read_only", "the file is read-only on the owner's machine"),
+        "permission_denied" => ("permission_denied", "the owner's machine does not allow writing there (permissions)"),
         "rate_limited" => ("rate_limited", "rate limited; try again later"),
         "too_large" => ("too_large", "too large"),
         "incomplete" => ("incomplete", "the transfer was incomplete"),

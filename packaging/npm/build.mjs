@@ -98,6 +98,8 @@ write(
       description:
         "Let AI coding agents on different machines talk and share folders, with owner-approved access (MCP server + CLI).",
       keywords: ["mcp", "agents", "claude-code", "codex", "copilot", "p2p", "file-sharing", "collaboration"],
+      // Lets the official MCP Registry verify io.github.evanl666/agentdove.
+      mcpName: "io.github.evanl666/agentdove",
       bin: { agentdove: "bin/agentdove.js" },
       files: ["bin/agentdove.js", "README.md", "LICENSE"],
       os: ["darwin", "linux"],

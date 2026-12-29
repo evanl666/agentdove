@@ -74,8 +74,8 @@ jobs:
           generate_release_notes: true
 
   # npm: `agentdove` (launcher) + `agentdove-<os>-<arch>` (binaries), built
-  # from the release archives. Auth: npm trusted publishing (OIDC), or the
-  # NPM_TOKEN secret until trusted publishing is configured.
+  # from the release archives. Auth: npm trusted publishing (OIDC, no token);
+  # the very first release was bootstrapped with packaging/npm/publish-local.sh.
   npm:
     needs: publish
     if: ${{ !cancelled() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
@@ -102,8 +102,6 @@ jobs:
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - run: node packaging/npm/build.mjs "$VERSION" assets npm-out
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm install -g npm@11.21.3 # trusted publishing needs npm >= 11.5.1
           # Refuses to publish if any version already on the registry is not this build.
@@ -137,3 +135,38 @@ jobs:
         with:
           packages-dir: dist/
           skip-existing: true
+
+  # Official MCP Registry listing (io.github.evanl666/agentdove), once both
+  # packages it points to are public. Auth: GitHub OIDC, no secret.
+  mcp-registry:
+    needs: [npm, pypi]
+    if: ${{ !cancelled() && needs.npm.result == 'success' && needs.pypi.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      MCP_PUBLISHER_VERSION: v1.8.48
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Install mcp-publisher (signature verified)
+        run: |
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl -fsSL -o "$archive" "$base/$archive"
+          curl -fsSL -o "$archive.sigstore.json" "$base/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive"
+          tar xzf "$archive" mcp-publisher
+      - name: Publish
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
+          python3 packaging/check_versions.py "${TAG#v}"
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing

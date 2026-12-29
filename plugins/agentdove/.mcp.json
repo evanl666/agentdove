@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agentdove": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "agentdove",
+        "mcp"
+      ]
+    }
+  }
+}

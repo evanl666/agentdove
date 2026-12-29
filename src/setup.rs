@@ -158,6 +158,26 @@ fn python_tool(exe: &Path) -> &'static str {
     }
 }
 
+/// How the user can run agentdove in a terminal: `agentdove` when it is on
+/// the PATH, otherwise through the package runner this copy came from (for
+/// people who only installed the agent plugin).
+pub fn cli() -> String {
+    // npx/uvx put their temporary copy on the PATH only while they run.
+    let installed = which("agentdove")
+        .is_some_and(|p| !is_ephemeral(&std::fs::canonicalize(&p).unwrap_or(p)));
+    if installed {
+        return "agentdove".into();
+    }
+    match running_exe() {
+        Ok(exe) => match channel(&exe) {
+            Channel::Npm => "npx -y agentdove".into(),
+            Channel::Pip => "uvx agentdove".into(),
+            Channel::Standalone => shell_quote(&exe.to_string_lossy()),
+        },
+        Err(_) => "agentdove".into(),
+    }
+}
+
 /// The command that upgrades this installation.
 pub fn update_command(exe: &Path) -> &'static str {
     match channel(exe) {
@@ -284,28 +304,82 @@ fn server_json(paths: &Paths) -> Result<Value> {
 
 fn read_json(path: &Path) -> Result<Value> {
     match std::fs::read_to_string(path) {
-        Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s)
-            .with_context(|| format!("{} is not valid JSON; fix it or add agentdove manually", path.display())),
+        Ok(s) => {
+            let s = s.trim_start_matches('\u{feff}');
+            if s.trim().is_empty() {
+                return Ok(json!({}));
+            }
+            serde_json::from_str(s).map_err(|e| {
+                if s.contains("//") || s.contains("/*") {
+                    anyhow::anyhow!(
+                        "{} contains comments, which agentdove cannot edit without losing them; \
+                         add the `agentdove setup json` entry under \"mcpServers\" yourself",
+                        path.display()
+                    )
+                } else {
+                    anyhow::anyhow!("{} is not valid JSON ({e}); fix it or add agentdove manually (`agentdove setup json`)", path.display())
+                }
+            })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(e.into()),
     }
 }
 
+/// Replaces a JSON config file atomically. Writes through symlinks (dotfiles
+/// setups) and keeps the file's permissions, since such files can hold tokens.
 fn write_json(path: &Path, v: &Value) -> Result<()> {
-    if path.exists() {
-        let bak = path.with_extension("json.agentdove-backup");
+    use std::os::unix::fs::PermissionsExt;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)
+            .with_context(|| format!("{} is a broken symlink", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+    let mode = std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o777);
+    if target.exists() {
+        let bak = target.with_extension("json.agentdove-backup");
         if !bak.exists() {
-            std::fs::copy(path, &bak)?;
+            std::fs::copy(&target, &bak)?;
         }
     }
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.agentdove-tmp");
+    let tmp = target.with_extension("json.agentdove-tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(v)? + "\n")?;
-    std::fs::rename(&tmp, path)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
+    std::fs::rename(&tmp, &target)?;
     Ok(())
+}
+
+/// Whether a registration (its text) belongs to this agentdove home.
+fn belongs(text: &str, paths: &Paths) -> bool {
+    match custom_home(paths) {
+        Some(h) => text.contains(h.as_str()),
+        None => !text.contains("AGENTDOVE_HOME"),
+    }
+}
+
+/// The agent's current agentdove registration, as text (None if absent).
+fn registration(agent: Agent) -> Option<String> {
+    match agent.cli() {
+        Some(bin) => {
+            which(bin)?;
+            let out = run_quiet(bin, &["mcp".into(), "get".into(), SERVER_NAME.into()]).ok()?;
+            out.status.success().then(|| {
+                String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+            })
+        }
+        None => {
+            let v = read_json(&agent.json_config()?).ok()?;
+            v.get("mcpServers")?.get(SERVER_NAME).map(|s| s.to_string())
+        }
+    }
+}
+
+/// Whether the agent is registered for this agentdove home (any binary).
+pub fn registered_here(agent: Agent, paths: &Paths) -> bool {
+    registration(agent).is_some_and(|t| belongs(&t, paths))
 }
 
 pub fn state(agent: Agent, paths: &Paths) -> State {
@@ -316,8 +390,7 @@ pub fn state(agent: Agent, paths: &Paths) -> State {
         Ok(e) => e.to_string_lossy().into_owned(),
         Err(_) => return State::NotConfigured,
     };
-    let home = custom_home(paths);
-    let matches = |text: &str| text.contains(&exe) && home.as_ref().is_none_or(|h| text.contains(h.as_str()));
+    let matches = |text: &str| text.contains(&exe) && belongs(text, paths);
     match agent.cli() {
         Some(bin) => match run_quiet(bin, &["mcp".into(), "get".into(), SERVER_NAME.into()]) {
             Ok(out) if out.status.success() => {
@@ -356,12 +429,19 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
                     std::fs::create_dir_all(home)?;
                 }
             }
-            let _ = unregister(agent);
+            let had = registration(agent).is_some();
+            unregister(agent)?;
             let out = run_quiet(&bin, &args)?;
             if !out.status.success() {
+                let msg = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stderr).trim(),
+                    String::from_utf8_lossy(&out.stdout).trim()
+                );
                 bail!(
-                    "`{bin} mcp add` failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "`{bin} mcp add` failed: {}{}",
+                    msg.trim(),
+                    if had { " (the previous agentdove entry was removed; run `agentdove setup` again once this is fixed)" } else { "" }
                 );
             }
             Ok(())
@@ -372,8 +452,10 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
             if !v.is_object() {
                 bail!("{} does not contain a JSON object", path.display());
             }
-            if !v.get("mcpServers").is_some_and(|m| m.is_object()) {
-                v["mcpServers"] = json!({});
+            match v.get("mcpServers") {
+                None | Some(Value::Null) => v["mcpServers"] = json!({}),
+                Some(m) if m.is_object() => {}
+                Some(_) => bail!("\"mcpServers\" in {} is not an object; fix it or add agentdove manually", path.display()),
             }
             v["mcpServers"][SERVER_NAME] = server_json(paths)?;
             write_json(&path, &v)
@@ -387,12 +469,24 @@ pub fn unregister(agent: Agent) -> Result<bool> {
             if which(bin).is_none() {
                 return Ok(false);
             }
+            if registration(agent).is_none() {
+                return Ok(false);
+            }
             let mut args: Vec<String> = vec!["mcp".into(), "remove".into()];
             if agent == Agent::Claude {
                 args.extend(["--scope".into(), "user".into()]);
             }
             args.push(SERVER_NAME.into());
-            Ok(run_quiet(bin, &args)?.status.success())
+            let out = run_quiet(bin, &args)?;
+            if !out.status.success() {
+                let msg = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&out.stderr).trim(),
+                    String::from_utf8_lossy(&out.stdout).trim()
+                );
+                bail!("`{bin} mcp remove` failed: {}", msg.trim());
+            }
+            Ok(true)
         }
         None => {
             let Some(path) = agent.json_config() else { return Ok(false) };
@@ -413,9 +507,24 @@ pub fn unregister(agent: Agent) -> Result<bool> {
     }
 }
 
+/// The `mcpServers` entry for other MCP clients. Installs the stable copy
+/// first when running from npx/uvx, so the printed path exists.
 pub fn json_snippet(paths: &Paths) -> Result<String> {
     ensure_exe()?;
+    json_preview(paths)
+}
+
+/// Like [`json_snippet`] without installing anything (for dry runs).
+pub fn json_preview(paths: &Paths) -> Result<String> {
     Ok(serde_json::to_string_pretty(&json!({"mcpServers": {SERVER_NAME: server_json(paths)?}}))?)
+}
+
+/// The command that removes agentdove from `agent` (for display / dry run).
+pub fn remove_command(agent: Agent) -> Option<String> {
+    agent.cli().map(|bin| match agent {
+        Agent::Claude => format!("{bin} mcp remove --scope user {SERVER_NAME}"),
+        _ => format!("{bin} mcp remove {SERVER_NAME}"),
+    })
 }
 
 pub fn shell_quote(s: &str) -> String {

@@ -85,6 +85,11 @@ impl Config {
     }
 }
 
+/// An on/off environment variable: unset, empty, 0, false, no and off mean off.
+pub fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"))
+}
+
 pub fn load_config(paths: &Paths) -> Result<Config> {
     let p = paths.config();
     if p.exists() {

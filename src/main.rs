@@ -33,6 +33,7 @@ struct Cli {
 enum Cmd {
     /// Create this machine's identity (optionally choosing its display name).
     Init {
+        /// This machine's name as peers see it (lowercase letters, digits, - and _).
         #[arg(long)]
         name: Option<String>,
     },
@@ -103,6 +104,7 @@ enum Cmd {
     },
     /// Pair with another machine using its invite code.
     Join {
+        /// The invite code (starts with ad2), from `agentdove share` or `agentdove invite`.
         code: String,
         /// What to call the other machine here (default: its own name).
         /// To change your own name use `agentdove init --name`.
@@ -124,6 +126,7 @@ enum Cmd {
     Ping { peer: String },
     /// Show access requests (pending by default).
     Requests {
+        /// Also show decided and cancelled requests.
         #[arg(long)]
         all: bool,
     },
@@ -133,7 +136,7 @@ enum Cmd {
         /// Grant read access even if write was requested.
         #[arg(long)]
         read_only: bool,
-        /// Make the access expire (e.g. 2h, 7d).
+        /// Make the access expire (e.g. 2h, 7d; 1 minute to 366 days).
         #[arg(long)]
         expires: Option<String>,
     },
@@ -146,6 +149,7 @@ enum Cmd {
         /// Grant write access instead of read-only.
         #[arg(long)]
         write: bool,
+        /// Make the access expire (e.g. 2h, 7d; 1 minute to 366 days).
         #[arg(long)]
         expires: Option<String>,
     },
@@ -155,7 +159,9 @@ enum Cmd {
     Revoke { id: String },
     /// Send a message to a peer.
     Send {
+        /// Peer name (see `agentdove peers`).
         peer: String,
+        /// The message (quote it, or pass several words).
         #[arg(required = true)]
         text: Vec<String>,
         /// Id of the message you are answering.
@@ -169,6 +175,7 @@ enum Cmd {
         /// Note shown with the file.
         #[arg(long, default_value = "")]
         note: String,
+        /// Id of the message you are answering.
         #[arg(long)]
         reply_to: Option<String>,
     },
@@ -178,6 +185,7 @@ enum Cmd {
         /// Destination (default: current directory).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Replace a file that already exists there.
         #[arg(long)]
         overwrite: bool,
     },
@@ -192,13 +200,15 @@ enum Cmd {
         /// Wait up to this many seconds for something new to arrive.
         #[arg(long, value_name = "SECS", num_args = 0..=1, default_missing_value = "300")]
         wait: Option<u64>,
-        /// Only messages from this peer (with --wait).
+        /// Only messages from this peer (others stay unread).
         #[arg(long)]
         from: Option<String>,
     },
     /// Show the conversation with a peer (both directions).
     History {
+        /// Peer name (see `agentdove peers`).
         peer: String,
+        /// How many recent messages to show.
         #[arg(short = 'n', default_value_t = 30)]
         limit: usize,
     },
@@ -206,8 +216,11 @@ enum Cmd {
     Update,
     /// Search a peer's shared folder (file names and contents).
     Search {
+        /// Peer name (see `agentdove peers`).
         peer: String,
+        /// Share name (see `agentdove shares <peer>`).
         share: String,
+        /// Text to look for (case-insensitive unless --case-sensitive).
         query: String,
         /// Only below this directory of the share.
         #[arg(long, default_value = "")]
@@ -215,6 +228,7 @@ enum Cmd {
         /// Treat the query as a regular expression.
         #[arg(long)]
         regex: bool,
+        /// Match upper/lower case exactly.
         #[arg(long)]
         case_sensitive: bool,
     },
@@ -222,10 +236,14 @@ enum Cmd {
     Shares { peer: String },
     /// List files in a peer's share.
     Ls {
+        /// Peer name (see `agentdove peers`).
         peer: String,
+        /// Share name (see `agentdove shares <peer>`).
         share: String,
+        /// Directory in the share (default: its top level).
         #[arg(default_value = "")]
         path: String,
+        /// Include everything below, not just this directory.
         #[arg(short, long)]
         recursive: bool,
     },
@@ -265,11 +283,13 @@ enum Cmd {
         /// Ask for write access (default: read).
         #[arg(long)]
         write: bool,
+        /// Why you need it; the owner sees this when deciding.
         #[arg(long)]
         reason: String,
     },
     /// Show the audit log of what peers did on this machine.
     Log {
+        /// How many recent entries to show.
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
     },
@@ -363,7 +383,8 @@ const AGENT_ENV_VARS: &[&str] = &[
 fn require_human(action: &str) -> Result<()> {
     if let Some(v) = AGENT_ENV_VARS.iter().find(|v| std::env::var_os(v).is_some()) {
         bail!(
-            "`agentdove {action}` changes who can access this machine, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it."
+            "`{cli} {action}` changes who can access this machine, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it.",
+            cli = setup::cli()
         );
     }
     Ok(())
@@ -371,18 +392,19 @@ fn require_human(action: &str) -> Result<()> {
 
 fn parse_duration(s: &str) -> Result<i64> {
     let d = humantime::parse_duration(s).with_context(|| format!("invalid duration {s:?}"))?;
-    Ok(d.as_secs() as i64)
+    i64::try_from(d.as_secs()).ok().filter(|&n| n < i64::MAX / 4).with_context(|| format!("duration {s:?} is too long"))
 }
 
 fn ago(ts: i64) -> String {
     let d = store::now() - ts;
     if d < 0 {
+        // Round: an invite made for 24h should read "in 1d", not "in 23h".
         let d = -d;
         return match d {
             0..=59 => format!("in {d}s"),
-            60..=3599 => format!("in {}m", d / 60),
-            3600..=86399 => format!("in {}h", d / 3600),
-            _ => format!("in {}d", d / 86400),
+            60..=3569 => format!("in {}m", (d + 30) / 60),
+            3570..=84599 => format!("in {}h", (d + 1800) / 3600),
+            _ => format!("in {}d", (d + 43200) / 86400),
         };
     }
     match d {
@@ -391,6 +413,11 @@ fn ago(ts: i64) -> String {
         3600..=86399 => format!("{}h ago", d / 3600),
         _ => format!("{}d ago", d / 86400),
     }
+}
+
+/// A message body for the terminal: sanitized, but not cut short like `s`.
+fn body(v: &Value) -> String {
+    clean_text(v.as_str().unwrap_or(""), 80 * 1024)
 }
 
 /// Renders a (possibly peer-supplied) JSON string safely for a terminal.
@@ -407,7 +434,35 @@ fn short(v: &Value) -> String {
 }
 
 fn print_json(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    let raw = serde_json::to_string_pretty(v).unwrap_or_default();
+    // Valid JSON may contain these raw, but a terminal can act on them.
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '\u{7f}'..='\u{9f}') || agentdove::proto::is_bidi_control(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    println!("{out}");
+}
+
+/// `p` with symlinks resolved in its longest existing prefix.
+fn resolve_existing(p: &std::path::Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            return rest.iter().rev().fold(c, |acc: PathBuf, n: &std::ffi::OsString| acc.join(n));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(n), Some(parent)) => {
+                rest.push(n);
+                cur = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
 }
 
 fn abs(p: &std::path::Path) -> Result<PathBuf> {
@@ -420,6 +475,11 @@ fn abs(p: &std::path::Path) -> Result<PathBuf> {
 
 fn main() {
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Some(Cmd::Up) | Some(Cmd::Mcp)) {
+        // `agentdove doctor | head` should just stop, not panic.
+        // SAFETY: called before any other thread exists.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_env("AGENTDOVE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("agentdove=info,iroh=warn"));
     tracing_subscriber::fmt()
@@ -454,6 +514,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Cmd::Init { name } => {
             paths.ensure()?;
             let mut cfg = config::load_config(&paths)?;
+            let renamed = name.as_ref().is_some_and(|n| *n != cfg.name);
             if let Some(n) = name {
                 if !config::valid_name(&n) {
                     bail!(
@@ -465,8 +526,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 config::save_config(&paths, &cfg)?;
             }
             let key = config::load_or_create_key(&paths)?;
-            if ipc::daemon_running(&paths).await {
-                eprintln!("note: run `agentdove stop` so a name change takes effect");
+            if renamed && ipc::daemon_running(&paths).await {
+                eprintln!("note: run `agentdove stop` so the new name takes effect");
             }
             let v = json!({"name": cfg.name, "id": key.public().to_string(), "home": paths.home});
             if json_out {
@@ -518,7 +579,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
         }
         Cmd::Mcp => mcp::run(paths).await?,
-        Cmd::Setup { agents, remove, dry_run } => cmd_setup(&paths, agents, remove, dry_run)?,
+        Cmd::Setup { agents, remove, dry_run } => cmd_setup(&paths, agents, remove, dry_run, json_out)?,
         Cmd::Autostart { action } => cmd_autostart(&paths, action.as_deref()).await?,
         Cmd::Doctor => doctor(&paths).await?,
         Cmd::Uninstall { purge } => uninstall(&paths, purge).await?,
@@ -636,6 +697,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             no_autostart,
         } => {
             require_human("join")?;
+            agentdove::node::decode_invite(code.trim()).context("that is not a valid agentdove invite code")?;
             let v = call(Ctl::Join { code, as_name }).await?;
             if json_out {
                 print_json(&v);
@@ -700,6 +762,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
             }
             PeersCmd::Rename { peer, new_name } => {
+                // Names decide who `grant` and `approve` apply to.
+                require_human("peers rename")?;
                 let v = call(Ctl::PeerRename { peer, new_name }).await?;
                 if json_out {
                     print_json(&v)
@@ -900,12 +964,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if json_out {
                 print_json(&v)
             } else if v["status"] == json!("queued") {
-                println!(
-                    "Queued {} ({} bytes): {} is offline; it will be delivered automatically when they come online.",
-                    s(&v["file"]),
-                    v["bytes"],
-                    s(&v["to"])
-                )
+                println!("Queued {} ({} bytes): {}.", s(&v["file"]), v["bytes"], s(&v["note"]))
             } else {
                 println!("Sent {} ({} bytes) to {}.", s(&v["file"]), v["bytes"], s(&v["to"]))
             }
@@ -939,12 +998,18 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             } else {
                 for m in list {
                     let who = if m["direction"] == json!("out") { format!("you → {}", s(&m["to"])) } else { format!("{} → you", s(&m["from"])) };
-                    let pending = if m["direction"] == json!("out") && m["delivered"] != json!(true) { " [queued]" } else { "" };
+                    let pending = if let Some(f) = m["failed"].as_str() {
+                        format!(" [not delivered: {}]", clean_text(f, 200))
+                    } else if m["direction"] == json!("out") && m["delivered"] != json!(true) {
+                        " [queued]".to_string()
+                    } else {
+                        String::new()
+                    };
                     println!("[{}] {who}  (id {}){pending}:", ago(m["at"].as_i64().unwrap_or(0)), s(&m["id"]));
                     if m["kind"] == json!("file") {
                         println!("    file {} ({} bytes)", s(&m["file"]), m["size"]);
                     }
-                    for line in s(&m["body"]).lines() {
+                    for line in body(&m["body"]).lines() {
                         println!("    {line}");
                     }
                 }
@@ -990,17 +1055,19 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         }
         Cmd::Inbox { all, peek, wait, from } => {
             let v = match wait {
-                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs }).await?,
+                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs, mark_read: !peek }).await?,
                 None => {
                     call(Ctl::Inbox {
                         include_read: all,
                         limit: 100,
                         mark_read: !peek,
+                        from,
                     })
                     .await?
                 }
             };
             let list = v.as_array().cloned().unwrap_or_default();
+            let full = list.len() >= 100;
             if json_out {
                 print_json(&v);
             } else if list.is_empty() {
@@ -1023,11 +1090,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
                     );
                     if tag == "file" {
-                        println!("    {} ({} bytes) — save with: agentdove save {}", s(&m["file"]), m["size"], s(&m["id"]));
+                        println!("    {} ({} bytes) — save with: {} save {}", s(&m["file"]), m["size"], setup::cli(), s(&m["id"]));
                     }
-                    for line in s(&m["body"]).lines() {
+                    for line in body(&m["body"]).lines() {
                         println!("    {line}");
                     }
+                }
+                if full {
+                    println!("(there may be more: run inbox again)");
                 }
             }
         }
@@ -1120,7 +1190,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             overwrite,
             sync,
         } => {
-            let dest = abs(&output.unwrap_or_else(|| PathBuf::from(".")))?;
+            // You chose this path: resolve symlinks in it (e.g. ~/Downloads -> elsewhere).
+            let dest = resolve_existing(&abs(&output.unwrap_or_else(|| PathBuf::from(".")))?);
             let v = call(Ctl::Fetch {
                 peer,
                 share,
@@ -1148,6 +1219,22 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 for e in v["skipped"].as_array().cloned().unwrap_or_default() {
                     println!("    skipped: {}", s(&e));
                 }
+                let gone = v["not_on_peer"].as_array().cloned().unwrap_or_default();
+                if !gone.is_empty() {
+                    println!("    {} local file(s) no longer exist on the peer (kept):", gone.len());
+                    for f in gone.iter().take(20) {
+                        println!("      {}", s(f));
+                    }
+                    if gone.len() > 20 {
+                        println!("      …");
+                    }
+                }
+                if v["truncated_listing"] == json!(true) {
+                    println!("! The folder has more files than one download covers; fetch its subfolders separately to get the rest.");
+                }
+            }
+            if v["truncated_listing"] == json!(true) {
+                std::process::exit(2);
             }
         }
         Cmd::Put {
@@ -1157,13 +1244,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             remote_path,
         } => {
             let local = abs(&local)?;
+            let base = local.file_name().context("invalid local file")?.to_string_lossy().into_owned();
+            // Like cp: a destination ending in / is a directory to put the file in.
             let remote_path = match remote_path {
+                Some(r) if r.ends_with('/') => format!("{r}{base}"),
                 Some(r) => r,
-                None => local
-                    .file_name()
-                    .context("invalid local file")?
-                    .to_string_lossy()
-                    .into_owned(),
+                None => base,
             };
             let v = call(Ctl::Write {
                 peer,
@@ -1215,6 +1301,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             let v = call(Ctl::Log { limit }).await?;
             if json_out {
                 print_json(&v);
+            } else if v.as_array().is_none_or(|a| a.is_empty()) {
+                println!("Nothing yet: peers' reads, writes and requests on this machine will show up here.");
             } else {
                 for a in v.as_array().cloned().unwrap_or_default() {
                     println!(
@@ -1250,9 +1338,7 @@ fn install_url() -> String {
     std::env::var("AGENTDOVE_INSTALL_URL").unwrap_or_else(|_| DEFAULT_INSTALL_URL.to_string())
 }
 
-fn env_flag(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
-}
+use config::env_flag;
 
 fn print_invite(v: &Value) {
     let code = s(&v["code"]);
@@ -1349,29 +1435,43 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     lines
 }
 
-fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool) -> Result<()> {
+fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, json_out: bool) -> Result<()> {
     if agents.iter().any(|a| a == "json" || a == "other") {
-        println!("Add this to your agent's MCP configuration:\n{}", setup::json_snippet(paths)?);
+        if remove {
+            bail!("`setup json` prints a config for other MCP clients; remove that entry from their config yourself");
+        }
+        let snippet = if dry_run { setup::json_preview(paths)? } else { setup::json_snippet(paths)? };
+        if json_out {
+            println!("{snippet}");
+        } else {
+            println!("Add this to your agent's MCP configuration:\n{snippet}");
+        }
         return Ok(());
     }
-    let list: Vec<setup::Agent> = if agents.is_empty() {
+    let all = agents.is_empty();
+    let list: Vec<setup::Agent> = if all {
         setup::ALL.into_iter().filter(|a| a.installed()).collect()
     } else {
         agents.iter().map(|a| setup::Agent::parse(a)).collect::<Result<_>>()?
     };
     if list.is_empty() {
         println!("No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI).");
-        println!("For another MCP client, add:\n{}", setup::json_snippet(paths)?);
+        println!("For another MCP client: agentdove setup json");
         return Ok(());
     }
+    let mut failed = 0;
     for agent in list {
         if dry_run {
-            match setup::add_command(agent, paths)? {
-                Some((bin, args)) => println!(
+            match (remove, setup::add_command(agent, paths)?) {
+                (true, _) => match setup::remove_command(agent) {
+                    Some(cmd) => println!("{cmd}"),
+                    None => println!("{}: remove \"agentdove\" from \"mcpServers\" in its config file", agent.display()),
+                },
+                (false, Some((bin, args))) => println!(
                     "{bin} {}",
                     args.iter().map(|a| setup::shell_quote(a)).collect::<Vec<_>>().join(" ")
                 ),
-                None => println!("{}: add to its mcp config file:\n{}", agent.display(), setup::json_snippet(paths)?),
+                (false, None) => println!("{}: add to its mcp config file:\n{}", agent.display(), setup::json_preview(paths)?),
             }
             continue;
         }
@@ -1379,7 +1479,10 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool) ->
             match setup::unregister(agent) {
                 Ok(true) => println!("✓ Disconnected {}", agent.display()),
                 Ok(false) => println!("- {} was not connected", agent.display()),
-                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 300)),
+                Err(e) => {
+                    failed += 1;
+                    println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
+                }
             }
         } else {
             match setup::register(agent, paths) {
@@ -1388,14 +1491,21 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool) ->
                     agent.display(),
                     agent.display()
                 ),
-                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 300)),
+                Err(e) => {
+                    failed += 1;
+                    println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
+                }
             }
         }
     }
-    if !remove && !dry_run {
+    if !dry_run && (!remove || all) {
+        // `share`/`join` connect agents automatically until this is set.
         let mut cfg = config::load_config(paths)?;
-        cfg.agents_connected = true;
+        cfg.agents_connected = !remove;
         config::save_config(paths, &cfg)?;
+    }
+    if failed > 0 {
+        bail!("{failed} agent(s) could not be {}", if remove { "disconnected" } else { "connected" });
     }
     Ok(())
 }
@@ -1433,12 +1543,16 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
     if !path.is_dir() {
         bail!("{} is not a folder (share the folder that contains it)", path.display());
     }
+    // Check the invite options before anything is created.
+    let ttl_secs = parse_duration(&args.ttl)?;
+    let grant_secs = args.access_for.as_deref().map(parse_duration).transpose()?;
     let existing = ipc::call_auto(paths, &Ctl::MyShares).await?;
     let mine = existing.as_array().cloned().unwrap_or_default();
     let reuse = mine
         .iter()
         .find(|sh| sh["path"].as_str() == Some(&path.to_string_lossy()))
         .and_then(|sh| sh["name"].as_str().map(|n| n.to_string()));
+    let created = reuse.is_none();
     let name = match reuse {
         Some(n) if args.name.as_ref().is_none_or(|want| *want == n) => {
             // Re-sharing never loosens settings: new exclusions are added.
@@ -1504,20 +1618,27 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
     let invite = if args.no_invite {
         None
     } else {
-        Some(
-            ipc::call_auto(
-                paths,
-                &Ctl::Invite {
-                    share: Some(name.clone()),
-                    mode: Some(mode),
-                    ttl_secs: parse_duration(&args.ttl)?,
-                    label: args.label.clone(),
-                    uses: args.uses,
-                    grant_secs: args.access_for.as_deref().map(parse_duration).transpose()?,
-                },
-            )
-            .await?,
+        let res = ipc::call_auto(
+            paths,
+            &Ctl::Invite {
+                share: Some(name.clone()),
+                mode: Some(mode),
+                ttl_secs,
+                label: args.label.clone(),
+                uses: args.uses,
+                grant_secs,
+            },
         )
+        .await;
+        match res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if created {
+                    let _ = ipc::call_auto(paths, &Ctl::ShareRemove { name: name.clone() }).await;
+                }
+                return Err(e);
+            }
+        }
     };
     if json_out {
         print_json(&json!({"share": name, "path": path, "invite": invite}));
@@ -1598,7 +1719,11 @@ async fn doctor(paths: &Paths) -> Result<()> {
             c == exe || (c.ends_with("agentdove/bin/agentdove.js") && setup::channel(&exe) == setup::Channel::Npm)
         })
     };
-    match setup::which("agentdove") {
+    match setup::which("agentdove").filter(|p| !setup::is_ephemeral(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))) {
+        None if setup::is_ephemeral(&exe) => println!(
+            "- running through npx/uvx; use `{}` in a terminal (or install it: see `agentdove` on GitHub)",
+            setup::cli()
+        ),
         Some(p) if ours(&p) => ok("`agentdove` is on your PATH".into()),
         Some(p) => println!("! another agentdove is first on your PATH: {}", p.display()),
         None => println!("! `agentdove` is not on your PATH (agents use the full path, so this only affects typing it)"),
@@ -1699,10 +1824,12 @@ async fn doctor(paths: &Paths) -> Result<()> {
     println!();
     if problems == 0 {
         println!("Everything looks good.");
+        Ok(())
     } else {
         println!("{problems} problem(s) found; see the hints above.");
+        // Scripts can rely on the exit status.
+        std::process::exit(1);
     }
-    Ok(())
 }
 
 async fn futures_join_all<F: std::future::Future>(futs: impl Iterator<Item = F>) -> Vec<F::Output>
@@ -1805,9 +1932,39 @@ async fn update(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// Files and folders agentdove creates in its home.
+fn is_ours(name: &str) -> bool {
+    matches!(name, "secret.key" | "config.json" | "agentdove.sock" | "daemon.lock" | "backups" | "received" | "outbox")
+        || ["state.db", "daemon.log"].iter().any(|p| name == *p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}.")))
+}
+
+/// Refuses to purge a folder that holds anything agentdove did not create
+/// (e.g. AGENTDOVE_HOME pointing at a project or the home directory).
+fn check_purge(home: &std::path::Path) -> Result<()> {
+    let entries = match std::fs::read_dir(home) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let foreign: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !is_ours(n))
+        .collect();
+    if !foreign.is_empty() {
+        bail!(
+            "refusing to delete {}: it contains files agentdove did not create ({}). Remove agentdove's files yourself",
+            home.display(),
+            clean_text(&foreign.iter().take(5).cloned().collect::<Vec<_>>().join(", "), 300)
+        );
+    }
+    Ok(())
+}
+
 async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     if purge {
         require_human("uninstall --purge")?;
+        check_purge(&paths.home)?;
     }
     if ipc::daemon_running(paths).await {
         let _ = ipc::call(paths, &Ctl::Shutdown).await;
@@ -1818,18 +1975,35 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
         println!("✓ Removed the login item");
     }
     for agent in setup::ALL {
-        if agent.installed() && matches!(setup::unregister(agent), Ok(true)) {
-            println!("✓ Disconnected {}", agent.display());
+        // Only our own registration: another AGENTDOVE_HOME may be in use.
+        if !agent.installed() || !setup::registered_here(agent, paths) {
+            continue;
+        }
+        match setup::unregister(agent) {
+            Ok(true) => println!("✓ Disconnected {}", agent.display()),
+            Ok(false) => {}
+            Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
+        }
+    }
+    if let Ok(mut cfg) = config::load_config(paths) {
+        if cfg.agents_connected && !purge {
+            cfg.agents_connected = false;
+            let _ = config::save_config(paths, &cfg);
         }
     }
     if purge {
         let home = &paths.home;
-        let user_home = dirs::home_dir();
-        if home.parent().is_none() || user_home.as_deref() == Some(home.as_path()) {
-            bail!("refusing to delete {}", home.display());
-        }
         if home.exists() {
-            std::fs::remove_dir_all(home)?;
+            check_purge(home)?;
+            for e in std::fs::read_dir(home)?.flatten() {
+                let ft = e.file_type()?;
+                if ft.is_dir() && !ft.is_symlink() {
+                    std::fs::remove_dir_all(e.path())?;
+                } else {
+                    std::fs::remove_file(e.path())?;
+                }
+            }
+            std::fs::remove_dir(home)?;
             println!("✓ Deleted {} (identity, peers, settings)", home.display());
         }
     } else {

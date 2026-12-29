@@ -84,6 +84,8 @@ pub enum Ctl {
     Wait {
         from: Option<String>,
         timeout_secs: u64,
+        #[serde(default = "default_true")]
+        mark_read: bool,
     },
     SendFile {
         peer: String,
@@ -118,6 +120,9 @@ pub enum Ctl {
         include_read: bool,
         limit: usize,
         mark_read: bool,
+        /// Only messages from this peer.
+        #[serde(default)]
+        from: Option<String>,
     },
     RequestAccess {
         peer: String,
@@ -216,6 +221,9 @@ pub async fn call(paths: &Paths, ctl: &Ctl) -> Result<Value> {
     s.shutdown().await?;
     let mut buf = Vec::new();
     s.take(MAX_CTL_BYTES).read_to_end(&mut buf).await?;
+    if buf.is_empty() {
+        bail!("the agentdove daemon stopped while handling this request; it restarts automatically, so try again");
+    }
     let resp: CtlResp = serde_json::from_slice(&buf).context("bad response from daemon")?;
     if resp.ok {
         Ok(resp.data)
@@ -356,4 +364,8 @@ pub async fn read_request(stream: &mut UnixStream) -> Result<Ctl> {
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     Ok(serde_json::from_str(line.trim())?)
+}
+
+fn default_true() -> bool {
+    true
 }

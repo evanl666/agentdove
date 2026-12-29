@@ -28,8 +28,12 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "**/.docker",
     "**/.config/gcloud",
     "**/.agentdove",
-    "**/.env",
-    "**/.env.*",
+    "**/.env*",
+    "**/*.env",
+    "**/*.tfstate",
+    "**/*.tfstate.*",
+    "**/credentials.json",
+    "**/.htpasswd",
     "**/*.pem",
     "**/*.key",
     "**/*.p12",
@@ -46,6 +50,7 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "**/.git-credentials",
     "**/*.kdbx",
     "**/*.agentdove-partial",
+    "**/.agentdove-*",
     "**/*.agentdove-tmp*",
 ];
 
@@ -175,6 +180,11 @@ pub fn build_write_excludes(extra: &[String]) -> anyhow::Result<GlobSet> {
 fn build_globs<'a>(patterns: impl Iterator<Item = &'a str>) -> anyhow::Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
+        // gitignore style: `dir/` means that directory (and so everything in it).
+        let p = p.trim_end_matches('/');
+        if p.is_empty() || p == "**" {
+            continue;
+        }
         let pat = if p.starts_with("**/") || p.starts_with('/') {
             p.trim_start_matches('/').to_string()
         } else {
@@ -454,7 +464,14 @@ impl Share {
                         }
                     }
                 }
-                Ok(m) if m.is_dir() => cur = next,
+                Ok(m) if m.is_dir() => {
+                    // Never descend into agentdove's own state (or other
+                    // forbidden places), not even to create directories.
+                    if fs::canonicalize(&next).map_or(true, |c| self.is_forbidden(&c)) {
+                        return Err(SandboxError::new("invalid_path", "invalid or unsafe path"));
+                    }
+                    cur = next
+                }
                 Ok(_) => {
                     return Err(SandboxError::new(
                         "invalid_path",
@@ -486,12 +503,16 @@ impl Share {
                 "invalid_path",
                 "refusing to write through a symlink",
             )),
-            Ok(m) if m.is_dir() => Err(SandboxError::new("invalid_path", "path is a directory")),
+            Ok(m) if m.is_dir() => Err(SandboxError::new("not_a_file", "that path is a directory; add the file name")),
             Ok(m) if !m.is_file() => Err(SandboxError::new(
                 "invalid_path",
                 "path is not a regular file",
             )),
-            Ok(_) => {
+            Ok(m) => {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o200 == 0 {
+                    return Err(SandboxError::new("read_only", "the file is read-only on the owner's machine"));
+                }
                 // Existing file: check the on-disk spelling of its name too.
                 let real = fs::canonicalize(&target)?;
                 match self.inside(&real) {
@@ -625,7 +646,10 @@ mod tests {
             ("notes.secret", "forbidden_path"),
             ("escape.txt", "invalid_path"),
             ("escape_dir/pwn.txt", "invalid_path"),
-            ("docs", "invalid_path"),
+            ("docs", "not_a_file"),
+            (".envrc", "forbidden_path"),
+            ("config/.env-local", "forbidden_path"),
+            ("prod.env", "forbidden_path"),
             ("../pwn", "invalid_path"),
             ("", "invalid_path"),
         ] {
@@ -633,6 +657,26 @@ mod tests {
             assert_eq!(e.code, code, "{bad}");
         }
         assert!(!d.path().join("pwn.txt").exists());
+        // A file the owner made read-only is not overwritten.
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(s.root.join("ro.txt"), "r").unwrap();
+        fs::set_permissions(s.root.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(s.prepare_write("ro.txt").err().map(|e| e.code), Some("read_only"));
+    }
+
+    #[test]
+    fn directory_excludes_with_trailing_slash() {
+        let d = tempdir::Dir::new();
+        fs::create_dir_all(d.path().join("proj/private")).unwrap();
+        fs::write(d.path().join("proj/private/p.txt"), "salary").unwrap();
+        fs::write(d.path().join("proj/public.txt"), "ok").unwrap();
+        let s = Share::open("proj", &d.path().join("proj"), &["private/".to_string()]).unwrap();
+        assert!(s.is_excluded(&["private".to_string()]));
+        assert!(s.is_excluded(&["private".to_string(), "p.txt".to_string()]));
+        assert!(!s.is_excluded(&["public.txt".to_string()]));
+        for env in [".env", ".envrc", ".env-local", ".env_production", ".env~", "prod.env"] {
+            assert!(s.is_excluded(&[env.to_string()]), "{env} visible");
+        }
     }
 
     #[test]

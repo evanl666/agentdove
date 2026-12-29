@@ -6,11 +6,11 @@
 use std::time::Duration;
 
 pub fn notifications_enabled() -> bool {
-    std::env::var_os("AGENTDOVE_NO_NOTIFY").is_none()
+    !crate::config::env_flag("AGENTDOVE_NO_NOTIFY")
 }
 
 pub fn dialogs_enabled() -> bool {
-    cfg!(target_os = "macos") && std::env::var_os("AGENTDOVE_NO_DIALOG").is_none()
+    cfg!(target_os = "macos") && !crate::config::env_flag("AGENTDOVE_NO_DIALOG")
 }
 
 /// Best-effort desktop notification. Text is passed as argv, never interpolated

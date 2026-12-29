@@ -587,7 +587,15 @@ impl Store {
         if n > 1 {
             anyhow::bail!("invite id {id:?} is ambiguous; use more characters");
         }
-        Ok(self.conn.execute("DELETE FROM invites WHERE token_hash LIKE ?1 || '%'", [id])?)
+        // Used-up or expired invites are cleaned up too, but don't count as
+        // "cancelled": they could not be used anyway.
+        let live: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM invites WHERE token_hash LIKE ?1 || '%' AND uses_left > 0 AND expires_at > ?2",
+            params![id, now()],
+            |r| r.get(0),
+        )?;
+        self.conn.execute("DELETE FROM invites WHERE token_hash LIKE ?1 || '%'", [id])?;
+        Ok(live as usize)
     }
 
     pub fn update_share(&self, name: &str, excludes: &[String], listed: bool) -> Result<()> {
@@ -752,9 +760,10 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let rows: Vec<(i64, MessageRow)> = {
             let mut st = tx.prepare(&format!(
+                // Unread: oldest first, like a queue. Everything: the latest.
                 "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
                  AND (?3 IS NULL OR (peer=?3 AND kind != 'notice'))
-                 ORDER BY seq DESC LIMIT ?2",
+                 ORDER BY CASE WHEN ?1=1 THEN -seq ELSE seq END LIMIT ?2",
                 Self::MSG_COLS
             ))?;
             let rows = st.query_map(params![include_read, limit as i64, peer], |r| {
@@ -783,9 +792,9 @@ impl Store {
             }
         }
         tx.commit()?;
-        let mut out: Vec<MessageRow> = rows.into_iter().map(|(_, m)| m).collect();
-        out.reverse();
-        Ok(out)
+        let mut out: Vec<(i64, MessageRow)> = rows;
+        out.sort_by_key(|(seq, _)| *seq);
+        Ok(out.into_iter().map(|(_, m)| m).collect())
     }
 
     /// An incoming message by id (ids are unique per sender; newest wins).
@@ -885,6 +894,36 @@ impl Store {
             [peer, id],
         )?;
         Ok(())
+    }
+
+    /// Records where a received file was saved (it leaves the inbox).
+    pub fn mark_saved(&self, peer: &str, id: &str, to: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET data=json_set(coalesce(data,'{}'),'$.saved_to',?3)
+             WHERE direction='in' AND peer=?1 AND id=?2",
+            params![peer, id, to],
+        )?;
+        Ok(())
+    }
+
+    /// Gives up on an outgoing message: it is no longer retried and its
+    /// history entry says why it was not delivered.
+    pub fn mark_failed(&self, peer: &str, id: &str, reason: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET delivered=1, data=json_set(coalesce(data,'{}'),'$.failed',?3)
+             WHERE direction='out' AND peer=?1 AND id=?2",
+            params![peer, id, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Whether older messages to this peer are still waiting to be delivered.
+    pub fn has_pending_out(&self, peer: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE direction='out' AND peer=?1 AND delivered=0)",
+            [peer],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn mark_delivered(&self, peer: &str, id: &str) -> Result<()> {

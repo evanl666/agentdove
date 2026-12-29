@@ -15,6 +15,8 @@ set -eu
 REPO="evanl666/agentdove"
 
 say() { printf '%s\n' "$*"; }
+# Like the agentdove binary: unset, empty, 0, false and no mean "off".
+is_set() { case "$1" in "" | 0 | false | no | off) return 1 ;; *) return 0 ;; esac; }
 err() { printf 'agentdove install: %s\n' "$*" >&2; exit 1; }
 
 fetch() {
@@ -64,13 +66,26 @@ add_to_path() {
     dir=$1
     case ":$PATH:" in *":$dir:"*) return 0 ;; esac
     line="export PATH=\"$dir:\$PATH\""
-    if [ -n "${AGENTDOVE_NO_MODIFY_PATH:-}" ]; then
+    if is_set "${AGENTDOVE_NO_MODIFY_PATH:-}"; then
         say "Add agentdove to your PATH:  $line"
         return 0
     fi
     case "${SHELL:-}" in
         */zsh) rc="$HOME/.zshrc" ;;
-        */bash) if [ "$(uname -s)" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
+        */bash)
+            if [ "$(uname -s)" != Darwin ]; then
+                rc="$HOME/.bashrc"
+            elif [ -f "$HOME/.bash_profile" ]; then
+                rc="$HOME/.bash_profile"
+            elif [ -f "$HOME/.bash_login" ]; then
+                rc="$HOME/.bash_login"
+            elif [ -f "$HOME/.profile" ]; then
+                # Creating .bash_profile would stop bash from reading .profile.
+                rc="$HOME/.profile"
+            else
+                rc="$HOME/.bash_profile"
+            fi
+            ;;
         */fish)
             rc="$HOME/.config/fish/config.fish"
             line="fish_add_path $dir"
@@ -120,7 +135,7 @@ main() {
     say "✓ Installed $version to $dir/agentdove"
     add_to_path "$dir"
 
-    if [ -z "${AGENTDOVE_NO_AUTOSETUP:-}" ]; then
+    if ! is_set "${AGENTDOVE_NO_AUTOSETUP:-}"; then
         "$dir/agentdove" setup || true
     fi
 

@@ -46,7 +46,7 @@ js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c d e r1 r2; do
+    for h in a b c d e f z r1 r2; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -236,7 +236,7 @@ expect_out "receiver sees the file in inbox" "agentdove save $FID" agent a inbox
 mkdir -p "$T/work/aws"
 expect "receiver saves the file" agent a save "$FID" -o "$T/work/aws"
 [ "$(cat "$T/work/aws/handoff.md")" = "$(cat "$T/work/bws/handoff.md")" ] && ok "saved file matches" || bad "saved file differs"
-expect_out "saving again needs --overwrite" "already exists" agent a save "$FID" -o "$T/work/aws"
+expect_out "saving moves the file out of the inbox" "already saved to" agent a save "$FID" -o "$T/work/aws"
 echo "SECRET=1" >"$T/work/bws/.env"
 expect_out "protected files cannot be sent" "protected|unsafe" agent b send-file alice "$T/work/bws/.env"
 head -c $((101 * 1024 * 1024)) /dev/zero >"$T/work/bws/huge.bin"
@@ -381,6 +381,90 @@ section "doctor"
 OUT=$(human b doctor 2>&1)
 grep -q "daemon running" <<<"$OUT" && grep -q "peer alice reachable" <<<"$OUT" && ok "doctor checks daemon, relay and peers" || bad "doctor: $OUT"
 expect_out "update refuses to overwrite a development build" "development build" human b update
+
+section "bug bash regressions"
+expect_out "agents cannot rename peers (names decide who grants apply to)" "must be run by a human" agent a peers rename bob mallory
+mkdir -p "$T/work/exdir/private" && echo "salary" >"$T/work/exdir/private/p.txt" && echo ok >"$T/work/exdir/open.txt"
+human a share "$T/work/exdir" --name exdir --exclude 'private/' --no-invite >/dev/null && human a grant bob exdir >/dev/null
+expect_no_out "gitignore-style 'dir/' exclude hides the directory" "private" agent b ls alice exdir -r
+expect_out "files in an excluded 'dir/' cannot be read" "no such share or file" agent b cat alice exdir private/p.txt
+for f in .envrc .env-local .env_production prod.env; do echo "KEY=secret-$f" >"$T/work/out/$f"; done
+expect_no_out ".env variants stay invisible" "envrc|env-local|env_production|prod.env" agent b ls alice out -r
+expect_no_out ".env variants are not searchable" "secret-" agent b search alice out "KEY="
+python3 -c "import sys;sys.stdout.buffer.write(b'a'*(4*1024*1024-1)+'é'.encode()+'日本語 tail\n'.encode())" >"$T/work/out/u.txt"
+agent b cat alice out u.txt >"$T/work/u-copy.txt"
+cmp -s "$T/work/out/u.txt" "$T/work/u-copy.txt" && ok "cat keeps characters split at a 4 MiB boundary" || bad "cat corrupted UTF-8 at a window boundary"
+echo private >"$T/work/out/priv.txt" && chmod 600 "$T/work/out/priv.txt" && echo new >"$T/work/new.txt"
+agent b put alice out "$T/work/new.txt" priv.txt >/dev/null
+[ "$(perm "$T/work/out/priv.txt")" = 600 ] && ok "overwriting a private file keeps it private" || bad "overwrite changed perms to $(perm "$T/work/out/priv.txt")"
+echo ro >"$T/work/out/ro.txt" && chmod 444 "$T/work/out/ro.txt"
+expect_out "read-only files are not overwritten" "read-only" agent b put alice out "$T/work/new.txt" ro.txt
+expect "put into dir/ uses the file name" agent b put alice out "$T/work/new.txt" newdir/
+[ -f "$T/work/out/newdir/new.txt" ] && ok "put dir/ created newdir/new.txt" || bad "put dir/ result"
+mkfifo "$T/work/fifo"
+START=$(python3 -c 'import time;print(time.time())')
+expect_out "a FIFO is refused instead of hanging the daemon" "not a regular file" agent b send-file alice "$T/work/fifo"
+python3 -c "import sys,time;sys.exit(0 if time.time()-$START < 5 else 1)" && ok "FIFO refusal is immediate" || bad "FIFO refusal was slow"
+LONG=$(python3 -c "print('n'*236+'.md')"); echo long >"$T/work/out/$LONG"
+mkdir -p "$T/work/longdl"
+expect "files with 239-byte names can be fetched" agent b fetch alice out "$LONG" -o "$T/work/longdl"
+expect_out "grant expiry below a minute refused" "between 1 minute and 366 days" human a grant bob pub --expires 0s
+expect_out "absurd grant expiry refused" "too long|between 1 minute" human a grant bob pub --expires 300000000000years
+# sync keeps local edits and reports files the peer deleted
+mkdir -p "$T/work/out/syncdir" && echo v1 >"$T/work/out/syncdir/a.md" && echo gone >"$T/work/out/syncdir/b.md"
+expect "initial sync" agent b fetch alice out syncdir -o "$T/work/bsync" --sync
+sleep 1; echo "my local edit" >>"$T/work/bsync/a.md"; rm "$T/work/out/syncdir/b.md"
+OUT=$(agent b fetch alice out syncdir -o "$T/work/bsync" --sync 2>&1)
+grep -q "kept your version" <<<"$OUT" && grep -q "my local edit" "$T/work/bsync/a.md" && ok "sync keeps a locally edited file" || bad "sync overwrote local edits: $OUT"
+grep -q "no longer exist on the peer" <<<"$OUT" && grep -q "b.md" <<<"$OUT" && ok "sync reports files the peer deleted" || bad "sync deletion report: $OUT"
+# a new peer (frank) for delivery-state tests
+human f init --name frank >/dev/null && human f start >/dev/null && wait_online f
+DCODE=$(human a --json invite | js "d['code']"); DID=$(human a --json invite ls | js "d[-1]['id']")
+expect_out "frank joins" "Paired with" human f join "$DCODE" --no-setup --no-autostart --peer-name alice
+expect_out "cancelling a used invite says so" "already used up" human a invite rm "$DID"
+drain() { for _ in $(seq 1 30); do agent "$1" inbox | grep -q "No new messages" && return; done; }
+drain a
+agent f send alice "hello from frank" >/dev/null; agent b send alice "hello from bob" >/dev/null
+OUT=$(agent a inbox --from bob)
+grep -q "hello from bob" <<<"$OUT" && ! grep -q "hello from frank" <<<"$OUT" && ok "inbox --from shows only that peer" || bad "inbox --from: $OUT"
+expect_out "other peers' messages stay unread" "hello from frank" agent a inbox
+drain a
+for i in $(seq 1 103); do agent b send alice "bulk $i" >/dev/null; done
+FIRST=$(agent a --json inbox | js "d[0]['body']")
+[ "$FIRST" = "bulk 1" ] && ok "unread messages come oldest first" || bad "inbox started with '$FIRST'"
+drain a
+human a peers rm frank >/dev/null
+expect_out "a refused message is reported" "does not know you" agent f send alice "are you there?"
+expect_out "history shows it was not delivered" "not delivered" agent f history alice
+human f stop >/dev/null
+# messages to one peer arrive in order even when queued
+human a stop >/dev/null
+agent b send alice "order 1" >/dev/null
+expect_out "a later message queues behind earlier ones" "queued behind|Queued" agent b send alice "order 2"
+human a start >/dev/null
+ORDERED=""
+for _ in $(seq 1 60); do
+    O=$(human a --json inbox --peek --from bob | js "' '.join(m['body'] for m in d)")
+    if grep -q "order 2" <<<"$O"; then ORDERED=$O; break; fi
+    sleep 1
+done
+grep -q "order 1 order 2" <<<"$ORDERED" && ok "queued messages arrive in order" || bad "order: $ORDERED"
+expect_out "owner actions are shown as (you) in the log" "\(you\)" human a log -n 200
+# setup keeps file permissions and dotfile symlinks
+FH="$T/fakehome"; mkdir -p "$FH/.cursor" "$FH/.gemini" "$FH/dot"
+printf '{"mcpServers":{"gh":{"command":"x","env":{"TOKEN":"t"}}}}' >"$FH/.cursor/mcp.json" && chmod 600 "$FH/.cursor/mcp.json"
+echo '{"theme":"x"}' >"$FH/dot/gemini.json" && ln -s ../dot/gemini.json "$FH/.gemini/settings.json"
+env "${UNSET[@]}" HOME="$FH" PATH=/usr/bin:/bin AGENTDOVE_HOME="$T/a" "$BIN" setup cursor gemini >/dev/null 2>&1
+[ "$(perm "$FH/.cursor/mcp.json")" = 600 ] && ok "setup keeps a private config private" || bad "setup changed perms to $(perm "$FH/.cursor/mcp.json")"
+[ -L "$FH/.gemini/settings.json" ] && grep -q agentdove "$FH/dot/gemini.json" && ok "setup writes through a dotfiles symlink" || bad "setup broke the symlink"
+# purge never deletes folders with files agentdove did not create
+mkdir -p "$T/work/projhome" && echo thesis >"$T/work/projhome/thesis.txt"
+env "${UNSET[@]}" AGENTDOVE_HOME="$T/work/projhome" AGENTDOVE_NO_AUTOSTART=1 "$BIN" init >/dev/null 2>&1
+expect_out "purge refuses a folder with foreign files" "refusing to delete" env "${UNSET[@]}" AGENTDOVE_HOME="$T/work/projhome/../projhome" "$BIN" uninstall --purge
+[ -f "$T/work/projhome/thesis.txt" ] && ok "foreign files survive purge" || bad "purge deleted user files"
+env "${UNSET[@]}" AGENTDOVE_HOME="$T/work/projhome" "$BIN" stop >/dev/null 2>&1
+expect_out "an invalid join code fails without creating an identity" "not a valid agentdove invite" human z join "not-a-code"
+[ ! -e "$T/z/secret.key" ] && ok "no identity created for a bad code" || bad "bad join created state"
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

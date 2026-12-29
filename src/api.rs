@@ -24,6 +24,9 @@ const DEFAULT_FETCH_LIMIT: u64 = 20 * 1024 * 1024 * 1024;
 /// handled when the path is used, by walking it with O_NOFOLLOW (localfs).
 /// `for_write` additionally refuses auto-executed config (.vscode, rc files).
 pub fn confine_rel(root: &Path, p: &str, for_write: bool) -> Result<(PathBuf, Vec<String>)> {
+    if !root.is_absolute() {
+        bail!("working directory {} must be an absolute path", root.display());
+    }
     let canon_root = fs::canonicalize(root)
         .map_err(|e| anyhow!("working directory {} is unavailable: {e}", root.display()))?;
     let raw = Path::new(p);
@@ -115,16 +118,45 @@ fn open_source(source: &str, confine: Option<&str>) -> Result<(fs::File, String)
         }
         None => {
             let p = absolute(source)?;
-            let f = fs::File::open(&p).map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?;
-            if !f.metadata()?.is_file() {
-                bail!("{} is not a regular file", p.display());
-            }
+            let f = crate::localfs::open_regular(&p).map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?;
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .ok_or_else(|| anyhow!("invalid file"))?;
             Ok((f, name))
         }
+    }
+}
+
+/// When access granted for `secs` ends (between 1 minute and 366 days).
+fn grant_expiry(secs: i64) -> Result<i64> {
+    if !(60..=366 * 86400).contains(&secs) {
+        bail!("access must last between 1 minute and 366 days");
+    }
+    Ok(now() + secs)
+}
+
+/// Decodes a read window as UTF-8 text when it is text. Returns the text and
+/// the number of bytes it accounts for: a character cut at the end is left for
+/// the next window, and (mid-file) up to 3 leading continuation bytes of a
+/// character cut at the start are skipped. Binary data: (None, all bytes).
+fn text_window(bytes: &[u8], mid_file: bool) -> (Option<String>, usize) {
+    let skip = if mid_file {
+        bytes.iter().take(3).take_while(|b| (**b & 0xC0) == 0x80).count()
+    } else {
+        0
+    };
+    let body = &bytes[skip..];
+    let decoded = match std::str::from_utf8(body) {
+        Ok(t) => Some((t, body.len())),
+        Err(e) if e.error_len().is_none() && body.len() - e.valid_up_to() < 4 && e.valid_up_to() > 0 => {
+            Some((std::str::from_utf8(&body[..e.valid_up_to()]).unwrap_or_default(), e.valid_up_to()))
+        }
+        Err(_) => None,
+    };
+    match decoded {
+        Some((t, used)) if !t.contains('\0') && (used > 0 || body.is_empty()) => (Some(t.to_string()), skip + used),
+        _ => (None, bytes.len()),
     }
 }
 
@@ -247,19 +279,11 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             max_bytes,
         } => {
             let (bytes, size) = node
-                .remote_read(&peer, &share, &path, offset, max_bytes.min(MAX_READ_BYTES))
+                .remote_read(&peer, &share, &path, offset, max_bytes.clamp(1, MAX_READ_BYTES))
                 .await?;
-            let len = bytes.len();
-            let text = std::str::from_utf8(&bytes)
-                .ok()
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    // A read window may cut a multi-byte character at the end.
-                    let valid = std::str::from_utf8(&bytes).err()?.valid_up_to();
-                    (len - valid < 4 && valid > 0 && !bytes[..valid].contains(&0))
-                        .then(|| String::from_utf8_lossy(&bytes[..valid]).into_owned())
-                })
-                .filter(|s| !s.contains('\0'));
+            // `len` is how far the caller should advance: text never ends (or,
+            // past offset 0, starts) inside a multi-byte character.
+            let (text, len) = text_window(&bytes, offset > 0);
             let mut out = json!({
                 "peer": peer, "share": share, "path": path, "size": size,
                 "offset": offset, "len": len, "mime": guess_mime(&path),
@@ -267,7 +291,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             });
             match text {
                 Some(t) => out["text"] = json!(t),
-                None => out["base64"] = json!(data_encoding::BASE64.encode(&bytes)),
+                None => out["base64"] = json!(data_encoding::BASE64.encode(&bytes[..len])),
             }
             Ok(out)
         }
@@ -334,12 +358,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                         }
                         None => {
                             let p = absolute(&s)?;
-                            let f = fs::File::open(&p)
-                                .map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?;
-                            if !f.metadata()?.is_file() {
-                                bail!("{} is not a regular file", p.display());
-                            }
-                            f
+                            crate::localfs::open_regular(&p)
+                                .map_err(|e| anyhow!("cannot read {}: {e}", p.display()))?
                         }
                     };
                     WriteSource::File(file)
@@ -357,6 +377,9 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 for (j, m) in arr.iter_mut().zip(msgs) {
                     j["direction"] = json!(m.direction);
                     j["delivered"] = json!(m.delivered);
+                    if let Some(f) = m.data.as_ref().and_then(|d| d.get("failed")) {
+                        j["failed"] = f.clone();
+                    }
                     if m.direction == "out" {
                         j["from"] = json!("you");
                         j["to"] = json!(name);
@@ -366,7 +389,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             }
             Ok(v)
         }
-        Ctl::Wait { from, timeout_secs } => {
+        Ctl::Wait { from, timeout_secs, mark_read } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
                 None => None,
@@ -377,7 +400,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if node.db().unread_matching(peer_id.as_deref())? > 0 {
-                    let msgs = node.db().inbox_from(peer_id.as_deref(), false, 100, true)?;
+                    let msgs = node.db().inbox_from(peer_id.as_deref(), false, 100, mark_read)?;
                     return Ok(inbox_json(node, msgs));
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -445,8 +468,13 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             include_read,
             limit,
             mark_read,
+            from,
         } => {
-            let msgs = node.db().inbox(include_read, limit.clamp(1, 500), mark_read)?;
+            let peer_id = match from {
+                Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
+                None => None,
+            };
+            let msgs = node.db().inbox_from(peer_id.as_deref(), include_read, limit.clamp(1, 500), mark_read)?;
             Ok(inbox_json(node, msgs))
         }
         Ctl::RequestAccess {
@@ -535,7 +563,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::Invites => Ok(json!(node.db().invites()?)),
         Ctl::InviteRemove { id } => {
             if node.db().remove_invite(&id)? == 0 {
-                bail!("no outstanding invite with id {id:?} (see `agentdove invite ls`)");
+                bail!("no outstanding invite with id {id:?}: it was already used up, expired, or never existed (see `agentdove invite ls`)");
             }
             Ok(json!({"removed": id}))
         }
@@ -561,7 +589,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             mode,
             expires_secs,
         } => {
-            node.decide(&id, approve, mode, expires_secs.map(|s| now() + s))
+            node.decide(&id, approve, mode, expires_secs.map(grant_expiry).transpose()?)
                 .await
         }
         Ctl::Grant {
@@ -569,7 +597,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             share,
             mode,
             expires_secs,
-        } => node.grant_direct(&peer, &share, mode, expires_secs.map(|s| now() + s)),
+        } => node.grant_direct(&peer, &share, mode, expires_secs.map(grant_expiry).transpose()?),
         Ctl::Grants => {
             let db = node.db();
             let name = |id: &str| {
@@ -618,8 +646,9 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 .audit_log(limit.clamp(1, 10000))?
                 .into_iter()
                 .map(|a| {
+                    // Owner actions; no peer name can contain parentheses.
                     let peer = if a.peer == "local" {
-                        "local".to_string()
+                        "(you)".to_string()
                     } else {
                         db.contact_by_id(&a.peer)
                             .ok()
@@ -661,5 +690,28 @@ mod tests {
         assert!(c(".vscode/settings.json", false).is_ok(), "reading editor config is fine");
         assert!(c(".env", false).is_err());
         fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod text_window_tests {
+    use super::text_window;
+
+    #[test]
+    fn text_windows_respect_character_boundaries() {
+        // A character cut at the end is left for the next window.
+        let mut b = vec![b'a'; 5];
+        b.extend_from_slice(&"é".as_bytes()[..1]);
+        assert_eq!(text_window(&b, false), (Some("aaaaa".into()), 5));
+        // Mid-file windows skip continuation bytes at the start.
+        let w = "\u{e9}xyz".as_bytes();
+        assert_eq!(text_window(&w[1..], true), (Some("xyz".into()), 4));
+        // CJK split at both ends.
+        let cjk = "日本語".as_bytes();
+        assert_eq!(text_window(&cjk[1..8], true), (Some("本".into()), 5));
+        // Binary stays binary.
+        assert_eq!(text_window(&[0xff, 0xfe, 0x00, 0x01], false), (None, 4));
+        assert_eq!(text_window(b"a\0b", false), (None, 3));
+        assert_eq!(text_window(b"", false), (Some(String::new()), 0));
     }
 }
