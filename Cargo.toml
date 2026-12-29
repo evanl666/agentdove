@@ -2,6 +2,9 @@
 name = "agentlink"
 version = "0.2.2"
 edition = "2024"
+license = "MIT"
+description = "Let AI coding agents on different machines talk and share folders, with owner-approved access"
+repository = "https://github.com/evanl666/agentlink"
 
 [dependencies]
 anyhow = "1.0.105"

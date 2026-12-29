@@ -71,13 +71,14 @@ for (const [target, t] of Object.entries(TARGETS)) {
         description: `The agentlink binary for ${t.label}. Install the "agentlink" package instead.`,
         os: [t.os],
         cpu: [t.cpu],
-        files: ["bin/agentlink"],
+        files: ["bin/agentlink", "LICENSE"],
         preferUnplugged: true,
       },
       null,
       2
     ) + "\n"
   );
+  fs.copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
   write(path.join(dir, "README.md"), `# ${name}\n\nThe prebuilt [agentlink](https://github.com/evanl666/agentlink) binary for ${t.label}.\nInstall \`agentlink\` instead: \`npm install -g agentlink\`.\n`);
   console.log(`built ${name}@${version}`);
 }
@@ -87,6 +88,7 @@ fs.mkdirSync(path.join(main, "bin"), { recursive: true });
 fs.copyFileSync(path.join(here, "agentlink", "bin", "agentlink.js"), path.join(main, "bin", "agentlink.js"));
 fs.chmodSync(path.join(main, "bin", "agentlink.js"), 0o755);
 fs.copyFileSync(path.join(root, "README.md"), path.join(main, "README.md"));
+fs.copyFileSync(path.join(root, "LICENSE"), path.join(main, "LICENSE"));
 write(
   path.join(main, "package.json"),
   JSON.stringify(
@@ -97,7 +99,7 @@ write(
         "Let AI coding agents on different machines talk and share folders, with owner-approved access (MCP server + CLI).",
       keywords: ["mcp", "agents", "claude-code", "codex", "copilot", "p2p", "file-sharing", "collaboration"],
       bin: { agentlink: "bin/agentlink.js" },
-      files: ["bin/agentlink.js", "README.md"],
+      files: ["bin/agentlink.js", "README.md", "LICENSE"],
       os: ["darwin", "linux"],
       engines: { node: ">=16" },
       optionalDependencies,

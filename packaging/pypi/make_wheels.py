@@ -64,10 +64,12 @@ def metadata(version: str, root: str) -> bytes:
     ]
     if lic:
         head.insert(4, f"License: {lic.group(1)}")
+        if lic.group(1) == "MIT":
+            head.insert(5, "Classifier: License :: OSI Approved :: MIT License")
     return ("\n".join(head) + "\n\n" + readme).encode()
 
 
-def build(version: str, target: str, binary: bytes, meta: bytes, out: str) -> str:
+def build(version: str, target: str, binary: bytes, meta: bytes, license_text: bytes, out: str) -> str:
     tags = TAGS[target]
     fname = f"{DIST}-{version}-py3-none-{'.'.join(tags)}.whl"
     data_dir = f"{DIST}-{version}.data/scripts"
@@ -79,6 +81,7 @@ def build(version: str, target: str, binary: bytes, meta: bytes, out: str) -> st
         (f"{data_dir}/agent-link", ALIAS, 0o755),
         (f"{info}/METADATA", meta, 0o644),
         (f"{info}/WHEEL", wheel.encode(), 0o644),
+        (f"{info}/LICENSE", license_text, 0o644),
     ]
     record = "".join(f"{p},{digest(d)},{len(d)}\n" for p, d, _ in files) + f"{info}/RECORD,,\n"
     files.append((f"{info}/RECORD", record.encode(), 0o644))
@@ -100,6 +103,7 @@ def main() -> int:
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     os.makedirs(out, exist_ok=True)
     meta = metadata(version, root)
+    license_text = open(os.path.join(root, "LICENSE"), "rb").read()
     for target in TAGS:
         archive = os.path.join(assets, f"agentlink-{target}.tar.gz")
         if not os.path.exists(archive):
@@ -116,7 +120,7 @@ def main() -> int:
             if member is None:
                 raise SystemExit(f"{archive} does not contain agentlink")
             binary = member.read()
-        print("built", build(version, target, binary, meta, out))
+        print("built", build(version, target, binary, meta, license_text, out))
     return 0
 
 

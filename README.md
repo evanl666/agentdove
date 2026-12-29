@@ -237,3 +237,7 @@ tests/packages_test.sh                       # npm + PyPI packages: npm, npx, uv
 malicious paired peer and as a malicious share owner. `tests/cross_vm.sh` repeats the
 core flow between this machine and a Linux node in Docker (across NAT) and runs the
 stranger attack from that other network.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
