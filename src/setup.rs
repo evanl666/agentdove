@@ -29,8 +29,19 @@ pub enum State {
     NotInstalled,
     NotConfigured,
     Configured,
+    /// Uses the agentdove plugin (extension) installed in the agent.
+    /// `duplicate`: agentdove is also registered directly, so it is there twice.
+    Plugin { duplicate: bool },
     /// Configured, but pointing at a different agentdove binary or home.
     Outdated,
+}
+
+/// What `register` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Connected {
+    Direct,
+    /// Nothing to add: the agent's agentdove plugin provides the server.
+    Plugin,
 }
 
 impl Agent {
@@ -169,11 +180,14 @@ pub fn cli() -> String {
         return "agentdove".into();
     }
     match running_exe() {
-        Ok(exe) => match channel(&exe) {
+        Ok(exe) if is_ephemeral(&exe) => match channel(&exe) {
             Channel::Npm => "npx -y agentdove".into(),
+            Channel::Pip if exe.to_string_lossy().contains("pipx") => "pipx run agentdove".into(),
             Channel::Pip => "uvx agentdove".into(),
             Channel::Standalone => shell_quote(&exe.to_string_lossy()),
         },
+        // Installed but not on the PATH (e.g. a venv that is not activated).
+        Ok(exe) => shell_quote(&exe.to_string_lossy()),
         Err(_) => "agentdove".into(),
     }
 }
@@ -258,14 +272,32 @@ pub fn ensure_exe() -> Result<PathBuf> {
     Ok(target)
 }
 
+/// When run from a package runner's cache, upgrades an existing, older
+/// stable copy (the one agents and the login item run), so running a new
+/// release through npx/uvx updates them too.
+pub fn refresh_stable_copy() {
+    let Ok(running) = running_exe() else { return };
+    if !is_ephemeral(&running) {
+        return;
+    }
+    if stable_path().is_ok_and(|t| std::fs::symlink_metadata(&t).is_ok_and(|m| m.is_file())) {
+        let _ = ensure_exe();
+    }
+}
+
 fn custom_home(paths: &Paths) -> Option<String> {
     std::env::var_os("AGENTDOVE_HOME").map(|_| paths.home.to_string_lossy().into_owned())
 }
 
-fn run_quiet(program: &str, args: &[String]) -> Result<std::process::Output> {
+/// Runs an agent's CLI. Agents also read project-level MCP configs from the
+/// working directory (Claude local scope and `.mcp.json`, Copilot workspace,
+/// Codex project), so run from our own folder to see only the user-level entry.
+fn run_quiet(program: &str, args: &[String], paths: &Paths) -> Result<std::process::Output> {
+    let cwd = if paths.home.is_dir() { paths.home.as_path() } else { Path::new("/") };
     Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .current_dir(cwd)
         .output()
         .with_context(|| format!("running {program}"))
 }
@@ -361,14 +393,34 @@ fn belongs(text: &str, paths: &Paths) -> bool {
 }
 
 /// The agent's current agentdove registration, as text (None if absent).
-fn registration(agent: Agent) -> Option<String> {
+fn registration(agent: Agent, paths: &Paths) -> Option<String> {
     match agent.cli() {
         Some(bin) => {
             which(bin)?;
-            let out = run_quiet(bin, &["mcp".into(), "get".into(), SERVER_NAME.into()]).ok()?;
-            out.status.success().then(|| {
-                String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
-            })
+            let get = |json: bool| {
+                let mut args: Vec<String> = vec!["mcp".into(), "get".into(), SERVER_NAME.into()];
+                if json {
+                    args.push("--json".into());
+                }
+                run_quiet(bin, &args, paths).ok().filter(|o| o.status.success()).map(|o| {
+                    let out = String::from_utf8_lossy(&o.stdout).to_string();
+                    if json { out } else { out + &String::from_utf8_lossy(&o.stderr) }
+                })
+            };
+            match agent {
+                // Codex and Copilot mask env values (AGENTDOVE_HOME) except in
+                // JSON. Their plugin's server has the same name: it is not ours.
+                Agent::Codex => get(true).or_else(|| get(false)).filter(|t| !t.contains("PLUGIN_ROOT")),
+                Agent::Copilot => match get(true).or_else(|| get(false)) {
+                    // The plugin's server hides a user entry of the same name.
+                    Some(t) if t.contains("\"source\": \"plugin\"") || t.contains("Source: Plugin") => {
+                        let v = read_json(&copilot_user_config()?).ok()?;
+                        v.get("mcpServers")?.get(SERVER_NAME).map(|s| s.to_string())
+                    }
+                    other => other,
+                },
+                _ => get(false),
+            }
         }
         None => {
             let v = read_json(&agent.json_config()?).ok()?;
@@ -379,46 +431,37 @@ fn registration(agent: Agent) -> Option<String> {
 
 /// Whether the agent is registered for this agentdove home (any binary).
 pub fn registered_here(agent: Agent, paths: &Paths) -> bool {
-    registration(agent).is_some_and(|t| belongs(&t, paths))
+    registration(agent, paths).is_some_and(|t| belongs(&t, paths))
 }
 
 pub fn state(agent: Agent, paths: &Paths) -> State {
     if !agent.installed() {
         return State::NotInstalled;
     }
+    if plugin(agent, paths).is_some() {
+        return State::Plugin { duplicate: registration(agent, paths).is_some() };
+    }
     let exe = match exe() {
         Ok(e) => e.to_string_lossy().into_owned(),
         Err(_) => return State::NotConfigured,
     };
-    let matches = |text: &str| text.contains(&exe) && belongs(text, paths);
-    match agent.cli() {
-        Some(bin) => match run_quiet(bin, &["mcp".into(), "get".into(), SERVER_NAME.into()]) {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout).to_string()
-                    + &String::from_utf8_lossy(&out.stderr);
-                if matches(&text) { State::Configured } else { State::Outdated }
-            }
-            _ => State::NotConfigured,
-        },
-        None => {
-            let Some(path) = agent.json_config() else { return State::NotConfigured };
-            match read_json(&path) {
-                Ok(v) => match v.get("mcpServers").and_then(|m| m.get(SERVER_NAME)) {
-                    Some(s) => {
-                        if matches(&s.to_string()) { State::Configured } else { State::Outdated }
-                    }
-                    None => State::NotConfigured,
-                },
-                Err(_) => State::NotConfigured,
-            }
-        }
+    match registration(agent, paths) {
+        Some(text) if text.contains(&exe) && belongs(&text, paths) => State::Configured,
+        Some(_) => State::Outdated,
+        None => State::NotConfigured,
     }
 }
 
 /// Registers agentdove with an agent, replacing any previous registration.
-pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
+/// With the agent's agentdove plugin installed, only removes a direct
+/// registration (the agent would otherwise have agentdove twice).
+pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
     if !agent.installed() {
         bail!("{} is not installed", agent.display());
+    }
+    if plugin(agent, paths).is_some() {
+        unregister(agent, paths)?;
+        return Ok(Connected::Plugin);
     }
     ensure_exe()?;
     match add_command(agent, paths)? {
@@ -429,9 +472,9 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
                     std::fs::create_dir_all(home)?;
                 }
             }
-            let had = registration(agent).is_some();
-            unregister(agent)?;
-            let out = run_quiet(&bin, &args)?;
+            let had = registration(agent, paths).is_some();
+            unregister(agent, paths)?;
+            let out = run_quiet(&bin, &args, paths)?;
             if !out.status.success() {
                 let msg = format!(
                     "{} {}",
@@ -444,7 +487,7 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
                     if had { " (the previous agentdove entry was removed; run `agentdove setup` again once this is fixed)" } else { "" }
                 );
             }
-            Ok(())
+            Ok(Connected::Direct)
         }
         None => {
             let path = agent.json_config().expect("json agent");
@@ -458,18 +501,19 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
                 Some(_) => bail!("\"mcpServers\" in {} is not an object; fix it or add agentdove manually", path.display()),
             }
             v["mcpServers"][SERVER_NAME] = server_json(paths)?;
-            write_json(&path, &v)
+            write_json(&path, &v)?;
+            Ok(Connected::Direct)
         }
     }
 }
 
-pub fn unregister(agent: Agent) -> Result<bool> {
+pub fn unregister(agent: Agent, paths: &Paths) -> Result<bool> {
     match agent.cli() {
         Some(bin) => {
             if which(bin).is_none() {
                 return Ok(false);
             }
-            if registration(agent).is_none() {
+            if registration(agent, paths).is_none() {
                 return Ok(false);
             }
             let mut args: Vec<String> = vec!["mcp".into(), "remove".into()];
@@ -477,33 +521,100 @@ pub fn unregister(agent: Agent) -> Result<bool> {
                 args.extend(["--scope".into(), "user".into()]);
             }
             args.push(SERVER_NAME.into());
-            let out = run_quiet(bin, &args)?;
+            let out = run_quiet(bin, &args, paths)?;
             if !out.status.success() {
                 let msg = format!(
                     "{} {}",
                     String::from_utf8_lossy(&out.stderr).trim(),
                     String::from_utf8_lossy(&out.stdout).trim()
                 );
+                // The entry Claude saw is in a project's .mcp.json, not ours.
+                if agent == Agent::Claude && msg.contains("No MCP server") {
+                    return Ok(false);
+                }
+                // Copilot refuses while its plugin provides a server of the same name.
+                if agent == Agent::Copilot && msg.contains("provided by") {
+                    if let Some(path) = copilot_user_config() {
+                        return remove_json_entry(&path);
+                    }
+                }
                 bail!("`{bin} mcp remove` failed: {}", msg.trim());
             }
             Ok(true)
         }
-        None => {
-            let Some(path) = agent.json_config() else { return Ok(false) };
-            if !path.exists() {
-                return Ok(false);
-            }
-            let mut v = read_json(&path)?;
-            let removed = v
-                .get_mut("mcpServers")
-                .and_then(|m| m.as_object_mut())
-                .map(|m| m.remove(SERVER_NAME).is_some())
-                .unwrap_or(false);
-            if removed {
-                write_json(&path, &v)?;
-            }
-            Ok(removed)
+        None => match agent.json_config() {
+            Some(path) => remove_json_entry(&path),
+            None => Ok(false),
+        },
+    }
+}
+
+fn remove_json_entry(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut v = read_json(path)?;
+    let removed = v
+        .get_mut("mcpServers")
+        .and_then(|m| m.as_object_mut())
+        .map(|m| m.remove(SERVER_NAME).is_some())
+        .unwrap_or(false);
+    if removed {
+        write_json(path, &v)?;
+    }
+    Ok(removed)
+}
+
+/// Copilot's user-level MCP config file.
+fn copilot_user_config() -> Option<PathBuf> {
+    let dir = match std::env::var_os("COPILOT_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => dirs::home_dir()?.join(".copilot"),
+    };
+    Some(dir.join("mcp-config.json"))
+}
+
+/// The agentdove plugin (or Gemini extension) installed and enabled in the
+/// agent, as the id its uninstall command takes. Only for the default
+/// agentdove home: the plugin's server never sets AGENTDOVE_HOME.
+pub fn plugin(agent: Agent, paths: &Paths) -> Option<String> {
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    if Some(canon(paths.home.clone())) != dirs::home_dir().map(|h| canon(h.join(".agentdove"))) {
+        return None;
+    }
+    match agent {
+        Agent::Cursor => None,
+        Agent::Gemini => {
+            let dir = dirs::home_dir()?.join(".gemini").join("extensions").join(SERVER_NAME);
+            dir.join("gemini-extension.json").is_file().then(|| SERVER_NAME.to_string())
         }
+        Agent::Claude | Agent::Codex | Agent::Copilot => {
+            let bin = agent.cli()?;
+            which(bin)?;
+            let args: Vec<String> = vec!["plugin".into(), "list".into(), "--json".into()];
+            let out = run_quiet(bin, &args, paths).ok().filter(|o| o.status.success())?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let start = text.find(['[', '{'])?;
+            let v: Value = serde_json::Deserializer::from_str(&text[start..]).into_iter().next()?.ok()?;
+            // Claude and Copilot print a list; Codex {"installed": [...]}.
+            let list = v.get("installed").unwrap_or(&v).as_array()?;
+            list.iter().find_map(|p| {
+                let id = p["id"].as_str().or(p["pluginId"].as_str()).or(p["name"].as_str())?;
+                let enabled = p["enabled"].as_bool().unwrap_or(true);
+                (enabled && id.split('@').next() == Some(SERVER_NAME)).then(|| id.to_string())
+            })
+        }
+    }
+}
+
+/// The command that removes the agentdove plugin `id` from `agent`.
+pub fn plugin_remove_command(agent: Agent, id: &str) -> String {
+    match agent {
+        Agent::Claude => format!("claude plugin uninstall {id}"),
+        Agent::Codex => format!("codex plugin remove {id}"),
+        Agent::Copilot => format!("copilot plugin uninstall {id}"),
+        Agent::Gemini => format!("gemini extensions uninstall {id}"),
+        Agent::Cursor => String::new(),
     }
 }
 

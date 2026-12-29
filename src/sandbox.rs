@@ -107,6 +107,13 @@ pub const DANGEROUS_WRITES: &[&str] = &[
 /// sign -> `k`), which case-insensitive filesystems such as APFS apply when
 /// looking up names. Exclusion globs are matched against both the raw and the
 /// folded spelling so lookalikes cannot sneak past them.
+/// A file name as a case- and normalization-insensitive disk (APFS) sees it:
+/// two names with the same key are the same file there.
+pub fn name_key(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    fold(&s.nfc().collect::<String>())
+}
+
 pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -574,6 +581,13 @@ pub fn bare_repo_dirs(paths: &[String]) -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn name_key_matches_names_apfs_treats_as_one() {
+        assert_eq!(name_key("Caf\u{e9}.md"), name_key("cafe\u{301}.MD"));
+        assert_eq!(name_key("Copy.bin"), name_key("copy.bin"));
+        assert_ne!(name_key("a.md"), name_key("b.md"));
+    }
 
     fn setup() -> (tempdir::Dir, Share) {
         let d = tempdir::Dir::new();

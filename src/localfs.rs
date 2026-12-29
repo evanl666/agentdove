@@ -129,6 +129,22 @@ impl Dir {
         Ok(Some((kind, st.st_size as u64, st.st_mtime as i64)))
     }
 
+    /// Permission bits of a regular file (None if missing or not a regular file).
+    pub fn file_mode(&self, name: &str) -> io::Result<Option<u32>> {
+        let c = name_c(name)?;
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid dirfd, C string and out pointer.
+        let rc = unsafe {
+            libc::fstatat(self.fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(e) };
+        }
+        Ok(((st.st_mode & libc::S_IFMT) == libc::S_IFREG).then_some(st.st_mode as u32 & 0o777))
+    }
+
     /// Opens a regular file below this directory without following symlinks.
     pub fn open_file(&self, name: &str, flags: libc::c_int, mode: u32) -> io::Result<File> {
         let c = name_c(name)?;

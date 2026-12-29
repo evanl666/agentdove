@@ -6,7 +6,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "agentdove",
+        "agentdove@0.3.1",
         "mcp"
       ]
     }

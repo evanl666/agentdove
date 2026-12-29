@@ -285,6 +285,8 @@ pub struct Node {
     receiving: Mutex<HashMap<String, u64>>,
     /// Local files being downloaded right now (one download per file).
     fetching: Mutex<HashSet<PathBuf>>,
+    /// When we last told the owner a peer's file did not fit (per peer).
+    capacity_notices: Mutex<HashMap<String, i64>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -316,6 +318,7 @@ impl Node {
             active: Default::default(),
             receiving: Default::default(),
             fetching: Default::default(),
+            capacity_notices: Default::default(),
         }
     }
 
@@ -822,8 +825,8 @@ impl Node {
 
     fn prompt_approval(self: &Arc<Self>, req: RequestRow, peer_name: String, share_path: String) {
         let summary = format!(
-            "{peer_name} requests {} access to '{}'. Run: agentdove approve {}",
-            req.mode, req.share, req.id
+            "{peer_name} requests {} access to '{}'. Run: {} approve {}",
+            req.mode, req.share, crate::setup::cli(), req.id
         );
         if !notify::dialogs_enabled() {
             notify::notify("agentdove: access request", &summary);
@@ -1037,6 +1040,17 @@ impl Node {
                 return Ok(());
             }
         };
+        // Every way out (peer hung up, refusal, error, cancelled task) deletes
+        // the temp file unless it was renamed into place.
+        struct TempFile(Option<PathBuf>);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut guard = TempFile(Some(tmp.clone()));
         write_frame(send, &Resp::Ready).await?;
         let result: Result<()> = async {
             // Bound how long a peer may hold the upload open: no stalls longer
@@ -1092,7 +1106,21 @@ impl Node {
             return Ok(());
         }
         let backup = self.backup_existing(&sh, &target, path);
-        tokio::fs::rename(&tmp, &target).await?;
+        if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+            // Nothing was replaced: drop the backup's own timestamped folder.
+            if let Some((dir, _)) = &backup {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            self.db().audit(peer, "write", Some(share), Some(path), false, Some(&format!("{e}")));
+            let err = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                PErr::new("permission_denied", "the owner's machine does not allow replacing that file (it may be locked)")
+            } else {
+                PErr::new("io_error", "the owner's machine could not save the file")
+            };
+            write_frame(send, &err.into_resp()).await?;
+            return Ok(());
+        }
+        guard.0 = None;
         self.db().audit(
             peer,
             "write",
@@ -1100,7 +1128,7 @@ impl Node {
             Some(path),
             true,
             Some(&match backup {
-                Some(b) => format!("{len} bytes; previous version saved to {}", b.display()),
+                Some((_, b)) => format!("{len} bytes; previous version saved to {}", b.display()),
                 None => format!("{len} bytes"),
             }),
         );
@@ -1108,7 +1136,9 @@ impl Node {
         Ok(())
     }
 
-    fn backup_existing(&self, sh: &Share, target: &Path, rel: &str) -> Option<PathBuf> {
+    /// Copies a file about to be replaced to backups/<share>/<stamp>/<path>.
+    /// Returns the stamp folder (which holds only this copy) and the copy.
+    fn backup_existing(&self, sh: &Share, target: &Path, rel: &str) -> Option<(PathBuf, PathBuf)> {
         let meta = std::fs::symlink_metadata(target).ok()?;
         if !meta.is_file() || meta.len() > MAX_BACKUP_BYTES {
             return None;
@@ -1116,15 +1146,25 @@ impl Node {
         if free_space(&self.paths.home).is_none_or(|free| free < meta.len().saturating_add(MIN_FREE_BYTES)) {
             return None;
         }
-        let dest = self
-            .paths
-            .backups()
-            .join(&sh.name)
-            .join(format!("{}-{}", now(), new_id()))
-            .join(rel.trim_start_matches('/'));
+        let stamp = self.paths.backups().join(&sh.name).join(format!("{}-{}", now(), new_id()));
+        let comps = crate::sandbox::normalize_rel(rel).ok()?;
+        if comps.is_empty() {
+            return None;
+        }
+        let dest = comps.iter().fold(stamp.clone(), |p, c| p.join(c));
         std::fs::create_dir_all(dest.parent()?).ok()?;
         std::fs::copy(target, &dest).ok()?;
-        Some(dest)
+        // macOS copies file flags too: an immutable original must not
+        // become an undeletable backup.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(c) = std::ffi::CString::new(dest.as_os_str().as_bytes()) {
+                // SAFETY: valid C string; chflags only reads it.
+                unsafe { libc::chflags(c.as_ptr(), 0) };
+            }
+        }
+        Some((stamp, dest))
     }
 
     // =====================================================================
@@ -1555,7 +1595,7 @@ impl Node {
                     }
                 };
                 if insensitive {
-                    let key = comps.iter().map(|c| fold(c)).collect::<Vec<_>>().join("/");
+                    let key = comps.iter().map(|c| crate::sandbox::name_key(c)).collect::<Vec<_>>().join("/");
                     if let Some(first) = seen.get(&key) {
                         skipped.push(format!(
                             "{sub}: not downloaded, same name as {first} on this case-insensitive disk"
@@ -1661,7 +1701,8 @@ impl Node {
         max: u64,
     ) -> Result<Option<u64>> {
         // One download per local file: two would append to the same partial.
-        let key = leaf.real_path().unwrap_or_default().join(fname);
+        let dir_real = leaf.real_path().unwrap_or_default();
+        let key = dir_real.join(local_name_key(&dir_real, fname));
         if !self.fetching.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
             bail!("a download to this file is already in progress (wait for it, or stop the daemon to cancel it)");
         }
@@ -1671,19 +1712,28 @@ impl Node {
                 self.0.fetching.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
             }
         }
+        let record_key = key.to_string_lossy().into_owned();
         let _done = Done(self, key);
         // In sync mode an identical local copy (same size and mtime, which we
-        // set from the remote on download) is left alone; changed ones are
-        // replaced, unless the local copy is newer than the peer's: then it
-        // was edited here and is kept.
+        // set from the remote on download) is left alone. A different one is
+        // replaced only if it is still exactly as a fetch left it; otherwise
+        // it was edited here (or never downloaded) and is kept.
         let replace = overwrite;
         let overwrite = overwrite || sync;
         match leaf.stat(fname)? {
             Some((Kind::File, size, mtime)) if sync && size == entry.size && mtime == entry.mtime => {
+                let _ = self.db().record_download(&record_key, size, mtime);
                 return Ok(None);
             }
-            Some((Kind::File, _, mtime)) if sync && !replace && mtime > entry.mtime => {
-                bail!("changed here since it was downloaded; kept your version (pass overwrite to replace it)")
+            Some((Kind::File, size, mtime))
+                if sync && !replace && self.db().download_record(&record_key)? != Some((size, mtime)) =>
+            {
+                if self.db().download_record(&record_key)?.is_some() {
+                    bail!("changed here since it was downloaded; kept your version (pass overwrite to replace it)")
+                }
+                // Older versions kept no record, so a copy they downloaded
+                // cannot be told from a file of the user's: keep it.
+                bail!("exists here and agentdove has no record of downloading this copy; kept it (pass overwrite to replace it)")
             }
             Some((Kind::File, _, _)) if !overwrite => {
                 bail!("already exists (pass overwrite to replace it)")
@@ -1796,15 +1846,18 @@ impl Node {
                 }
             };
             f.sync_all().await?;
-            if n == len {
-                let mtime = std::time::UNIX_EPOCH + Duration::from_secs(entry.mtime.max(0) as u64);
-                let _ = f.into_std().await.set_modified(mtime);
-            } else {
-                drop(f);
-            }
+            let f = f.into_std().await;
             if n != len {
+                drop(f);
                 bail!("transfer interrupted after {} of {size} bytes; run fetch again to resume", offset + n);
             }
+            let mtime = std::time::UNIX_EPOCH + Duration::from_secs(entry.mtime.max(0) as u64);
+            let _ = f.set_modified(mtime);
+            // A replaced file keeps its permissions (a private file stays private).
+            if let Ok(Some(mode)) = leaf.file_mode(fname) {
+                let _ = f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode));
+            }
+            drop(f);
             match leaf.kind(fname)? {
                 Some((Kind::File, _)) if !overwrite => bail!("already exists (pass overwrite to replace it)"),
                 Some((Kind::File, _)) | None => {}
@@ -1812,6 +1865,9 @@ impl Node {
             }
             leaf.rename(&partial, fname)?;
             let _ = leaf.remove(&marker);
+            if let Ok(Some((Kind::File, size, mtime))) = leaf.stat(fname) {
+                let _ = self.db().record_download(&record_key, size, mtime);
+            }
             return Ok(Some(size));
         }
         bail!("file kept changing on {name} while downloading")
@@ -1873,6 +1929,9 @@ impl Node {
         let fname = match checked {
             Ok(f) => f,
             Err(e) => {
+                if e.code == "rate_limited" || e.code == "no_space" {
+                    self.capacity_notice(peer, len, &e.code);
+                }
                 self.db().audit(peer, "send_file", None, Some(name), false, Some(&e.code));
                 write_frame(send, &e.into_resp()).await?;
                 return Ok(());
@@ -2120,6 +2179,15 @@ impl Node {
                 }
                 self.db().add_message(&row(false, len))?;
                 self.outbox_kick.notify_one();
+                if behind {
+                    match self.wait_delivered(&id.to_string(), &msg_id).await {
+                        Some(Ok(())) => {
+                            return Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len}))
+                        }
+                        Some(Err(reason)) => bail!("{peer_name} did not accept it: {reason}"),
+                        None => {}
+                    }
+                }
                 let why = format!("{e:#}");
                 let note = if behind {
                     format!("queued behind earlier messages to {peer_name}; it is sent automatically, in order")
@@ -2132,6 +2200,53 @@ impl Node {
                 Ok(json!({"status": "queued", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len, "note": note}))
             }
         }
+    }
+
+    /// Tells the owner (at most hourly per peer) that a peer's file is waiting
+    /// because the inbox or disk is full; otherwise nobody would know.
+    fn capacity_notice(&self, peer: &str, len: u64, code: &str) {
+        {
+            let mut last = self.capacity_notices.lock().unwrap_or_else(|p| p.into_inner());
+            let t = last.entry(peer.to_string()).or_insert(0);
+            if now() - *t < 3600 {
+                return;
+            }
+            *t = now();
+        }
+        let cli = crate::setup::cli();
+        let why = if code == "no_space" {
+            "this disk is nearly full".to_string()
+        } else {
+            format!(
+                "your inbox already holds too many unsaved files (or unread messages) from them; \
+                 save the files you need (`{cli} inbox`, then `{cli} save <id>`) to make room"
+            )
+        };
+        self.local_notice(
+            peer,
+            format!(
+                "{} is trying to send you a file ({} bytes), but {why}. It is delivered automatically once it fits.",
+                self.peer_label(peer),
+                len
+            ),
+            None,
+        );
+    }
+
+    /// Waits briefly for the outbox to deliver a queued message (usually it
+    /// was only behind another send in flight). Some(Ok) delivered,
+    /// Some(Err) given up on, None still queued.
+    async fn wait_delivered(&self, peer: &str, id: &str) -> Option<std::result::Result<(), String>> {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !self.db().is_pending_out(peer, id).unwrap_or(true) {
+                return Some(match self.db().failure(peer, id).ok().flatten() {
+                    Some(reason) => Err(reason),
+                    None => Ok(()),
+                });
+            }
+        }
+        None
     }
 
     /// Delivers a queued file from the outbox.
@@ -2194,6 +2309,10 @@ impl Node {
                 return Err(e.into());
             }
         };
+        // A replaced file keeps its permissions (a private file stays private).
+        if let Ok(Some(mode)) = leaf.file_mode(&name) {
+            let _ = out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode));
+        }
         drop(out);
         drop(src);
         leaf.rename(&tmp, &name)?;
@@ -2382,6 +2501,11 @@ impl Node {
         self.db().add_message(&m)?;
         if behind {
             self.outbox_kick.notify_one();
+            match self.wait_delivered(&m.peer, &msg_id).await {
+                Some(Ok(())) => return Ok(json!({"status": "delivered", "to": name, "id": msg_id})),
+                Some(Err(reason)) => bail!("{name} did not accept it: {reason}"),
+                None => {}
+            }
             return Ok(json!({"status": "queued", "to": name, "id": msg_id,
                 "note": format!("queued behind earlier messages to {name} that are not delivered yet; it is sent automatically, in order")}));
         }
@@ -2394,6 +2518,9 @@ impl Node {
                 self.db().mark_failed(&m.peer, &msg_id, &clean_text(&format!("{e:#}"), 300))?;
                 Err(e)
             }
+            Ok(Err(e)) if is_capacity(&e) => Ok(json!({"status": "queued", "to": name, "id": msg_id,
+                "note": format!("{name} cannot take it right now ({}); it is retried automatically for up to 7 days",
+                    clean_text(&format!("{e:#}"), 200).replace('\n', " "))})),
             Ok(Err(e)) => Ok(json!({"status": "queued", "to": name, "id": msg_id,
                 "note": format!("{name} is not reachable right now ({}); it will be delivered automatically when they come online",
                     clean_text(&format!("{e:#}"), 200).replace('\n', " "))})),
@@ -2480,8 +2607,15 @@ impl Node {
     /// whole queue went out (false if the peer is unreachable).
     async fn flush_peer(&self, queue: Vec<MessageRow>) -> bool {
         let mut sent = false;
+        // A file the recipient cannot take yet (inbox or disk full) holds back
+        // later files, but not text messages: those would otherwise wait until
+        // the recipient happens to make room.
+        let mut file_blocked = false;
         for m in queue {
             if !self.db().is_pending_out(&m.peer, &m.id).unwrap_or(false) {
+                continue;
+            }
+            if file_blocked && m.kind == "file" {
                 continue;
             }
             if now() - m.created_at > MESSAGE_TTL_SECS {
@@ -2512,6 +2646,10 @@ impl Node {
                         if m.kind == "file" { "file" } else { "message" },
                         m.id), None);
                 }
+                Ok(Err(e)) if m.kind == "file" && is_capacity(&e) => {
+                    debug!("outbox: {} cannot take file {} yet: {e:#}", m.peer, m.id);
+                    file_blocked = true;
+                }
                 Ok(Err(e)) => {
                     debug!("outbox: {} unreachable: {e:#}", m.peer);
                     return false;
@@ -2534,12 +2672,16 @@ impl Node {
             for m in msgs.flatten() {
                 let id = m.file_name().to_string_lossy().into_owned();
                 let known = self.db().incoming_message(&id).ok().flatten().is_some_and(|row| row.kind == "file");
-                let old = m
-                    .metadata()
-                    .and_then(|md| md.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > Duration::from_secs(600));
+                // An upload in progress only touches `.incoming`, not its folder,
+                // so the newer of the two says whether it is still alive.
+                let age = |p: &Path| {
+                    std::fs::symlink_metadata(p).and_then(|md| md.modified()).ok().and_then(|t| t.elapsed().ok())
+                };
+                let old = [m.path(), m.path().join(".incoming")]
+                    .iter()
+                    .filter_map(|p| age(p))
+                    .min()
+                    .is_some_and(|a| a > Duration::from_secs(600));
                 if !known && old {
                     let _ = std::fs::remove_dir_all(m.path());
                 } else {
@@ -2923,6 +3065,23 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
 /// Copies until EOF, aborting if no data arrives for `idle`. Read-side
 /// (network) errors are reported with fixed text.
 /// Whether names on this volume are compared case-insensitively.
+/// A local file name as the disk identifies it (for download locks and
+/// records): macOS compares names after Unicode normalization, and ignores
+/// case on case-insensitive volumes; elsewhere names are exact.
+fn local_name_key(dir: &Path, name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use unicode_normalization::UnicodeNormalization;
+        let nfc: String = name.nfc().collect();
+        if case_insensitive(dir) { crate::sandbox::fold(&nfc) } else { nfc }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        name.to_string()
+    }
+}
+
 fn case_insensitive(dir: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -3013,6 +3172,12 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "io_error" => ("io_error", "the peer hit a file system error"),
         _ => ("unknown", "the peer refused the request"),
     }
+}
+
+/// The recipient is reachable but has no room right now (inbox quota, disk).
+fn is_capacity(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}");
+    s.contains("(rate_limited)") || s.contains("(no_space)")
 }
 
 fn is_permanent(e: &anyhow::Error) -> bool {

@@ -144,6 +144,14 @@ OUT=$("${E[@]}" npm install -g agentdove --prefix "$T/mac-npm/g" 2>&1)
 check "mac: npm install -g agentdove" "added 2 packages" "$OUT"
 check "mac: npm installs only this platform's binary" "^agentdove-darwin-$(uname -m | sed 's/x86_64/x64/')$" "$(ls "$T/mac-npm/g/lib/node_modules/agentdove/node_modules")"
 check "mac: npm agentdove runs" "^agentdove $VERSION$" "$("${E[@]}" agentdove --version 2>&1)"
+# Agents stop MCP servers with SIGTERM; the npm launcher must pass it on.
+(sleep 30 | "${E[@]}" agentdove mcp >/dev/null 2>&1 &)
+sleep 2
+LP=$(pgrep -f "mac-npm/g/bin/agentdove mcp" | head -1)
+CP=$(pgrep -f "mac-npm/g/lib/node_modules/agentdove/node_modules/agentdove-darwin-[a-z0-9]*/bin/agentdove mcp" | head -1)
+[ -n "$LP" ] && [ -n "$CP" ] && kill -TERM "$LP" && sleep 1 && ! ps -p "$CP" >/dev/null \
+    && ok "mac: npm launcher passes SIGTERM to agentdove" || bad "mac: launcher signal (launcher $LP, child $CP)"
+[ -n "$CP" ] && kill "$CP" 2>/dev/null
 check "mac: npm update points to npm" "npm install -g agentdove@latest" "$("${E[@]}" agentdove update 2>&1)"
 check "mac: doctor accepts npm's launcher on PATH" "agentdove. is on your PATH" "$("${E[@]}" agentdove doctor 2>&1)"
 check "mac: npm uninstall hint" "npm uninstall -g agentdove" "$("${E[@]}" agentdove uninstall 2>&1)"

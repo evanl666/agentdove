@@ -253,7 +253,8 @@ enum Cmd {
         share: String,
         path: String,
     },
-    /// Download a file or directory from a peer's share.
+    /// Download a file or directory from a peer's share (exit status 2 when
+    /// some files were skipped).
     Fetch {
         peer: String,
         share: String,
@@ -480,6 +481,7 @@ fn main() {
         // SAFETY: called before any other thread exists.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
+    setup::refresh_stable_copy();
     let filter = tracing_subscriber::EnvFilter::try_from_env("AGENTDOVE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("agentdove=info,iroh=warn"));
     tracing_subscriber::fmt()
@@ -527,7 +529,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
             let key = config::load_or_create_key(&paths)?;
             if renamed && ipc::daemon_running(&paths).await {
-                eprintln!("note: run `agentdove stop` so the new name takes effect");
+                eprintln!("note: run `{} stop` so the new name takes effect", setup::cli());
             }
             let v = json!({"name": cfg.name, "id": key.public().to_string(), "home": paths.home});
             if json_out {
@@ -589,7 +591,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if json_out {
                 print_json(&v);
             } else if list.is_empty() {
-                println!("You are not sharing anything. Share a folder with `agentdove share <folder>`.");
+                println!("You are not sharing anything. Share a folder with `{} share <folder>`.", setup::cli());
             } else {
                 for sh in list {
                     println!(
@@ -608,10 +610,11 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                             .map(|t| format!(", expires {}", ago(t)))
                             .unwrap_or_default();
                         println!(
-                            "    {} can {}{}   (revoke: agentdove revoke {})",
+                            "    {} can {}{}   (revoke: {} revoke {})",
                             s(&a["peer"]),
                             s(&a["mode"]),
                             exp,
+                            setup::cli(),
                             s(&a["grant_id"])
                         );
                     }
@@ -649,7 +652,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         i["access_seconds"].as_i64().map(|t| format!(", access lasts {}", humantime::format_duration(Duration::from_secs(t.max(0) as u64)))).unwrap_or_default(),
                     );
                 }
-                println!("Cancel one with: agentdove invite rm <id>");
+                println!("Cancel one with: {} invite rm <id>", setup::cli());
             }
         }
         Cmd::Invite { cmd: Some(InviteCmd::Rm { id }), .. } => {
@@ -712,7 +715,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     s(&v["grant"]["share"])
                 );
             }
-            if !no_setup {
+            // Like `share`: only until agents were connected once (the
+            // installer's `setup` already did and printed it).
+            if !no_setup && !config::load_config(&paths)?.agents_connected {
                 for line in connect_agents(&paths, false) {
                     println!("{line}");
                 }
@@ -727,7 +732,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 Some(sh) => println!("    \"List the files {peer} shared with me in '{sh}'.\""),
                 None => println!("    \"Send {peer} a message saying hello.\""),
             }
-            println!("or from the terminal:  agentdove shares {peer}");
+            println!("or from the terminal:  {} shares {peer}", setup::cli());
         }
         Cmd::Peers { cmd } => match cmd.unwrap_or(PeersCmd::Ls) {
             PeersCmd::Ls => {
@@ -736,7 +741,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 if json_out {
                     print_json(&v);
                 } else if list.is_empty() {
-                    println!("No peers yet. Pair with `agentdove invite` on one machine and `agentdove join <code>` on the other.");
+                    println!("No peers yet. Pair with `{0} invite` on one machine and `{0} join <code>` on the other.", setup::cli());
                 } else {
                     for p in list {
                         let seen = p["last_seen"]
@@ -803,8 +808,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     println!("    reason (written by them): {}", s(&r["reason"]));
                     if r["status"] == json!("pending") {
                         println!(
-                            "    agentdove approve {0}   |   agentdove deny {0}",
-                            s(&r["id"])
+                            "    {1} approve {0}   |   {1} deny {0}",
+                            s(&r["id"]),
+                            setup::cli()
                         );
                     }
                 }
@@ -1091,6 +1097,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     );
                     if tag == "file" {
                         println!("    {} ({} bytes) — save with: {} save {}", s(&m["file"]), m["size"], setup::cli(), s(&m["id"]));
+                        if let Some(t) = m["kept_until"].as_i64() {
+                            println!("    (not saved yet; removed from the inbox on {} unless you save it)", agentdove::store::day(t));
+                        }
                     }
                     for line in body(&m["body"]).lines() {
                         println!("    {line}");
@@ -1113,7 +1122,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 for sh in shares {
                     let acc = match sh["access"].as_str() {
                         Some(m) => format!("you can {m}"),
-                        None => "no access yet (use `agentdove request`)".into(),
+                        None => format!("no access yet (use `{} request`)", setup::cli()),
                     };
                     println!("{}  — {}", s(&sh["name"]), acc);
                 }
@@ -1160,6 +1169,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     path: path.clone(),
                     offset,
                     max_bytes: 4 * 1024 * 1024,
+                    // Redirected output must be byte-exact: text windows may
+                    // skip the tail of a character cut by a binary window.
+                    raw: !tty,
                 })
                 .await?;
                 let len = v["len"].as_u64().unwrap_or(0);
@@ -1171,7 +1183,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     }
                 } else if let Some(b) = v["base64"].as_str() {
                     if tty {
-                        bail!("binary file; use `agentdove fetch` or redirect output to a file");
+                        bail!("binary file; use `{} fetch` or redirect output to a file", setup::cli());
                     }
                     out.write_all(&data_encoding::BASE64.decode(b.as_bytes())?)?;
                 }
@@ -1233,7 +1245,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     println!("! The folder has more files than one download covers; fetch its subfolders separately to get the rest.");
                 }
             }
-            if v["truncated_listing"] == json!(true) {
+            // Partial success (files skipped or not listed): exit 2, so scripts
+            // and agents can tell.
+            let skipped = v["skipped"].as_array().is_some_and(|a| !a.is_empty());
+            if v["truncated_listing"] == json!(true) || skipped {
                 std::process::exit(2);
             }
         }
@@ -1291,9 +1306,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("You already have {} access.", s(&v["grant"]["mode"]));
             } else {
                 println!(
-                    "Request {} sent to {}; waiting for their approval. Check `agentdove inbox`.",
+                    "Request {} sent to {}; waiting for their approval. Check `{} inbox`.",
                     s(&v["request_id"]),
-                    s(&v["peer"])
+                    s(&v["peer"]),
+                    setup::cli()
                 );
             }
         }
@@ -1357,7 +1373,7 @@ fn print_invite(v: &Value) {
         ago(v["expires_at"].as_i64().unwrap_or(0))
     );
     if v["reachable_via_relay"] != json!(true) {
-        println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now (see `agentdove doctor`).");
+        println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now (see `{} doctor`).", setup::cli());
     }
 }
 
@@ -1367,7 +1383,7 @@ async fn ensure_autostart(paths: &Paths) -> Option<String> {
         return None;
     }
     Some(match autostart_on(paths).await {
-        Ok(()) => "✓ agentdove now starts at login, so peers can reach you (turn off: agentdove autostart off)".into(),
+        Ok(()) => format!("✓ agentdove now starts at login, so peers can reach you (turn off: {} autostart off)", setup::cli()),
         Err(e) => format!("! could not set up start at login: {}", clean_text(&format!("{e:#}"), 300)),
     })
 }
@@ -1404,14 +1420,21 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
                 found = true;
                 lines.push(format!("✓ {} can use agentdove", agent.display()));
             }
-            setup::State::NotConfigured | setup::State::Outdated => {
+            setup::State::Plugin { duplicate: false } => {
+                found = true;
+                lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()));
+            }
+            setup::State::NotConfigured | setup::State::Outdated | setup::State::Plugin { duplicate: true } => {
                 found = true;
                 match setup::register(agent, paths) {
-                    Ok(()) => lines.push(format!(
+                    Ok(setup::Connected::Direct) => lines.push(format!(
                         "✓ Connected {} (restart any open {} session to load it)",
                         agent.display(),
                         agent.display()
                     )),
+                    Ok(setup::Connected::Plugin) => {
+                        lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()))
+                    }
                     Err(e) => lines.push(format!(
                         "! Could not connect {}: {}",
                         agent.display(),
@@ -1422,11 +1445,11 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
         }
     }
     if !found {
-        lines.push(
+        lines.push(format!(
             "- No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI); \
-             for another MCP client, `agentdove setup json` prints its config."
-                .into(),
-        );
+             for another MCP client, `{} setup json` prints its config.",
+            setup::cli()
+        ));
     }
     if let Ok(mut cfg) = config::load_config(paths) {
         cfg.agents_connected = true;
@@ -1456,7 +1479,7 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
     };
     if list.is_empty() {
         println!("No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI).");
-        println!("For another MCP client: agentdove setup json");
+        println!("For another MCP client: {} setup json", setup::cli());
         return Ok(());
     }
     let mut failed = 0;
@@ -1476,21 +1499,32 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
             continue;
         }
         if remove {
-            match setup::unregister(agent) {
+            match setup::unregister(agent, paths) {
                 Ok(true) => println!("✓ Disconnected {}", agent.display()),
-                Ok(false) => println!("- {} was not connected", agent.display()),
+                Ok(false) if setup::plugin(agent, paths).is_none() => println!("- {} was not connected", agent.display()),
+                Ok(false) => {}
                 Err(e) => {
                     failed += 1;
                     println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
                 }
             }
+            if let Some(id) = setup::plugin(agent, paths) {
+                println!(
+                    "! {} still has the agentdove plugin; remove it with: {}",
+                    agent.display(),
+                    setup::plugin_remove_command(agent, &id)
+                );
+            }
         } else {
             match setup::register(agent, paths) {
-                Ok(()) => println!(
+                Ok(setup::Connected::Direct) => println!(
                     "✓ Connected {} (restart any open {} session to load it)",
                     agent.display(),
                     agent.display()
                 ),
+                Ok(setup::Connected::Plugin) => {
+                    println!("✓ {} can use agentdove through its agentdove plugin (nothing to add)", agent.display())
+                }
                 Err(e) => {
                     failed += 1;
                     println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
@@ -1525,7 +1559,7 @@ async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
         }
         "status" => println!(
             "start at login: {}",
-            if autostart::is_enabled(paths) { "on" } else { "off (agentdove autostart on)" }
+            if autostart::is_enabled(paths) { "on".to_string() } else { format!("off ({} autostart on)", setup::cli()) }
         ),
         other => bail!("unknown action {other:?}; use on, off or status"),
     }
@@ -1536,7 +1570,7 @@ async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
 async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
     require_human("share")?;
     let Some(path) = args.path else {
-        bail!("which folder? usage: agentdove share <folder>   (or: agentdove share ls)");
+        bail!("which folder? usage: {0} share <folder>   (or: {0} share ls)", setup::cli());
     };
     let path = std::fs::canonicalize(abs(&path)?)
         .with_context(|| format!("{} does not exist", path.display()))?;
@@ -1581,7 +1615,8 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
             n
         }
         Some(n) => bail!(
-            "this folder is already shared as '{n}'; use that name, or run `agentdove share rm {n}` first"
+            "this folder is already shared as '{n}'; use that name, or run `{c} share rm {n}` first",
+            c = setup::cli()
         ),
         None => {
             let base = match &args.name {
@@ -1670,7 +1705,15 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
 
 /// `agentdove` with no arguments: where am I, what next.
 async fn overview(paths: &Paths, json_out: bool) -> Result<()> {
-    let v = ipc::call_auto(paths, &Ctl::Status).await?;
+    let mut v = ipc::call_auto(paths, &Ctl::Status).await?;
+    // A daemon that just started needs a moment to reach its relay.
+    for _ in 0..20 {
+        if v["online"] == json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        v = ipc::call(paths, &Ctl::Status).await?;
+    }
     if json_out {
         print_json(&v);
         return Ok(());
@@ -1679,23 +1722,28 @@ async fn overview(paths: &Paths, json_out: bool) -> Result<()> {
     println!(
         "This machine: {}  ({})",
         s(&v["name"]),
-        if v["online"] == json!(true) { "online" } else { "not connected to a relay yet" }
+        if v["online"] == json!(true) {
+            "online".to_string()
+        } else {
+            format!("not connected to a relay yet; see `{} doctor`", setup::cli())
+        }
     );
     println!(
         "Peers: {}   Shared folders: {}   Pending requests: {}   Unread messages: {}",
         v["peers"], v["shares"], v["pending_requests"], v["unread"]
     );
+    let c = setup::cli();
     if v["peers"] == json!(0) {
         println!("\nGet started:");
-        println!("  agentdove share <folder>   share a folder; prints a code for the other machine");
-        println!("  agentdove join <code>      use a code someone sent you");
+        println!("  {c} share <folder>   share a folder; prints a code for the other machine");
+        println!("  {c} join <code>      use a code someone sent you");
     } else {
-        println!("\nUseful: agentdove peers · agentdove inbox · agentdove share ls · agentdove requests");
+        println!("\nUseful: {c} peers · {c} inbox · {c} share ls · {c} requests");
     }
     if v["pending_requests"].as_u64().unwrap_or(0) > 0 {
-        println!("\nSomeone is waiting for your approval: agentdove requests");
+        println!("\nSomeone is waiting for your approval: {c} requests");
     }
-    println!("\nConnect your agents: agentdove setup   ·   Something wrong? agentdove doctor");
+    println!("\nConnect your agents: {c} setup   ·   Something wrong? {c} doctor");
     Ok(())
 }
 
@@ -1765,7 +1813,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
     if autostart::is_enabled(paths) {
         ok("starts at login".into());
     } else {
-        println!("! does not start at login, so peers cannot reach you after a restart (agentdove autostart on)");
+        println!("! does not start at login, so peers cannot reach you after a restart ({} autostart on)", setup::cli());
     }
     let mut any_agent = false;
     for agent in setup::ALL {
@@ -1775,18 +1823,34 @@ async fn doctor(paths: &Paths) -> Result<()> {
                 any_agent = true;
                 ok(format!("{} can use agentdove", agent.display()));
             }
+            setup::State::Plugin { duplicate: false } => {
+                any_agent = true;
+                ok(format!("{} can use agentdove (through its agentdove plugin)", agent.display()));
+            }
+            setup::State::Plugin { duplicate: true } => {
+                any_agent = true;
+                warn(
+                    format!(
+                        "{} has agentdove twice (its plugin and a direct registration): {} setup {}",
+                        agent.display(),
+                        setup::cli(),
+                        agent.id()
+                    ),
+                    &mut problems,
+                );
+            }
             setup::State::NotConfigured => {
                 any_agent = true;
-                warn(format!("{} is installed but not connected: agentdove setup {}", agent.display(), agent.id()), &mut problems);
+                warn(format!("{} is installed but not connected: {} setup {}", agent.display(), setup::cli(), agent.id()), &mut problems);
             }
             setup::State::Outdated => {
                 any_agent = true;
-                warn(format!("{} points at another agentdove install: agentdove setup {}", agent.display(), agent.id()), &mut problems);
+                warn(format!("{} points at another agentdove install: {} setup {}", agent.display(), setup::cli(), agent.id()), &mut problems);
             }
         }
     }
     if !any_agent {
-        println!("- no supported coding agent found (agentdove setup json prints a config for others)");
+        println!("- no supported coding agent found ({} setup json prints a config for others)", setup::cli());
     }
     if status.is_some() {
         let shares = ipc::call(paths, &Ctl::MyShares).await.unwrap_or(Value::Null);
@@ -1795,7 +1859,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
             if std::path::Path::new(&p).is_dir() {
                 ok(format!("shared folder '{}' → {p}", s(&sh["name"])));
             } else {
-                warn(format!("shared folder '{}' is missing: {p} (agentdove share rm {})", s(&sh["name"]), s(&sh["name"])), &mut problems);
+                warn(format!("shared folder '{}' is missing: {p} ({} share rm {})", s(&sh["name"]), setup::cli(), s(&sh["name"])), &mut problems);
             }
         }
         let peers = ipc::call(paths, &Ctl::Peers).await.unwrap_or(Value::Null);
@@ -1975,14 +2039,23 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
         println!("✓ Removed the login item");
     }
     for agent in setup::ALL {
-        // Only our own registration: another AGENTDOVE_HOME may be in use.
-        if !agent.installed() || !setup::registered_here(agent, paths) {
+        if !agent.installed() {
             continue;
         }
-        match setup::unregister(agent) {
-            Ok(true) => println!("✓ Disconnected {}", agent.display()),
-            Ok(false) => {}
-            Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
+        // Only our own registration: another AGENTDOVE_HOME may be in use.
+        if setup::registered_here(agent, paths) {
+            match setup::unregister(agent, paths) {
+                Ok(true) => println!("✓ Disconnected {}", agent.display()),
+                Ok(false) => {}
+                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
+            }
+        }
+        if let Some(id) = setup::plugin(agent, paths) {
+            println!(
+                "! {} still has the agentdove plugin, which would start agentdove again; remove it with: {}",
+                agent.display(),
+                setup::plugin_remove_command(agent, &id)
+            );
         }
     }
     if let Ok(mut cfg) = config::load_config(paths) {

@@ -383,6 +383,18 @@ async fn contact(code: &str, state: PathBuf) -> Result<()> {
     let r = raw_write(&conn, "w/ok.txt", 5, b"hello").await;
     check("contact: legitimate write succeeds", matches!(r, Ok(Resp::Written { size: 5 })), &r);
 
+    // Hang up before the owner can say Ready (tests/live.sh checks that no
+    // temp file is left in the share).
+    for i in 0..10 {
+        let (mut s, mut r) = conn.open_bi().await?;
+        let _ = r.stop(0u32.into());
+        write_frame(&mut s, &Req::Write { share: "out".into(), path: format!("w/abandoned-{i}.txt"), len: 3 }).await?;
+        let _ = s.finish();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let r = rpc(&conn, &Req::Hello { addr: None }).await;
+    check("contact: node healthy after abandoned writes", matches!(r, Ok(Resp::Hello { .. })), &r);
+
     // Start an upload, then have the owner revoke write access before sending the body.
     let (mut s, mut rr) = conn.open_bi().await?;
     write_frame(&mut s, &Req::Write { share: "out".into(), path: "w/late.txt".into(), len: 4 }).await?;

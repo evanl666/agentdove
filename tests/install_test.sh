@@ -21,6 +21,7 @@ cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
     [ -S "$T/mac/agentdove.sock" ] && AGENTDOVE_HOME="$T/mac" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1
     [ -S "$T/home/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/home/.agentdove" "$T/home/.local/bin/agentdove" stop >/dev/null 2>&1
+    [ -S "$T/plughome/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/plughome/.agentdove" "$T/plughome/.local/bin/agentdove" stop >/dev/null 2>&1
     true
 }
 trap cleanup EXIT
@@ -76,6 +77,38 @@ STATUS=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.co
 grep -q "can use agentdove" <<<"$STATUS" && ok "doctor sees the connected agents" || bad "doctor: $STATUS"
 OUT=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" uninstall 2>&1)
 grep -q "Disconnected" <<<"$OUT" && ! grep -q '"agentdove"' "$H/.copilot/mcp-config.json" 2>/dev/null && ok "uninstall disconnects agents" || bad "uninstall: $OUT"
+
+# --- 1b. agents that already have agentdove another way ---------------------
+P="$T/plughome"; mkdir -p "$P/.codex" "$P/.copilot" "$P/.local/bin" "$P/proj"
+cp "$H/.local/bin/agentdove" "$P/.local/bin/agentdove"
+PR() { (cd "$P/proj" && env "${UNSET[@]}" HOME="$P" CODEX_HOME="$P/.codex" COPILOT_HOME="$P/.copilot" AGENTDOVE_NO_AUTOSTART=1 PATH="$P/.local/bin:$PATH" "$@"); }
+if command -v claude >/dev/null; then
+    PR claude mcp add agentdove -- npx -y agentdove mcp >/dev/null 2>&1 # local scope, this project only
+    OUT=$(PR agentdove setup claude 2>&1) && ok "setup works next to a project-local agentdove entry" || bad "setup with a local entry: $OUT"
+    PR claude mcp remove agentdove -s local >/dev/null 2>&1
+    PR agentdove setup --remove claude >/dev/null 2>&1
+fi
+AGENTS=()
+for a in "claude:Claude Code" "codex:Codex" "copilot:GitHub Copilot CLI"; do
+    bin=${a%%:*}; command -v "$bin" >/dev/null || continue
+    AGENTS+=("${a#*:}")
+    PR "$bin" plugin marketplace add "$ROOT" >/dev/null 2>&1
+    case $bin in
+        claude) PR claude plugin install agentdove@agentdove >/dev/null 2>&1 ;;
+        codex) PR codex plugin add agentdove@agentdove >/dev/null 2>&1 ;;
+        copilot) PR copilot plugin install agentdove@agentdove >/dev/null 2>&1 ;;
+    esac
+done
+if [ ${#AGENTS[@]} -gt 0 ]; then
+    OUT=$(PR agentdove setup 2>&1); RC=$?
+    ALL=1; for n in "${AGENTS[@]}"; do grep -q "✓ $n can use agentdove through its agentdove plugin" <<<"$OUT" || ALL=""; done
+    [ $RC = 0 ] && [ -n "$ALL" ] && ! grep -q "Connected" <<<"$OUT" && ok "setup leaves agents with the plugin alone" || bad "setup with plugins: $OUT"
+    ! command -v claude >/dev/null || grep -q "No MCP server" <<<"$(PR claude mcp get agentdove 2>&1)" && ok "no duplicate agentdove next to the plugin" || bad "duplicate registration next to the plugin"
+    OUT=$(PR agentdove doctor 2>&1)
+    [ "$(grep -c "through its agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "doctor recognizes plugin installs" || bad "doctor with plugins: $OUT"
+    OUT=$(PR agentdove uninstall 2>&1)
+    [ "$(grep -c "still has the agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "uninstall explains how to remove the plugins" || bad "uninstall with plugins: $OUT"
+fi
 after=""; for f in "${REAL[@]}"; do [ -f "$f" ] && after+="$(sha "$f")"; done
 [ "$before" = "$after" ] && ok "real agent configs untouched" || bad "REAL AGENT CONFIGS CHANGED"
 BAD=$(AGENTDOVE_DOWNLOAD_BASE="$LOCAL/nope" sh "$ROOT/install.sh" 2>&1); [ $? -ne 0 ] && grep -q "download failed" <<<"$BAD" && ok "clear error when download fails" || bad "download failure: $BAD"
@@ -104,6 +137,7 @@ ONE_LINER=${ONE_LINER/| sh -s/| AGENTDOVE_DOWNLOAD_BASE=$FROM_DOCKER sh -s}
 OUT=$(docker run --rm --add-host host.docker.internal:host-gateway -e AGENTDOVE_NO_NOTIFY=1 debian:bookworm-slim sh -c \
     "apt-get update -qq >/dev/null && apt-get install -y -qq curl >/dev/null 2>&1 && $ONE_LINER && sleep 1 && ~/.local/bin/agentdove cat \$(~/.local/bin/agentdove --json peers | sed -n 's/.*\"name\": \"\\([^\"]*\\)\".*/\\1/p' | head -1) notes notes.md" 2>&1)
 grep -q "Paired with" <<<"$OUT" && ok "fresh machine paired with one command" || bad "cold start pairing: $OUT"
+[ "$(grep -c "No supported coding agent" <<<"$OUT")" = 1 ] && ok "install + join report the agents once" || bad "agent lines repeated: $OUT"
 grep -q "notes from the mac" <<<"$OUT" && ok "fresh machine read the shared file right away" || bad "cold start read: $OUT"
 grep -q "start at login" <<<"$OUT" && ok "no systemd: start-at-login failure explained, not fatal" || bad "autostart message: $OUT"
 

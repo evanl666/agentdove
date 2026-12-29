@@ -45,6 +45,9 @@ pub enum Ctl {
         path: String,
         offset: u64,
         max_bytes: u64,
+        /// Always return base64, never text (byte-exact copies).
+        #[serde(default)]
+        raw: bool,
     },
     Fetch {
         peer: String,
@@ -196,6 +199,18 @@ pub enum Ctl {
         limit: usize,
     },
     Shutdown,
+}
+
+impl Ctl {
+    /// Long-running requests that stop when the client goes away (Ctrl-C):
+    /// an interrupted `send-file` must not quietly finish in the background.
+    pub fn cancellable(&self) -> bool {
+        matches!(
+            self,
+            Ctl::Ls { .. } | Ctl::Read { .. } | Ctl::Fetch { .. } | Ctl::Write { .. } | Ctl::Wait { .. }
+                | Ctl::SendFile { .. } | Ctl::Search { .. }
+        )
+    }
 }
 
 fn one() -> u32 {

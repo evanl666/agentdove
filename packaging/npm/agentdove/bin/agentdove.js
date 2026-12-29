@@ -3,7 +3,7 @@
 // installed alongside this one (agentdove-<os>-<arch>).
 "use strict";
 
-const { spawnSync } = require("child_process");
+const { spawn } = require("child_process");
 const fs = require("fs");
 
 const INSTALL = "curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh";
@@ -37,12 +37,25 @@ try {
   } catch {}
 }
 
-const result = spawnSync(bin, process.argv.slice(2), { stdio: "inherit" });
-if (result.error) {
-  console.error(`agentdove: could not run ${bin}: ${result.error.message}`);
+const child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
+// Pass signals on (an agent stopping its MCP server sends SIGTERM to us).
+const SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
+for (const sig of SIGNALS) {
+  process.on(sig, () => {
+    try {
+      child.kill(sig);
+    } catch {}
+  });
+}
+child.on("error", (e) => {
+  console.error(`agentdove: could not run ${bin}: ${e.message}`);
   process.exit(1);
-}
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-}
-process.exit(result.status === null ? 1 : result.status);
+});
+child.on("exit", (code, signal) => {
+  if (signal) {
+    for (const sig of SIGNALS) process.removeAllListeners(sig);
+    process.kill(process.pid, signal);
+    return;
+  }
+  process.exit(code === null ? 1 : code);
+});

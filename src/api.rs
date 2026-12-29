@@ -93,6 +93,9 @@ pub fn inbox_json(node: &Node, msgs: Vec<crate::store::MessageRow>) -> Value {
                 if m.kind == "file" {
                     v["file"] = d.get("file").cloned().unwrap_or(Value::Null);
                     v["size"] = d.get("size").cloned().unwrap_or(Value::Null);
+                    if m.direction == "in" && d.get("saved_to").is_none() {
+                        v["kept_until"] = json!(m.created_at + crate::store::KEEP_READ_SECS);
+                    }
                 }
             }
             v
@@ -277,13 +280,14 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             path,
             offset,
             max_bytes,
+            raw,
         } => {
             let (bytes, size) = node
                 .remote_read(&peer, &share, &path, offset, max_bytes.clamp(1, MAX_READ_BYTES))
                 .await?;
             // `len` is how far the caller should advance: text never ends (or,
             // past offset 0, starts) inside a multi-byte character.
-            let (text, len) = text_window(&bytes, offset > 0);
+            let (text, len) = if raw { (None, bytes.len()) } else { text_window(&bytes, offset > 0) };
             let mut out = json!({
                 "peer": peer, "share": share, "path": path, "size": size,
                 "offset": offset, "len": len, "mime": guess_mime(&path),
@@ -563,7 +567,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::Invites => Ok(json!(node.db().invites()?)),
         Ctl::InviteRemove { id } => {
             if node.db().remove_invite(&id)? == 0 {
-                bail!("no outstanding invite with id {id:?}: it was already used up, expired, or never existed (see `agentdove invite ls`)");
+                bail!("no outstanding invite with id {id:?}: it was already used up, expired, or never existed (see `{} invite ls`)", crate::setup::cli());
             }
             Ok(json!({"removed": id}))
         }

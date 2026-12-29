@@ -135,13 +135,20 @@ main() {
     say "✓ Installed $version to $dir/agentdove"
     add_to_path "$dir"
 
+    setup_done=""
     if ! is_set "${AGENTDOVE_NO_AUTOSETUP:-}"; then
         "$dir/agentdove" setup || true
+        setup_done=1
     fi
 
     if [ $# -gt 0 ]; then
         say ""
-        "$dir/agentdove" "$@"
+        if [ "$1" = join ] && [ -n "$setup_done" ]; then
+            # Agents were just connected (or found missing) above.
+            "$dir/agentdove" "$@" --no-setup
+        else
+            "$dir/agentdove" "$@"
+        fi
     else
         say ""
         say "Next:"

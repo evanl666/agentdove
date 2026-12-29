@@ -8,6 +8,15 @@ use crate::proto::Mode;
 
 /// Bump when the on-disk schema changes and add a migration in Store::open.
 pub const SCHEMA_VERSION: i64 = 3;
+/// Read messages (and received files nobody saved) are removed this long
+/// after they arrived.
+pub const KEEP_READ_SECS: i64 = 30 * 86400;
+
+/// A timestamp as a UTC date (YYYY-MM-DD).
+pub fn day(ts: i64) -> String {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts.max(0) as u64);
+    humantime::format_rfc3339_seconds(t).to_string()[..10].to_string()
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -174,6 +183,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS audit(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, peer TEXT NOT NULL,
                 op TEXT NOT NULL, share TEXT, path TEXT, ok INTEGER NOT NULL, detail TEXT);
+            -- Files written by fetch, as left on disk (older versions ignore it).
+            CREATE TABLE IF NOT EXISTS downloads(
+                path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
             "#,
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -203,7 +215,7 @@ impl Store {
         // Housekeeping: old read messages and settled requests.
         conn.execute(
             "DELETE FROM messages WHERE read=1 AND delivered=1 AND created_at < ?1",
-            [now() - 30 * 86400],
+            [now() - KEEP_READ_SECS],
         )?;
         conn.execute(
             "DELETE FROM requests WHERE status != 'pending' AND created_at < ?1",
@@ -896,6 +908,25 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers the size and mtime a downloaded file was left with, so a
+    /// later sync can tell whether it was edited here since.
+    pub fn record_download(&self, path: &str, size: u64, mtime: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO downloads(path, size, mtime) VALUES(?1, ?2, ?3)",
+            params![path, size as i64, mtime],
+        )?;
+        Ok(())
+    }
+
+    pub fn download_record(&self, path: &str) -> Result<Option<(u64, i64)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT size, mtime FROM downloads WHERE path=?1", [path], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))
+            })
+            .optional()?)
+    }
+
     /// Records where a received file was saved (it leaves the inbox).
     pub fn mark_saved(&self, peer: &str, id: &str, to: &str) -> Result<()> {
         self.conn.execute(
@@ -918,6 +949,20 @@ impl Store {
     }
 
     /// Whether older messages to this peer are still waiting to be delivered.
+    /// Why an outgoing message was given up on (None if it was delivered or
+    /// is still pending).
+    pub fn failure(&self, peer: &str, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(data,'$.failed') FROM messages WHERE direction='out' AND peer=?1 AND id=?2",
+                [peer, id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn has_pending_out(&self, peer: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE direction='out' AND peer=?1 AND delivered=0)",

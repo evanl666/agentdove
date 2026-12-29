@@ -26,6 +26,11 @@ found = {
 }
 for p in load("server.json")["packages"]:
     found[f"server.json ({p['registryType']} package)"] = p["version"]
+# Plugins run a pinned npm version, so a plugin release runs the matching binary.
+for path in ["plugins/agentdove/.mcp.json", "plugins/agentdove/mcp.json", "gemini-extension.json"]:
+    args = load(path)["mcpServers"]["agentdove"]["args"]
+    pinned = [a.split("@", 1)[1] for a in args if a.startswith("agentdove@")]
+    found[f"{path} (npx agentdove@…)"] = pinned[0] if pinned else "unpinned"
 
 bad = {k: v for k, v in found.items() if v != want}
 for k, v in bad.items():

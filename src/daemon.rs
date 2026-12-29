@@ -92,7 +92,15 @@ pub async fn run(paths: Paths) -> Result<()> {
                 let node = node.clone();
                 tokio::spawn(async move {
                     let resp = match ipc::read_request(&mut stream).await {
-                        Ok(ctl) => match api::handle(&node, ctl).await {
+                        Ok(ctl) => match if ctl.cancellable() {
+                            let fd = stream.as_raw_fd();
+                            tokio::select! {
+                                r = api::handle(&node, ctl) => r,
+                                _ = client_gone(fd) => return,
+                            }
+                        } else {
+                            api::handle(&node, ctl).await
+                        } {
                             Ok(data) => CtlResp { ok: true, data, error: None },
                             Err(e) => CtlResp {
                                 ok: false,
@@ -141,4 +149,19 @@ pub async fn run(paths: Paths) -> Result<()> {
     let _ = std::fs::remove_file(paths.socket());
     let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     Ok(())
+}
+
+/// Resolves once the IPC client has gone away entirely (exited, killed,
+/// Ctrl-C). Clients half-close after sending their request, so EOF alone
+/// means nothing; a full close shows as POLLHUP (macOS and Linux).
+async fn client_gone(fd: std::os::unix::io::RawFd) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: one valid pollfd for an open socket, zero timeout.
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        if n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return;
+        }
+    }
 }

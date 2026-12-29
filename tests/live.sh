@@ -325,6 +325,7 @@ python3 -c "import json,sys; sys.exit(0 if json.loads(sys.argv[1])['id']==sys.ar
 [ ! -e "$T/work/pwn.txt" ] && [ ! -e "$T/a/pwn.txt" ] && [ ! -e "$T/work/out/.git/hooks/post-checkout" ] && ok "no files planted outside share" || bad "file planted outside share"
 expect_out "owner audit log shows denials" "DENY" human a log -n 500
 [ ! -e "$T/work/out/w/late.txt" ] && ok "revoked in-flight upload not committed" || bad "late upload committed"
+grep -q agentdove-tmp <<<"$(ls -A "$T/work/out/w")" && bad "abandoned writes left temp files: $(ls -A "$T/work/out/w")" || ok "writes abandoned before Ready leave no temp files"
 python3 - "$T/a/state.db" <<'EOF2' && ok "forged reason kept out of trusted notice text" || bad "forged reason leaked into notice"
 import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -422,7 +423,7 @@ human f init --name frank >/dev/null && human f start >/dev/null && wait_online 
 DCODE=$(human a --json invite | js "d['code']"); DID=$(human a --json invite ls | js "d[-1]['id']")
 expect_out "frank joins" "Paired with" human f join "$DCODE" --no-setup --no-autostart --peer-name alice
 expect_out "cancelling a used invite says so" "already used up" human a invite rm "$DID"
-drain() { for _ in $(seq 1 30); do agent "$1" inbox | grep -q "No new messages" && return; done; }
+drain() { for _ in $(seq 1 30); do grep -q "No new messages" <<<"$(agent "$1" inbox)" && return; done; }
 drain a
 agent f send alice "hello from frank" >/dev/null; agent b send alice "hello from bob" >/dev/null
 OUT=$(agent a inbox --from bob)
@@ -466,6 +467,112 @@ env "${UNSET[@]}" AGENTDOVE_HOME="$T/work/projhome" "$BIN" stop >/dev/null 2>&1
 expect_out "an invalid join code fails without creating an identity" "not a valid agentdove invite" human z join "not-a-code"
 [ ! -e "$T/z/secret.key" ] && ok "no identity created for a bad code" || bad "bad join created state"
 
+section "bug bash round 2 regressions"
+python3 -c "import sys;sys.stdout.buffer.write(b'ab\0'+'中'.encode()*(5*1024*1024//3))" >"$T/work/out/cjk.log"
+agent b cat alice out cjk.log >"$T/work/cjk-copy.log"
+cmp -s "$T/work/out/cjk.log" "$T/work/cjk-copy.log" && ok "cat > file is byte-exact after a binary window" || bad "cat dropped bytes after a binary window"
+if [ "$(uname)" = Darwin ]; then
+    # Names differing only in case / Unicode form are one file on APFS.
+    head -c $((300 * 1024 * 1024)) /dev/urandom >"$T/work/out/huge.bin" && mkdir -p "$T/work/cc"
+    agent b fetch alice out huge.bin -o "$T/work/cc/Copy.bin" >"$T/cc1.log" 2>&1 &
+    CC=$!; sleep 0.3
+    OUT=$(agent b fetch alice out huge.bin -o "$T/work/cc/copy.bin" 2>&1); wait "$CC"
+    grep -q "already in progress" <<<"$OUT" && [ "$(sha "$T/work/cc/Copy.bin")" = "$(sha "$T/work/out/huge.bin")" ] \
+        && ok "a second fetch to the same file under another case is refused, file intact" || bad "case-variant fetches: $OUT / $(cat "$T/cc1.log")"
+    rm -rf "$T/work/out/huge.bin" "$T/work/cc"
+fi
+# sync never overwrites local work
+mkdir -p "$T/work/out/s2" "$T/work/bs2"
+echo v1 >"$T/work/out/s2/a.md"; echo c1 >"$T/work/out/s2/c.md"; echo u1 >"$T/work/out/s2/u.md"; echo peer >"$T/work/out/s2/mine.md"
+echo "my own notes" >"$T/work/bs2/mine.md"
+agent b fetch alice out s2 -o "$T/work/bs2" --sync >/dev/null 2>&1; RC=$?
+[ "$RC" = 2 ] && grep -q "my own notes" "$T/work/bs2/mine.md" && ok "sync keeps a file it did not download (exit 2)" || bad "sync replaced an existing local file (rc $RC)"
+sleep 1.1; echo "local edit" >>"$T/work/bs2/a.md"; sleep 1.1; echo "peer edit" >>"$T/work/out/s2/a.md"; echo u2 >>"$T/work/out/s2/u.md"
+touch -t "$(python3 -c 'import time;print(time.strftime("%Y%m%d%H%M.%S", time.localtime(time.time()+600)))')" "$T/work/out/s2/c.md"
+agent b fetch alice out s2 -o "$T/work/bs2" --sync >/dev/null 2>&1
+sleep 1.1; echo "local c" >>"$T/work/bs2/c.md"
+agent b fetch alice out s2 -o "$T/work/bs2" --sync >/dev/null 2>&1
+grep -q "local edit" "$T/work/bs2/a.md" && ok "sync keeps a local edit when the peer changed the file too" || bad "sync lost a local edit: $(cat "$T/work/bs2/a.md")"
+grep -q "local c" "$T/work/bs2/c.md" && ok "sync keeps a local edit when the peer's clock is ahead" || bad "clock skew lost a local edit"
+grep -q u2 "$T/work/bs2/u.md" && ok "sync still updates files changed only on the peer" || bad "sync did not update u.md"
+# replacing files keeps their permissions
+mkdir -p "$T/work/perm"; echo secret >"$T/work/out/p600.txt"; echo mine >"$T/work/perm/p600.txt"; chmod 600 "$T/work/perm/p600.txt"
+agent b fetch alice out p600.txt -o "$T/work/perm/p600.txt" --overwrite >/dev/null
+[ "$(perm "$T/work/perm/p600.txt")" = 600 ] && ok "fetch --overwrite keeps a private file private" || bad "fetch --overwrite made it $(perm "$T/work/perm/p600.txt")"
+echo hi >"$T/work/pfile.txt"; agent a send-file bob "$T/work/pfile.txt" >/dev/null
+expect_out "unsaved received files say when they are removed" "unless you save it" agent b inbox --peek --from alice
+PFID=$(agent b --json inbox --from alice | js "[m['id'] for m in d if m['kind']=='file'][-1]")
+echo mine >"$T/work/perm/pfile.txt"; chmod 600 "$T/work/perm/pfile.txt"
+agent b save "$PFID" -o "$T/work/perm/pfile.txt" --overwrite >/dev/null
+[ "$(perm "$T/work/perm/pfile.txt")" = 600 ] && ok "save --overwrite keeps a private file private" || bad "save --overwrite made it $(perm "$T/work/perm/pfile.txt")"
+if [ "$(uname)" = Darwin ]; then
+    echo locked >"$T/work/out/locked.txt" && chflags uchg "$T/work/out/locked.txt"
+    BEFORE=$(find "$T/a/backups" -type f | wc -l)
+    expect_out "replacing a locked file is refused clearly" "permission" agent b put alice out "$T/work/new.txt" locked.txt
+    ! grep -q agentdove-tmp <<<"$(ls -A "$T/work/out")" && [ -z "$(find "$T/a/backups" -name locked.txt 2>/dev/null)" ] \
+        && ok "a refused replace leaves no temp file or backup" || bad "refused replace left files behind"
+    agent b put alice out "$T/work/new.txt" ./locked.txt >/dev/null 2>&1
+    [ "$(find "$T/a/backups" -type f | wc -l)" = "$BEFORE" ] && ok "a refused replace of ./path keeps earlier backups" || bad "earlier backups deleted"
+    chflags nouchg "$T/work/out/locked.txt"
+fi
+if [ "$(uname)" = Linux ]; then
+    # Case-sensitive disk: README.md and readme.md are separate files.
+    mkdir -p "$T/work/out/cs"; echo upper >"$T/work/out/cs/README.md"; echo lower >"$T/work/out/cs/readme.md"
+    agent b fetch alice out cs -o "$T/work/bcs" --sync >/dev/null 2>&1
+    sleep 1.1; echo "upper v2" >"$T/work/out/cs/README.md"
+    agent b fetch alice out cs -o "$T/work/bcs" --sync >/dev/null 2>&1
+    grep -q "upper v2" "$T/work/bcs/README.md" && grep -q lower "$T/work/bcs/readme.md" \
+        && ok "sync tracks names differing only in case separately" || bad "case-variant sync: $(cat "$T/work/bcs/README.md")"
+fi
+# concurrent senders: nothing is reported as queued while the peer is online
+drain a
+for s in 1 2 3; do (for i in $(seq 1 10); do agent b send alice "c$s-$i"; done >"$T/conc-$s.log" 2>&1) & done; wait
+[ "$(cat "$T"/conc-*.log | grep -c 'Delivered')" = 30 ] && ok "concurrent sends to an online peer are all delivered" || bad "concurrent sends: $(cat "$T"/conc-*.log | sort | uniq -c)"
+drain a
+# a file the recipient cannot take yet does not hold back text messages
+BOBID=$(sq "$T/a/state.db" "select id from contacts where name='bob'")
+FILL="$T/a/received/${BOBID:0:16}/zzfill000000"; mkdir -p "$FILL"
+python3 -c "open('$FILL/x','wb').truncate(1000*1024*1024)"
+echo blocked >"$T/work/blocked.txt"; head -c $((30 * 1024 * 1024)) /dev/zero >"$T/work/f30.bin"
+expect_out "a file over the recipient's quota is queued" "cannot take it" agent b send-file alice "$T/work/f30.bin"
+expect_out "a later text message is still delivered" "Delivered" agent b send alice "urgent after blocked file"
+expect_out "the recipient is told a file is waiting" "is trying to send you a file" agent a inbox
+rm -rf "$FILL"
+DELIVERED=""
+for _ in $(seq 1 45); do
+    grep -q f30.bin <<<"$(agent a inbox --peek --all --from bob)" && { DELIVERED=1; break; }
+    sleep 1
+done
+[ -n "$DELIVERED" ] && ok "the queued file arrives once there is room" || bad "queued file never arrived"
+drain a
+# MCP working directory when started like a plugin (npx runs us via sh -c)
+PLUG="$T/fakeplug/plugins/cache/agentdove/agentdove/0.3.1"; mkdir -p "$PLUG" "$T/work/proj" "$T/mcphome"
+cat >"$T/wd.py" <<'EOF2'
+import json, os, subprocess, sys
+cwd, cmd = sys.argv[1], sys.argv[2:]
+p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def req(i, m, params):
+    p.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": params}) + "\n").encode()); p.stdin.flush()
+    while True:
+        msg = json.loads(p.stdout.readline())
+        if msg.get("id") == i: return msg
+req(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "wd", "version": "1"}})
+t = req(2, "tools/call", {"name": "status", "arguments": {}})["result"]["content"][0]["text"]
+print(os.path.realpath(json.loads(t[t.index("{"):t.rindex("}") + 1])["your_working_directory"]))
+p.kill()
+EOF2
+WD=$(cd "$T/work/proj" && env "${UNSET[@]}" AGENTDOVE_HOME="$T/a" PWD="$T/work/proj" PLUGIN_ROOT="$PLUG" python3 "$T/wd.py" "$PLUG" sh -c "exec '$BIN' mcp")
+[ "$WD" = "$(python3 -c "import os;print(os.path.realpath('$T/work/proj'))")" ] && ok "plugin-launched MCP server (via sh -c) works in the agent's project" || bad "plugin workdir: $WD"
+(cd "$T/mcphome" && env "${UNSET[@]}" HOME="$T/mcphome" AGENTDOVE_HOME="$T/a" python3 "$T/wd.py" "$T/mcphome" "$BIN" mcp >/dev/null)
+[ ! -e "$T/mcphome/agentdove-files" ] && ok "starting the MCP server creates no folder in the home directory" || bad "agentdove-files created at startup"
+# running a newer release through npx updates the copy agents use
+SH="$T/stalehome"; NPX="$SH/.npm/_npx/x/node_modules/agentdove-test/bin"; mkdir -p "$SH/.local/bin" "$NPX"
+printf '#!/bin/sh\necho "agentdove 0.0.1"\n' >"$SH/.local/bin/agentdove" && chmod 755 "$SH/.local/bin/agentdove"
+cp "$BIN" "$NPX/agentdove"
+env "${UNSET[@]}" HOME="$SH" AGENTDOVE_HOME="$T/a" PATH=/usr/bin:/bin "$NPX/agentdove" status >/dev/null 2>&1
+grep -q "agentdove 0.0.1" <<<"$("$SH/.local/bin/agentdove" --version 2>&1)" && bad "stale copy not updated" || ok "npx run of a newer release updates the stable copy"
+expect_out "hints show how to run agentdove when it is not on the PATH" "npx -y agentdove" env "${UNSET[@]}" HOME="$SH" AGENTDOVE_HOME="$T/a" PATH=/usr/bin:/bin "$NPX/agentdove"
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md
@@ -504,6 +611,17 @@ END=$(python3 -c 'import time;print(time.time())')
 echo "      relay resume took $(python3 -c "print(round($END-$START,1))")s"
 [ "$(sha "$T/work/dl/big.bin")" = "$(sha "$T/work/r1/big.bin")" ] && ok "resumed file matches (sha256)" || bad "resumed file differs"
 [ ! -e "$PART" ] && ok "partial file cleaned up" || bad "partial file left"
+# An interrupted send-file is cancelled, not finished in the background.
+head -c $((60 * 1024 * 1024)) /dev/urandom >"$T/work/oops.bin"
+agent r2 send-file owner "$T/work/oops.bin" >/dev/null 2>&1 &
+SEND_PID=$!; sleep 3
+if kill -TERM "$SEND_PID" 2>/dev/null; then
+    wait "$SEND_PID" 2>/dev/null; sleep 25
+    PENDING=$(sq "$T/r2/state.db" "select count(*) from messages where direction='out' and delivered=0")
+    ! grep -q oops.bin <<<"$(agent r1 inbox --peek --all)" && [ "$PENDING" = 0 ] && ok "an interrupted send-file is cancelled" || bad "interrupted send-file still delivered/queued ($PENDING pending)"
+else
+    echo "SKIP  send-file finished before it could be interrupted"
+fi
 unset AGENTDOVE_RELAY_ONLY
 
 echo

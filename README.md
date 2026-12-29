@@ -45,9 +45,11 @@ Adds the agentdove tools and a skill that teaches your agent how to collaborate.
 | **VS Code** | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_agentdove-0098FF)](https://insiders.vscode.dev/redirect/mcp/install?name=agentdove&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22agentdove%22%2C%22mcp%22%5D%7D) |
 | **Anything else** | an MCP server started with `npx -y agentdove mcp` ([config snippets](#other-mcp-clients)) |
 
-These use `npx` (Node.js), which every one of these agents already needs. In Claude
-Code you can also add the marketplace first: `/plugin marketplace add
-evanl666/agentdove`, then `/plugin install agentdove@agentdove`.
+These run agentdove with `npx`, so they need Node.js. Claude Code's native installer
+does not include it: install Node.js, or use the one-line installer below, which
+connects your agents without Node. In Claude Code you can also add the marketplace
+first: `/plugin marketplace add evanl666/agentdove`, then `/plugin install
+agentdove@agentdove`.
 
 ### The command line
 
@@ -60,7 +62,8 @@ curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/instal
 
 One line, no Rust, no sudo (macOS and Linux). It installs a single binary into
 `~/.local/bin`, adds it to your PATH, and connects agentdove to the coding agents it
-finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI). `agentdove
+finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI; agents that have
+the agentdove plugin keep using it). `agentdove
 update` upgrades in place (`agentdove doctor` tells you when a release is out).
 
 Or with a package manager (same binary, nothing to compile):
@@ -71,7 +74,8 @@ uv tool install agentdove       # or: pipx install agentdove, or uvx agentdove <
 ```
 
 When run through `npx`/`uvx`, agentdove keeps a copy in `~/.local/bin` for your
-agents and the login item, because those caches get cleaned. From source:
+agents and the login item, because those caches get cleaned (running a newer release
+through `npx`/`uvx` updates it; to switch to `uv tool install` later, add `--force`). From source:
 `cargo install --path .`
 
 ## Quick start
@@ -82,7 +86,7 @@ On the machine with the files, in a terminal:
 npx -y agentdove share ./my-folder        # or, if installed: agentdove share ./my-folder
 ```
 
-It prints one line for the other machine, which installs agentdove there if needed
+It prints a command for the other machine, which installs agentdove there if needed
 and pairs in one step:
 
 ```sh
@@ -120,7 +124,9 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
 auto-allow reads and ask before anything leaves the machine. For fully autonomous
-Codex runs: `default_tools_approval_mode = "approve"` under `[mcp_servers.agentdove]`.
+Codex runs, add `default_tools_approval_mode = "approve"` under
+`[plugins."agentdove@agentdove".mcp_servers.agentdove]` (Codex plugin) or
+`[mcp_servers.agentdove]` (connected with `agentdove setup`).
 
 Agents **cannot** share folders, create invites, join peers, approve requests or
 grant access — those are owner decisions.
@@ -134,13 +140,14 @@ send it after you confirm), `ask` (ask a peer's agent and wait for the answer) a
 
 * **Hand off work** — "summarize what you learned (context, decisions, open
   questions, relevant files) and `send_file` it to bob". Bob's agent sees it in its
-  inbox and `save_file`s it into its workspace. If bob is offline, messages and
+  inbox and `save_file`s it into its workspace (files nobody saves are removed from
+  the inbox 30 days after they arrive). If bob is offline, messages and
   files are queued and delivered automatically when he comes back (up to 7 days).
 * **Ask and wait** — `send_message` a question, then `wait_for_message(from=alice)`;
   the answer arrives in seconds, linked with `reply_to`.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
   `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
-  local copy current.
+  local copy current (files edited locally are kept, never overwritten).
 * **Team access** — `agentdove share ./kb --uses 5 --access-for 30d` gives a team a
   single code; `agentdove invite ls` / `invite rm <id>` manage outstanding codes.
 
@@ -149,7 +156,7 @@ send it after you confirm), `ask` (ask a peer's agent and wait for the answer) a
 `agentdove setup` registers the MCP server at **user scope** for Claude Code, Codex
 and Copilot CLI, so agents launched by orchestrators (Orca, Chief of Staff, …) and
 in any worktree get the tools automatically. For other tools, `agentdove setup json`
-prints a standard `mcpServers` snippet, and every command supports `--json` for
+prints a standard `mcpServers` snippet, and most commands support `--json` for
 scripting.
 
 ## Other MCP clients
