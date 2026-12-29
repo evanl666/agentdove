@@ -22,32 +22,37 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          # Both macOS builds share one runner: hosted macOS capacity is scarce
+          # and a second macOS job sometimes never gets one.
+          - { os: macos-latest, name: macos, targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          - { os: ubuntu-24.04, name: linux-x64, targets: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, targets: aarch64-unknown-linux-musl }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.target }}
-      - if: contains(matrix.target, 'musl')
+          targets: ${{ matrix.targets }}
+      - if: contains(matrix.targets, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Smoke test
-        if: "!(matrix.target == 'x86_64-apple-darwin')"
-        run: target/${{ matrix.target }}/release/agentdove --version
-      - name: Package
+      - name: Build, smoke test and package
         shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
         run: |
-          cd target/${{ matrix.target }}/release
-          tar -czf "agentdove-${{ matrix.target }}.tar.gz" agentdove
-          shasum -a 256 "agentdove-${{ matrix.target }}.tar.gz" > "agentdove-${{ matrix.target }}.tar.gz.sha256"
+          mkdir -p dist
+          for t in ${TARGETS//,/ }; do
+            cargo build --release --locked --target "$t"
+            # x86_64 macOS is cross-compiled on an arm64 runner: no smoke test.
+            if [ "$t" != x86_64-apple-darwin ]; then "target/$t/release/agentdove" --version; fi
+            (cd "target/$t/release" && tar -czf "agentdove-$t.tar.gz" agentdove \
+              && shasum -a 256 "agentdove-$t.tar.gz" > "agentdove-$t.tar.gz.sha256")
+            cp "target/$t/release/agentdove-$t.tar.gz"* dist/
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: agentdove-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/agentdove-${{ matrix.target }}.tar.gz*
+          name: agentdove-${{ matrix.name }}
+          path: dist/*
 
   publish:
     if: github.event_name == 'push'
