@@ -31,7 +31,19 @@ It installs a single binary into `~/.local/bin`, adds it to your PATH, and conne
 agentlink to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
 Cursor, Gemini CLI). You can also simply ask your agent to run that command.
 `agentlink update` upgrades in place (`agentlink doctor` tells you when a new
-release is out). From source: `cargo install --path .`
+release is out).
+
+Or use a package manager (same binary, nothing to compile):
+
+```sh
+npm install -g agentlink        # or without installing: npx -y agentlink <command>
+uv tool install agent-link      # or: pipx install agent-link, or uvx agent-link <command>
+```
+
+The PyPI package is called `agent-link`; the command is `agentlink` either way.
+When run through `npx`/`uvx`, agentlink keeps a copy in `~/.local/bin` for your
+agents and the login item, because those caches get cleaned. From source:
+`cargo install --path .`
 
 ## Quick start
 
@@ -217,6 +229,7 @@ cargo build --release --bins --examples
 tests/live.sh                                # live multi-node + attack + MCP tests
 tests/install_test.sh                        # installer on macOS + clean Linux containers (docker)
 tests/cross_vm.sh                            # macOS <-> Linux container across NAT (docker)
+tests/packages_test.sh                       # npm + PyPI packages: npm, npx, uv, uvx, pip, pipx (docker)
 ```
 
 `tests/live.sh` runs real nodes talking over the network, a real MCP client, and

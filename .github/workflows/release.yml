@@ -3,7 +3,13 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Re-publish an existing release to npm and PyPI (e.g. after setting up
+  # publishing, or if a registry was down).
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, e.g. v0.2.2"
+        required: true
 
 # Least privilege: only the publish job may write (create the release).
 permissions:
@@ -11,6 +17,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +50,7 @@ jobs:
           path: target/${{ matrix.target }}/release/agentlink-${{ matrix.target }}.tar.gz*
 
   publish:
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -64,3 +72,68 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # npm: `agentlink` (launcher) + `agentlink-<os>-<arch>` (binaries), built
+  # from the release archives. Auth: npm trusted publishing (OIDC), or the
+  # NPM_TOKEN secret until trusted publishing is configured.
+  npm:
+    needs: publish
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentlink-*.tar.gz*'
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - run: node packaging/npm/build.mjs "$VERSION" assets npm-out
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm install -g npm@11.21.3 # trusted publishing needs npm >= 11.5.1
+          # Refuses to publish if any version already on the registry is not this build.
+          packaging/npm/publish.sh "$VERSION" npm-out --provenance
+
+  # PyPI: `agent-link` wheels carrying the same binaries. Auth: PyPI trusted
+  # publishing (project agent-link, workflow release.yml, environment pypi).
+  pypi:
+    needs: publish
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentlink-*.tar.gz*'
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+      - run: python3 packaging/pypi/make_wheels.py "$VERSION" assets dist && ls -la dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          skip-existing: true

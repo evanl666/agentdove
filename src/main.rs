@@ -1259,6 +1259,7 @@ fn print_invite(v: &Value) {
     println!("On the other machine, run:\n\n    agentlink join {code}\n");
     println!("No agentlink there yet? This installs it and joins in one step:\n");
     println!("    curl -fsSL {} | sh -s -- join {code}\n", install_url());
+    println!("(or, with Node.js:  npx -y agentlink join {code})\n");
     let uses = v["uses"].as_u64().unwrap_or(1);
     let access = match v["access_seconds"].as_i64() {
         Some(secs) => format!(" Access ends {} after it is used.", humantime::format_duration(Duration::from_secs(secs.max(0) as u64))),
@@ -1287,7 +1288,7 @@ async fn ensure_autostart(paths: &Paths) -> Option<String> {
 
 /// Hands the daemon over to the OS service manager.
 async fn autostart_on(paths: &Paths) -> Result<()> {
-    let exe = setup::exe()?;
+    let exe = setup::ensure_exe()?;
     if ipc::daemon_running(paths).await {
         let _ = ipc::call(paths, &Ctl::Shutdown).await;
         ipc::wait_stopped(paths, Duration::from_secs(15)).await;
@@ -1584,15 +1585,21 @@ async fn doctor(paths: &Paths) -> Result<()> {
         *problems += 1;
         println!("✗ {m}");
     };
-    let exe = setup::exe()?;
+    let exe = setup::running_exe()?;
     ok(format!("agentlink {} at {}", env!("CARGO_PKG_VERSION"), exe.display()));
     if let Some(latest) = tokio::task::spawn_blocking(latest_release).await.ok().flatten() {
-        if newer(&latest, env!("CARGO_PKG_VERSION")) {
-            println!("! agentlink {latest} is available: agentlink update");
+        if newer(&latest, env!("CARGO_PKG_VERSION")) && !setup::is_ephemeral(&exe) {
+            println!("! agentlink {latest} is available: {}", setup::update_command(&exe));
         }
     }
+    // With npm, PATH holds npm's launcher script, which runs this binary.
+    let ours = |p: &std::path::Path| {
+        std::fs::canonicalize(p).is_ok_and(|c| {
+            c == exe || (c.ends_with("agentlink/bin/agentlink.js") && setup::channel(&exe) == setup::Channel::Npm)
+        })
+    };
     match setup::which("agentlink") {
-        Some(p) if std::fs::canonicalize(&p).ok().as_deref() == Some(exe.as_path()) => ok("`agentlink` is on your PATH".into()),
+        Some(p) if ours(&p) => ok("`agentlink` is on your PATH".into()),
         Some(p) => println!("! another agentlink is first on your PATH: {}", p.display()),
         None => println!("! `agentlink` is not on your PATH (agents use the full path, so this only affects typing it)"),
     }
@@ -1732,7 +1739,14 @@ fn newer(latest: &str, current: &str) -> bool {
 }
 
 async fn update(paths: &Paths) -> Result<()> {
-    let exe = setup::exe()?;
+    let exe = setup::running_exe()?;
+    if setup::is_ephemeral(&exe) {
+        println!("This agentlink was started by npx/uvx; run it as `npx -y agentlink@latest` or `uvx agent-link@latest` to get the latest release.");
+        return Ok(());
+    }
+    if setup::channel(&exe) != setup::Channel::Standalone {
+        bail!("agentlink was installed with a package manager; update it with: {}", setup::update_command(&exe));
+    }
     if exe.components().any(|c| c.as_os_str() == "target") {
         bail!("this is a development build ({}); update it with git pull && cargo build --release", exe.display());
     }
@@ -1821,7 +1835,16 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     } else {
         println!("Your identity and peers are kept in {} (delete with --purge).", paths.home.display());
     }
-    println!("To remove the program itself: rm {}", setup::exe()?.display());
+    let exe = setup::running_exe()?;
+    if setup::is_ephemeral(&exe) {
+        if let Ok(copy) = setup::exe() {
+            if copy.exists() {
+                println!("To remove the program itself: rm {}", copy.display());
+            }
+        }
+    } else {
+        println!("To remove the program itself: {}", setup::uninstall_command(&exe));
+    }
     Ok(())
 }
 

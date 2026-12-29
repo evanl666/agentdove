@@ -102,11 +102,140 @@ pub fn which(bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The command agents should run: this binary, canonicalized.
-pub fn exe() -> Result<PathBuf> {
+/// The binary that is running right now, canonicalized.
+pub fn running_exe() -> Result<PathBuf> {
     std::env::current_exe()?
         .canonicalize()
         .context("locating the agentlink executable")
+}
+
+/// How this copy of agentlink was installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// install.sh, a release tarball, or a source build.
+    Standalone,
+    /// `npm install -g agentlink` (or npx).
+    Npm,
+    /// `uv tool install` / `pipx install` / `pip install agent-link` (or uvx).
+    Pip,
+}
+
+pub fn channel(exe: &Path) -> Channel {
+    if exe.components().any(|c| c.as_os_str() == "node_modules") {
+        return Channel::Npm;
+    }
+    // Wheels put the binary in a scripts dir next to lib/python*/site-packages.
+    let prefix = exe.parent().and_then(Path::parent);
+    let from_wheel = prefix.is_some_and(|prefix| {
+        let Ok(libs) = std::fs::read_dir(prefix.join("lib")) else { return false };
+        libs.flatten()
+            .filter(|d| d.file_name().to_string_lossy().starts_with("python"))
+            .filter_map(|d| std::fs::read_dir(d.path().join("site-packages")).ok())
+            .flat_map(|entries| entries.flatten())
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("agent_link-") && n.ends_with(".dist-info")
+            })
+    });
+    if from_wheel { Channel::Pip } else { Channel::Standalone }
+}
+
+/// Run from a package runner's cache (npx, uvx, pipx run, …), which may be
+/// cleaned at any time.
+pub fn is_ephemeral(exe: &Path) -> bool {
+    let s = exe.to_string_lossy();
+    ["/_npx/", "/archive-v", "/pipx/.cache/", "/.cache/pipx/", "/Caches/pipx/", "/pnpm/dlx/", "/.bun/install/cache/"]
+        .iter()
+        .any(|m| s.contains(m))
+}
+
+/// Which Python tool manages a wheel install: "uv", "pipx" or "pip".
+fn python_tool(exe: &Path) -> &'static str {
+    match exe.parent().and_then(Path::parent) {
+        Some(env) if env.join("uv-receipt.toml").exists() => "uv",
+        Some(env) if env.join("pipx_metadata.json").exists() => "pipx",
+        _ => "pip",
+    }
+}
+
+/// The command that upgrades this installation.
+pub fn update_command(exe: &Path) -> &'static str {
+    match channel(exe) {
+        Channel::Standalone => "agentlink update",
+        Channel::Npm => "npm install -g agentlink@latest",
+        Channel::Pip => match python_tool(exe) {
+            "uv" => "uv tool upgrade agent-link",
+            "pipx" => "pipx upgrade agent-link",
+            _ => "pip install -U agent-link",
+        },
+    }
+}
+
+/// The command that removes this installation.
+pub fn uninstall_command(exe: &Path) -> String {
+    match channel(exe) {
+        Channel::Standalone => format!("rm {}", exe.display()),
+        Channel::Npm => "npm uninstall -g agentlink".into(),
+        Channel::Pip => match python_tool(exe) {
+            "uv" => "uv tool uninstall agent-link".into(),
+            "pipx" => "pipx uninstall agent-link".into(),
+            _ => "pip uninstall agent-link".into(),
+        },
+    }
+}
+
+fn stable_path() -> Result<PathBuf> {
+    Ok(dirs::home_dir()
+        .context("cannot find your home directory")?
+        .join(".local")
+        .join("bin")
+        .join("agentlink"))
+}
+
+/// The command agents and the login item should run: this binary, or for a
+/// temporary npx/uvx copy, the stable copy made by [`ensure_exe`].
+pub fn exe() -> Result<PathBuf> {
+    let running = running_exe()?;
+    if is_ephemeral(&running) { stable_path() } else { Ok(running) }
+}
+
+fn version_of(path: &Path) -> Option<String> {
+    let out = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().strip_prefix("agentlink ").map(|v| v.trim().to_string())
+}
+
+/// Like [`exe`], but when running from a package runner's cache first
+/// installs a stable copy at ~/.local/bin/agentlink, unless an agentlink at
+/// least as new is already there (a package manager's link is never replaced).
+pub fn ensure_exe() -> Result<PathBuf> {
+    let running = running_exe()?;
+    if !is_ephemeral(&running) {
+        return Ok(running);
+    }
+    let target = stable_path()?;
+    let mine = crate::ipc::version_key(env!("CARGO_PKG_VERSION"));
+    let keep = match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => target.exists(),
+        Ok(_) => version_of(&target).is_some_and(|v| crate::ipc::version_key(&v) >= mine),
+        Err(_) => false,
+    };
+    if !keep {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = target.parent().context("install directory")?;
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".agentlink.{}.tmp", std::process::id()));
+        std::fs::copy(&running, &tmp).context("installing a stable copy of agentlink")?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        // Rename, never write in place: a running binary may be using the old file.
+        std::fs::rename(&tmp, &target)?;
+    }
+    Ok(target)
 }
 
 fn custom_home(paths: &Paths) -> Option<String> {
@@ -218,6 +347,7 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
     if !agent.installed() {
         bail!("{} is not installed", agent.display());
     }
+    ensure_exe()?;
     match add_command(agent, paths)? {
         Some((bin, args)) => {
             if agent == Agent::Codex {
@@ -284,6 +414,7 @@ pub fn unregister(agent: Agent) -> Result<bool> {
 }
 
 pub fn json_snippet(paths: &Paths) -> Result<String> {
+    ensure_exe()?;
     Ok(serde_json::to_string_pretty(&json!({"mcpServers": {SERVER_NAME: server_json(paths)?}}))?)
 }
 
