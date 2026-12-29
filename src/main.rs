@@ -104,8 +104,9 @@ enum Cmd {
     /// Pair with another machine using its invite code.
     Join {
         code: String,
-        /// Local name for that peer.
-        #[arg(long = "as")]
+        /// What to call the other machine here (default: its own name).
+        /// To change your own name use `agentlink init --name`.
+        #[arg(long = "peer-name", alias = "as", value_name = "NAME")]
         as_name: Option<String>,
         /// Do not connect agentlink to the coding agents on this machine.
         #[arg(long)]
@@ -195,6 +196,14 @@ enum Cmd {
         #[arg(long)]
         from: Option<String>,
     },
+    /// Show the conversation with a peer (both directions).
+    History {
+        peer: String,
+        #[arg(short = 'n', default_value_t = 30)]
+        limit: usize,
+    },
+    /// Update agentlink to the latest release.
+    Update,
     /// Search a peer's shared folder (file names and contents).
     Search {
         peer: String,
@@ -890,6 +899,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             .await?;
             if json_out {
                 print_json(&v)
+            } else if v["status"] == json!("queued") {
+                println!(
+                    "Queued {} ({} bytes): {} is offline; it will be delivered automatically when they come online.",
+                    s(&v["file"]),
+                    v["bytes"],
+                    s(&v["to"])
+                )
             } else {
                 println!("Sent {} ({} bytes) to {}.", s(&v["file"]), v["bytes"], s(&v["to"]))
             }
@@ -913,6 +929,28 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Saved {} ({} bytes from {}).", s(&v["saved"]), v["bytes"], s(&v["from"]))
             }
         }
+        Cmd::History { peer, limit } => {
+            let v = call(Ctl::History { peer: peer.clone(), limit }).await?;
+            let list = v.as_array().cloned().unwrap_or_default();
+            if json_out {
+                print_json(&v);
+            } else if list.is_empty() {
+                println!("No messages with {} yet.", clean_text(&peer, 64));
+            } else {
+                for m in list {
+                    let who = if m["direction"] == json!("out") { format!("you → {}", s(&m["to"])) } else { format!("{} → you", s(&m["from"])) };
+                    let pending = if m["direction"] == json!("out") && m["delivered"] != json!(true) { " [queued]" } else { "" };
+                    println!("[{}] {who}  (id {}){pending}:", ago(m["at"].as_i64().unwrap_or(0)), s(&m["id"]));
+                    if m["kind"] == json!("file") {
+                        println!("    file {} ({} bytes)", s(&m["file"]), m["size"]);
+                    }
+                    for line in s(&m["body"]).lines() {
+                        println!("    {line}");
+                    }
+                }
+            }
+        }
+        Cmd::Update => update(&paths).await?,
         Cmd::Search {
             peer,
             share,
@@ -1547,6 +1585,11 @@ async fn doctor(paths: &Paths) -> Result<()> {
     };
     let exe = setup::exe()?;
     ok(format!("agentlink {} at {}", env!("CARGO_PKG_VERSION"), exe.display()));
+    if let Some(latest) = tokio::task::spawn_blocking(latest_release).await.ok().flatten() {
+        if newer(&latest, env!("CARGO_PKG_VERSION")) {
+            println!("! agentlink {latest} is available: agentlink update");
+        }
+    }
     match setup::which("agentlink") {
         Some(p) if std::fs::canonicalize(&p).ok().as_deref() == Some(exe.as_path()) => ok("`agentlink` is on your PATH".into()),
         Some(p) => println!("! another agentlink is first on your PATH: {}", p.display()),
@@ -1568,6 +1611,17 @@ async fn doctor(paths: &Paths) -> Result<()> {
             None
         }
     };
+    let mut status = status;
+    // A just-started daemon (or one moving off a blocked relay) needs a moment.
+    for _ in 0..20 {
+        if status.as_ref().is_none_or(|v| v["online"] == json!(true)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(v) = ipc::call(paths, &Ctl::Status).await {
+            status = Some(v);
+        }
+    }
     if let Some(v) = &status {
         if v["online"] == json!(true) {
             ok(format!("connected to relay {}", s(&v["relay"])));
@@ -1658,6 +1712,61 @@ where
     out
 }
 
+const RELEASES_API: &str = "https://api.github.com/repos/evanl666/agentlink/releases/latest";
+
+/// Latest published version (without the leading "v"), best effort.
+fn latest_release() -> Option<String> {
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "-m", "6", "-H", "Accept: application/vnd.github+json", RELEASES_API])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let tag = v["tag_name"].as_str()?.trim_start_matches('v').to_string();
+    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then_some(tag)
+}
+
+fn newer(latest: &str, current: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> { v.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect() };
+    parse(latest) > parse(current)
+}
+
+async fn update(paths: &Paths) -> Result<()> {
+    let exe = setup::exe()?;
+    if exe.components().any(|c| c.as_os_str() == "target") {
+        bail!("this is a development build ({}); update it with git pull && cargo build --release", exe.display());
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    match latest_release() {
+        Some(latest) if !newer(&latest, current) => {
+            println!("agentlink {current} is up to date.");
+            return Ok(());
+        }
+        Some(latest) => println!("Updating agentlink {current} → {latest}..."),
+        None => println!("Could not check the latest version; reinstalling the latest release..."),
+    }
+    let dir = exe.parent().context("locating the install directory")?;
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("curl -fsSL {} | sh", setup::shell_quote(&install_url())))
+        .env("AGENTLINK_INSTALL_DIR", dir)
+        .env("AGENTLINK_NO_AUTOSETUP", "1")
+        .env("AGENTLINK_NO_MODIFY_PATH", "1")
+        .status()
+        .context("running the installer (is curl installed?)")?;
+    if !status.success() {
+        bail!("update failed");
+    }
+    // The new binary replaces the running (older) daemon on first contact.
+    let _ = std::process::Command::new(&exe)
+        .arg("status")
+        .env("AGENTLINK_HOME", &paths.home)
+        .stdout(std::process::Stdio::null())
+        .status();
+    println!("✓ Updated. Restart open agent sessions to use the new version.");
+    Ok(())
+}
+
 async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     if purge {
         require_human("uninstall --purge")?;
@@ -1690,4 +1799,19 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     }
     println!("To remove the program itself: rm {}", setup::exe()?.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn version_comparison() {
+        assert!(newer("0.2.0", "0.1.9"));
+        assert!(newer("0.10.0", "0.9.0"));
+        assert!(newer("1.0.0", "0.99.99"));
+        assert!(!newer("0.1.0", "0.1.0"));
+        assert!(!newer("0.1.0", "0.2.0"));
+        assert!(!newer("0.2.0-rc1", "0.2.0"));
+    }
 }

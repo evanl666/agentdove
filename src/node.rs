@@ -40,6 +40,14 @@ pub const MAX_STREAMS_PER_PEER: usize = 16;
 pub const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// Unsaved files a single peer may have sitting in our inbox.
 pub const MAX_RECEIVED_PER_PEER: u64 = 1024 * 1024 * 1024;
+/// Files waiting in our outbox for offline peers.
+pub const MAX_OUTBOX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Why pushing a file failed: try again later, or never.
+pub enum PushErr {
+    Retry(anyhow::Error),
+    Refused(anyhow::Error),
+}
 const MAX_BACKUP_BYTES: u64 = 1024 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1252,7 +1260,7 @@ impl Node {
             .map_err(|e| net_err(&label, &anyhow!(e)))?;
         self.conns.lock().await.insert(id, conn.clone());
         let announce = conn.clone();
-        let my_addr = self.endpoint.addr();
+        let my_addr = self.addr_now();
         tokio::spawn(async move {
             let res: Result<()> = async {
                 let (mut s, mut r) = announce.open_bi().await?;
@@ -1864,15 +1872,74 @@ impl Node {
         Ok(Resp::Matches { matches, truncated, files_scanned })
     }
 
-    /// Pushes a local file into a peer's inbox.
-    pub async fn send_file(
+    fn outbox_dir(&self, msg_id: &str) -> PathBuf {
+        self.paths.home.join("outbox").join(msg_id)
+    }
+
+    /// Uploads one file (two-phase). Offline/transport failures are
+    /// `Retry`; a refusal by the peer is `Refused`.
+    #[allow(clippy::too_many_arguments)]
+    async fn push_file(
         &self,
-        who: &str,
+        id: EndpointId,
+        peer_name: &str,
+        msg_id: &str,
         file: std::fs::File,
         name: &str,
         note: &str,
         reply_to: Option<String>,
+    ) -> std::result::Result<u64, PushErr> {
+        let len = file.metadata().map_err(|e| PushErr::Refused(e.into()))?.len();
+        let req = Req::SendFile {
+            id: msg_id.to_string(),
+            name: name.to_string(),
+            len,
+            note: note.to_string(),
+            reply_to,
+        };
+        let (mut s, mut r, resp) = self.start(id, &req, false).await.map_err(PushErr::Retry)?;
+        match resp {
+            Resp::Ready => {}
+            Resp::Written { .. } => return Ok(len),
+            Resp::Err { ref code, .. } if code == "rate_limited" || code == "no_space" || code == "busy" => {
+                let _ = s.finish();
+                return Err(PushErr::Retry(self.remote_err(peer_name, resp)));
+            }
+            other => {
+                let _ = s.finish();
+                return Err(PushErr::Refused(self.remote_err(peer_name, other)));
+            }
+        }
+        let f = tokio::fs::File::from_std(file);
+        let n = tokio::io::copy(&mut f.take(len), &mut s)
+            .await
+            .map_err(|e| PushErr::Retry(net_err(peer_name, &anyhow!(e))))?;
+        if n != len {
+            return Err(PushErr::Refused(anyhow!("the file changed size while sending")));
+        }
+        s.finish().map_err(|e| PushErr::Retry(net_err(peer_name, &anyhow!(e))))?;
+        let resp: Resp = tokio::time::timeout(Duration::from_secs(300), read_frame(&mut r))
+            .await
+            .map_err(|_| PushErr::Retry(anyhow!("timed out waiting for {peer_name} to confirm")))?
+            .map_err(|e| PushErr::Retry(net_err(peer_name, &e)))?;
+        match resp {
+            Resp::Written { size } => Ok(size),
+            other => Err(PushErr::Refused(self.remote_err(peer_name, other))),
+        }
+    }
+
+    /// Pushes a local file into a peer's inbox. If the peer is offline the
+    /// file is copied into the outbox and delivered automatically later.
+    pub async fn send_file(
+        &self,
+        who: &str,
+        mut file: std::fs::File,
+        name: &str,
+        note: &str,
+        reply_to: Option<String>,
     ) -> Result<Value> {
+        use std::io::Seek;
+        use std::os::unix::fs::OpenOptionsExt;
         let (id, peer_name) = self.resolve_peer(who)?;
         let comps = local_write_rel(name).map_err(|_| anyhow!("unsafe or protected file name"))?;
         if comps.len() != 1 {
@@ -1886,52 +1953,76 @@ impl Node {
             bail!("note is too long");
         }
         let msg_id = new_id();
-        let req = Req::SendFile {
+        let row = |delivered: bool, size: u64| MessageRow {
             id: msg_id.clone(),
-            name: comps[0].clone(),
-            len,
-            note: note.to_string(),
-            reply_to,
+            direction: "out".into(),
+            peer: id.to_string(),
+            kind: "file".into(),
+            body: note.to_string(),
+            data: Some(match &reply_to {
+                Some(r) => json!({"file": comps[0], "size": size, "reply_to": r}),
+                None => json!({"file": comps[0], "size": size}),
+            }),
+            created_at: now(),
+            read: true,
+            delivered,
         };
-        let (mut s, mut r, resp) = self.start(id, &req, false).await?;
-        match resp {
-            Resp::Ready => {}
-            Resp::Written { .. } => {
-                return Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "bytes": len}));
-            }
-            other => {
-                let _ = s.finish();
-                return Err(self.remote_err(&peer_name, other));
-            }
-        }
-        let f = tokio::fs::File::from_std(file);
-        let n = tokio::io::copy(&mut f.take(len), &mut s)
+        let attempt = file.try_clone()?;
+        match self
+            .push_file(id, &peer_name, &msg_id, attempt, &comps[0], note, reply_to.clone())
             .await
-            .map_err(|e| net_err(&peer_name, &anyhow!(e)))?;
-        if n != len {
-            bail!("the file changed size while sending");
-        }
-        s.finish().map_err(|e| net_err(&peer_name, &anyhow!(e)))?;
-        let resp: Resp = tokio::time::timeout(Duration::from_secs(300), read_frame(&mut r))
-            .await
-            .map_err(|_| anyhow!("timed out waiting for {peer_name} to confirm"))?
-            .map_err(|e| net_err(&peer_name, &e))?;
-        match resp {
-            Resp::Written { size } => {
-                self.db().add_message(&MessageRow {
-                    id: msg_id.clone(),
-                    direction: "out".into(),
-                    peer: id.to_string(),
-                    kind: "file".into(),
-                    body: note.to_string(),
-                    data: Some(json!({"file": comps[0], "size": size})),
-                    created_at: now(),
-                    read: true,
-                    delivered: true,
-                })?;
+        {
+            Ok(size) => {
+                self.db().add_message(&row(true, size))?;
                 Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": size}))
             }
-            other => Err(self.remote_err(&peer_name, other)),
+            Err(PushErr::Refused(e)) => Err(e),
+            Err(PushErr::Retry(e)) => {
+                if dir_size(&self.paths.home.join("outbox")) + len > MAX_OUTBOX_BYTES {
+                    bail!("{peer_name} is not reachable and the outbox is full ({e:#})");
+                }
+                let dir = self.outbox_dir(&msg_id);
+                std::fs::create_dir_all(&dir)?;
+                file.seek(std::io::SeekFrom::Start(0))?;
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join(&comps[0]))?;
+                let copied = std::io::copy(&mut file, &mut out)?;
+                if copied != len {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    bail!("the file changed size while queueing it");
+                }
+                self.db().add_message(&row(false, len))?;
+                self.outbox_kick.notify_one();
+                Ok(json!({"status": "queued", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len,
+                    "note": format!("{peer_name} is not reachable right now; the file will be delivered automatically when they come online")}))
+            }
+        }
+    }
+
+    /// Delivers a queued file from the outbox.
+    async fn deliver_file(&self, m: &MessageRow) -> std::result::Result<(), PushErr> {
+        let id: EndpointId = m.peer.parse().map_err(|e| PushErr::Refused(anyhow!("invalid peer id: {e}")))?;
+        let name = m
+            .data
+            .as_ref()
+            .and_then(|d| d["file"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let reply_to = m.data.as_ref().and_then(|d| d["reply_to"].as_str()).map(String::from);
+        let path = self.outbox_dir(&m.id).join(&name);
+        let file = std::fs::File::open(&path).map_err(|_| PushErr::Refused(anyhow!("queued file is missing")))?;
+        let peer_name = self.peer_label(&m.peer);
+        self.push_file(id, &peer_name, &m.id, file, &name, &m.body, reply_to)
+            .await
+            .map(|_| ())
+    }
+
+    fn drop_outbox(&self, m: &MessageRow) {
+        if m.kind == "file" {
+            let _ = std::fs::remove_dir_all(self.outbox_dir(&m.id));
         }
     }
 
@@ -2165,6 +2256,14 @@ impl Node {
     }
 
     async fn deliver(&self, m: &MessageRow) -> Result<()> {
+        if m.kind == "file" {
+            return match self.deliver_file(m).await {
+                Ok(()) => Ok(()),
+                Err(PushErr::Retry(e)) => Err(e),
+                // Mark refusals as permanent so the loop stops retrying.
+                Err(PushErr::Refused(e)) => Err(e.context("(bad_request)")),
+            };
+        }
         let id: EndpointId = m.peer.parse()?;
         let req = Req::Message {
             id: m.id.clone(),
@@ -2181,6 +2280,10 @@ impl Node {
     }
 
     pub async fn outbox_loop(self: Arc<Self>) {
+        // Peers whose queue is being flushed right now. Each peer gets its own
+        // task so a slow upload to one peer never delays messages to another,
+        // while messages to the same peer stay in order.
+        let busy: Arc<Mutex<HashSet<String>>> = Arc::default();
         loop {
             tokio::select! {
                 _ = self.outbox_kick.notified() => {}
@@ -2194,42 +2297,210 @@ impl Node {
                     continue;
                 }
             };
-            let mut unreachable = HashSet::new();
+            self.gc_outbox(&pending);
+            let mut queues: Vec<(String, Vec<MessageRow>)> = Vec::new();
             for m in pending {
-                if unreachable.contains(&m.peer) {
+                match queues.iter_mut().find(|(p, _)| *p == m.peer) {
+                    Some((_, q)) => q.push(m),
+                    None => queues.push((m.peer.clone(), vec![m])),
+                }
+            }
+            for (peer, queue) in queues {
+                if !busy.lock().unwrap_or_else(|p| p.into_inner()).insert(peer.clone()) {
                     continue;
                 }
-                if now() - m.created_at > MESSAGE_TTL_SECS {
-                    let _ = self.db().mark_delivered(&m.peer, &m.id);
-                    continue;
-                }
-                match tokio::time::timeout(Duration::from_secs(30), self.deliver(&m)).await {
-                    Ok(Ok(())) => {
-                        let _ = self.db().mark_delivered(&m.peer, &m.id);
-                    }
-                    Ok(Err(e)) if is_permanent(&e) => {
-                        warn!("dropping message {} to {}: {e:#}", m.id, m.peer);
-                        let _ = self.db().mark_delivered(&m.peer, &m.id);
-                    }
-                    Ok(Err(e)) => {
-                        debug!("outbox: {} unreachable: {e:#}", m.peer);
-                        unreachable.insert(m.peer.clone());
-                    }
-                    Err(_) => {
-                        unreachable.insert(m.peer.clone());
+                struct Done(Arc<Mutex<HashSet<String>>>, String);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
                     }
                 }
+                let done = Done(busy.clone(), peer);
+                let node = self.clone();
+                tokio::spawn(async move {
+                    let _done = done;
+                    if node.flush_peer(queue).await {
+                        // Pick up anything queued while we were busy.
+                        node.outbox_kick.notify_one();
+                    }
+                });
             }
         }
     }
 
-    pub async fn current_addr(&self) -> EndpointAddr {
-        let addr = self.endpoint.addr();
-        if addr.relay_urls().next().is_some() {
-            return addr;
+    /// Delivers one peer's queued messages in order. Returns true if the
+    /// whole queue went out (false if the peer is unreachable).
+    async fn flush_peer(&self, queue: Vec<MessageRow>) -> bool {
+        let mut sent = false;
+        for m in queue {
+            if !self.db().is_pending_out(&m.peer, &m.id).unwrap_or(false) {
+                continue;
+            }
+            if now() - m.created_at > MESSAGE_TTL_SECS {
+                let _ = self.db().mark_delivered(&m.peer, &m.id);
+                self.drop_outbox(&m);
+                if m.kind == "file" {
+                    self.local_notice(&m.peer, format!(
+                        "A file you sent to {} could not be delivered within 7 days and was dropped.",
+                        self.peer_label(&m.peer)), None);
+                }
+                continue;
+            }
+            // Files may take a while to upload; text messages are small.
+            let limit = if m.kind == "file" { Duration::from_secs(3600) } else { Duration::from_secs(30) };
+            match tokio::time::timeout(limit, self.deliver(&m)).await {
+                Ok(Ok(())) => {
+                    let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    self.drop_outbox(&m);
+                    sent = true;
+                }
+                Ok(Err(e)) if is_permanent(&e) => {
+                    warn!("dropping message {} to {}: {e:#}", m.id, m.peer);
+                    let _ = self.db().mark_delivered(&m.peer, &m.id);
+                    self.drop_outbox(&m);
+                    if m.kind == "file" {
+                        self.local_notice(&m.peer, format!(
+                            "{} refused a file you queued for them.", self.peer_label(&m.peer)), None);
+                    }
+                }
+                Ok(Err(e)) => {
+                    debug!("outbox: {} unreachable: {e:#}", m.peer);
+                    return false;
+                }
+                Err(_) => return false,
+            }
         }
-        let _ = tokio::time::timeout(Duration::from_secs(8), self.endpoint.online()).await;
-        self.endpoint.addr()
+        sent
+    }
+
+    /// Removes queued files whose message is gone (contact removed, crash
+    /// between copying and recording). Young folders are left alone because
+    /// `send_file` copies the file before recording the message.
+    fn gc_outbox(&self, pending: &[MessageRow]) {
+        let Ok(entries) = std::fs::read_dir(self.paths.home.join("outbox")) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if pending.iter().any(|m| m.kind == "file" && m.id == name) {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(600));
+            if old {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    /// The home relay we are actually connected to (not merely selected).
+    pub fn connected_relay(&self) -> Option<iroh::RelayUrl> {
+        use iroh::Watcher;
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .find(|s| s.is_connected())
+            .map(|s| s.url().clone())
+    }
+
+    /// Our address for peers. Only advertises a relay we are connected to:
+    /// a selected-but-unreachable relay would send peers to the wrong place.
+    pub fn addr_now(&self) -> EndpointAddr {
+        let addr = self.endpoint.addr();
+        let ips = addr.ip_addrs().copied().map(iroh::TransportAddr::Ip);
+        match self.connected_relay() {
+            Some(url) => EndpointAddr::from_parts(addr.id, ips.chain([iroh::TransportAddr::Relay(url)])),
+            None => EndpointAddr::from_parts(addr.id, ips),
+        }
+    }
+
+    /// Like `addr_now`, but first waits a while for a relay connection (for
+    /// invites, which must work from other networks).
+    pub async fn current_addr(&self) -> EndpointAddr {
+        if self.connected_relay().is_none() {
+            // The relay guard may be moving us to a relay that works.
+            let _ = tokio::time::timeout(Duration::from_secs(30), self.endpoint.online()).await;
+        }
+        self.addr_now()
+    }
+
+    /// Keeps the home relay usable. iroh picks the home relay by UDP latency,
+    /// but some networks (filtering firewalls, TLS-inspecting proxies) block a
+    /// relay's HTTPS connection while its UDP probes still succeed. The node
+    /// would then be unreachable from other networks and its invites would
+    /// point at a relay it is not on. When the home relay keeps failing we
+    /// drop it from the relay map so iroh picks another one. Dropped relays
+    /// come back when none of the others work either (the network may have
+    /// changed) or after a few hours.
+    pub async fn relay_guard(self: Arc<Self>, relays: usize) {
+        use iroh::Watcher;
+        use std::time::Instant;
+        const FAILED_GRACE: Duration = Duration::from_secs(4);
+        const PENDING_GRACE: Duration = Duration::from_secs(20);
+        const RETRY_DROPPED: Duration = Duration::from_secs(4 * 3600);
+        let mut dropped: Vec<(iroh::RelayUrl, Arc<iroh::RelayConfig>)> = Vec::new();
+        let mut dropped_at = Instant::now();
+        let mut down: Option<(iroh::RelayUrl, Instant)> = None;
+        // Grows while nothing works (e.g. offline) so we do not churn.
+        let mut backoff = 1u32;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.shutdown.notified() => return,
+            }
+            let status = self.endpoint.home_relay_status().get();
+            if status.iter().any(|s| s.is_connected()) {
+                down = None;
+                backoff = 1;
+                if !dropped.is_empty() && dropped_at.elapsed() > RETRY_DROPPED {
+                    debug!("retrying {} dropped relay(s)", dropped.len());
+                    for (url, cfg) in dropped.drain(..) {
+                        self.endpoint.insert_relay(url, cfg).await;
+                    }
+                }
+                continue;
+            }
+            let Some(home) = status.first() else {
+                down = None;
+                continue;
+            };
+            let url = home.url().clone();
+            let since = match &down {
+                Some((u, t)) if *u == url => *t,
+                _ => {
+                    down = Some((url, Instant::now()));
+                    continue;
+                }
+            };
+            let grace = if home.last_error().is_some() { FAILED_GRACE } else { PENDING_GRACE };
+            if since.elapsed() < grace * backoff {
+                continue;
+            }
+            down = None;
+            if relays.saturating_sub(dropped.len()) > 1 {
+                if let Some(cfg) = self.endpoint.remove_relay(&url).await {
+                    warn!(
+                        "relay {url} is not reachable from this network ({}); switching to another relay",
+                        home.last_error().map(|e| e.to_string()).unwrap_or_else(|| "timed out".into())
+                    );
+                    dropped.push((url, cfg));
+                    dropped_at = Instant::now();
+                }
+            } else if !dropped.is_empty() {
+                debug!("no relay reachable; trying all relays again");
+                for (url, cfg) in dropped.drain(..) {
+                    self.endpoint.insert_relay(url, cfg).await;
+                }
+                backoff = (backoff * 2).min(30);
+            }
+        }
     }
 
     pub async fn create_invite(
@@ -2315,7 +2586,7 @@ impl Node {
                 &Req::RedeemInvite {
                     token: token.clone(),
                     name: self.name.clone(),
-                    addr: Some(self.current_addr().await),
+                    addr: Some(self.addr_now()),
                 },
             )
             .await?;

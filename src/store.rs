@@ -830,6 +830,20 @@ impl Store {
         )?)
     }
 
+    /// Messages exchanged with one peer (both directions, no local notices),
+    /// the latest `limit`, oldest first.
+    pub fn conversation(&self, peer: &str, limit: usize) -> Result<Vec<MessageRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM messages WHERE peer=?1 AND kind != 'notice' AND kind != 'event'
+             ORDER BY seq DESC LIMIT ?2",
+            Self::MSG_COLS
+        ))?;
+        let rows = st.query_map(params![peer, limit as i64], Self::message_from_row)?;
+        let mut out: Vec<MessageRow> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn unread_count(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0",
@@ -842,6 +856,16 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0 AND peer=?1",
             [peer],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether an outgoing message is still waiting for delivery (it may have
+    /// been dropped, e.g. because the contact was removed).
+    pub fn is_pending_out(&self, peer: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE direction='out' AND peer=?1 AND id=?2 AND delivered=0)",
+            [peer, id],
             |r| r.get(0),
         )?)
     }

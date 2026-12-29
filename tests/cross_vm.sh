@@ -38,7 +38,7 @@ done
 
 L share /work/data --name data --listed --no-invite >/dev/null
 CODE=$(L --json invite --share data | js "d['code']")
-expect_out "mac joins linux (through NAT)" "Paired with 'linux'" M join "$CODE" --as linux
+expect_out "mac joins linux (through NAT)" "Paired with 'linux'" M join "$CODE" --peer-name linux
 expect_out "mac -> linux ping" "is online" M ping linux
 expect_out "linux -> mac ping" "is online" L ping mac-box
 expect_out "mac reads linux file" "hello from linux" M cat linux data linux.md

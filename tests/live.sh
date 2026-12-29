@@ -123,7 +123,7 @@ b = base64.urlsafe_b64decode(c + "=" * (-len(c) % 4))
 sys.exit(1 if b[1] & 4 else 0)
 EOF
 expect_out "agent cannot join" "must be run by a human" agent b join "$CODE"
-expect_out "human joins" "Paired with 'alice'" human b join "$CODE" --as alice
+expect_out "human joins" "Paired with 'alice'" human b join "$CODE" --peer-name alice
 expect_out "overview after pairing" "Peers: 1" human b
 expect_out "invite is single use" "invalid, expired or already used" human c join "$CODE"
 expect_out "own invite refused" "your own invite" human a join "$(human a --json invite | js "d['code']")"
@@ -263,6 +263,34 @@ expect_out "sync again: nothing to do" "Downloaded 0 file.*2 unchanged" agent b 
 echo "more notes" >>"$T/work/out/docs/notes.md"
 expect_out "sync picks up only the changed file" "Downloaded 1 file.*1 unchanged" agent b fetch alice out docs -o "$T/work/sync" --sync
 [ "$(cat "$T/work/sync/notes.md")" = "$(cat "$T/work/out/docs/notes.md")" ] && ok "synced copy is current" || bad "sync content"
+section "offline file delivery and conversation history"
+expect "alice stops again" human a stop
+printf '# Offline handoff\nnext: pricing\n' >"$T/work/bws/offline.md"
+expect_out "file to an offline peer is queued" "Queued offline.md" agent b send-file alice "$T/work/bws/offline.md" --note "for when you are back"
+rm -f "$T/work/bws/offline.md" # the queued copy must not depend on the original
+OB=$(ls "$T/b/outbox" 2>/dev/null | wc -l | tr -d ' ')
+[ "$OB" = 1 ] && ok "queued file kept in the outbox" || bad "outbox has $OB entries"
+[ "$(perm "$T/b/outbox/$(ls "$T/b/outbox")/offline.md")" = 600 ] && ok "queued file is private (0600)" || bad "queued file mode"
+expect_out "history marks it queued" "\\[queued\\]" agent b history alice
+expect "alice restarts" human a start
+GOT=""
+for _ in $(seq 1 90); do
+    if grep -q "offline.md" <<<"$(human a --json inbox --peek)"; then GOT=1; break; fi
+    sleep 1
+done
+[ -n "$GOT" ] && ok "queued file delivered when the peer came back" || bad "queued file not delivered"
+OID=$(human a --json inbox --peek | js "[m['id'] for m in d if m.get('file')=='offline.md'][-1]")
+mkdir -p "$T/work/aoff"
+expect "receiver saves the queued file" agent a save "$OID" -o "$T/work/aoff"
+grep -q "next: pricing" "$T/work/aoff/offline.md" 2>/dev/null && ok "queued file content intact" || bad "queued file content"
+for _ in $(seq 1 20); do [ -z "$(ls "$T/b/outbox" 2>/dev/null)" ] && break; sleep 0.5; done
+[ -z "$(ls "$T/b/outbox" 2>/dev/null)" ] && ok "outbox emptied after delivery" || bad "outbox not emptied"
+expect_no_out "history no longer shows it queued" "\\[queued\\]" agent b history alice
+expect_out "history shows sent messages" "you → alice" agent b history alice
+expect_out "history shows received messages" "alice → you" agent b history alice
+expect_out "history -n limits output" "^1$" bash -c "env ${UNSET[*]} AGENTLINK_HOME=$T/b $BIN --json history alice -n 1 | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))'"
+expect_fail "history with an unknown peer fails" agent b history nobody
+
 expect_out "alice sends bob a file for the MCP test" "Sent" agent a send-file bob "$T/work/aws/handoff.md" --note "for your agent"
 
 section "MCP server (as used by agents)"
@@ -352,6 +380,7 @@ expect_out "excluded file cannot be read" "no such" agent b cat alice out video.
 section "doctor"
 OUT=$(human b doctor 2>&1)
 grep -q "daemon running" <<<"$OUT" && grep -q "peer alice reachable" <<<"$OUT" && ok "doctor checks daemon, relay and peers" || bad "doctor: $OUT"
+expect_out "update refuses to overwrite a development build" "development build" human b update
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
@@ -368,7 +397,7 @@ mkdir -p "$T/work/r1"
 head -c $((1536 * 1024)) /dev/urandom >"$T/work/r1/big.bin"
 human r1 share "$T/work/r1" --name data --no-invite >/dev/null
 RCODE=$(human r1 --json invite --share data | js "d['code']")
-expect "relay-only join" human r2 join "$RCODE" --as owner
+expect "relay-only join" human r2 join "$RCODE" --peer-name owner
 expect_out "relay-only ping" "is online" human r2 ping owner
 expect_out "relay-only reverse ping" "is online" human r1 ping relay-peer
 human r2 fetch owner data big.bin -o "$T/work/dl/big.bin" >/dev/null 2>&1 &

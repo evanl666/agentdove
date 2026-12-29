@@ -157,13 +157,13 @@ fn guess_mime(path: &str) -> &'static str {
 pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
     match ctl {
         Ctl::Status => {
-            let addr = node.endpoint.addr();
+            let relay = node.connected_relay();
             let db = node.db();
             Ok(json!({
                 "name": node.name,
                 "id": node.id().to_string(),
-                "relay": addr.relay_urls().next().map(|u| u.to_string()),
-                "online": addr.relay_urls().next().is_some(),
+                "relay": relay.as_ref().map(|u| u.to_string()),
+                "online": relay.is_some(),
                 "shares": db.shares()?.len(),
                 "peers": db.contacts()?.len(),
                 "pending_requests": db.requests("in", true)?.len(),
@@ -349,6 +349,23 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             node.remote_write(&peer, &share, &path, src).await
         }
         Ctl::Send { peer, text, reply_to } => node.send_text(&peer, &text, reply_to).await,
+        Ctl::History { peer, limit } => {
+            let (id, name) = node.resolve_peer(&peer)?;
+            let msgs = node.db().conversation(&id.to_string(), limit.clamp(1, 500))?;
+            let mut v = inbox_json(node, msgs.clone());
+            if let Some(arr) = v.as_array_mut() {
+                for (j, m) in arr.iter_mut().zip(msgs) {
+                    j["direction"] = json!(m.direction);
+                    j["delivered"] = json!(m.delivered);
+                    if m.direction == "out" {
+                        j["from"] = json!("you");
+                        j["to"] = json!(name);
+                        j["trusted"] = json!(true);
+                    }
+                }
+            }
+            Ok(v)
+        }
         Ctl::Wait { from, timeout_secs } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),

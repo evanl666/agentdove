@@ -76,6 +76,10 @@ pub enum Ctl {
         #[serde(default)]
         reply_to: Option<String>,
     },
+    History {
+        peer: String,
+        limit: usize,
+    },
     /// Blocks until a new message arrives (optionally from one peer) or timeout.
     Wait {
         from: Option<String>,

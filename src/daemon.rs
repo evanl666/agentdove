@@ -59,6 +59,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         .secret_key(key)
         .alpns(vec![ALPN.to_vec()]);
     let relays = cfg.relay_urls()?;
+    let relay_count = if relays.is_empty() { iroh::RelayMode::Default.relay_map().len() } else { relays.len() };
     if !relays.is_empty() {
         info!("using custom relays: {relays:?}");
         builder = builder.relay_mode(iroh::RelayMode::custom(relays));
@@ -117,10 +118,11 @@ pub async fn run(paths: Paths) -> Result<()> {
     }
 
     tokio::spawn(node.clone().outbox_loop());
+    tokio::spawn(node.clone().relay_guard(relay_count));
     {
         let ep = endpoint.clone();
         tokio::spawn(async move {
-            if tokio::time::timeout(Duration::from_secs(15), ep.online()).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(60), ep.online()).await.is_err() {
                 warn!("not connected to a relay yet; peers outside your network may not reach you");
             } else {
                 info!("online via relay");

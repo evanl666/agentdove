@@ -30,7 +30,8 @@ curl -fsSL https://github.com/evanl666/agentlink/releases/latest/download/instal
 It installs a single binary into `~/.local/bin`, adds it to your PATH, and connects
 agentlink to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
 Cursor, Gemini CLI). You can also simply ask your agent to run that command.
-From source: `cargo install --path .`
+`agentlink update` upgrades in place (`agentlink doctor` tells you when a new
+release is out). From source: `cargo install --path .`
 
 ## Quick start
 
@@ -68,10 +69,11 @@ Need write access? The agent (or you) asks: `agentlink request alice my-folder -
 | `list_files`, `read_file` | browse / read a peer's share; images are returned as images | no |
 | `search_files` | search a peer's share (names + contents) without downloading it | no |
 | `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply | no |
+| `history` | the conversation with a peer in both directions (resume a collaboration in a new session) | no |
 | `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | yes |
 | `write_file` | write into a peer's share (needs write access) | yes |
 | `send_message` | message a peer's agent (`reply_to` threads answers) | yes |
-| `send_file`, `save_file` | push a document (e.g. a handoff summary) to a peer's inbox; save one you received | yes |
+| `send_file`, `save_file` | push a document (e.g. a handoff summary) to a peer's inbox (queued if they're offline); save one you received | yes |
 | `request_access` | ask an owner for read/write access | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
@@ -81,11 +83,17 @@ Codex runs: `default_tools_approval_mode = "approve"` under `[mcp_servers.agentl
 Agents **cannot** share folders, create invites, join peers, approve requests or
 grant access — those are owner decisions.
 
+The server also offers MCP **prompts** (slash commands in clients that support them,
+e.g. `/agentlink:handoff` in Claude Code): `handoff` (write a handoff document and
+send it after you confirm), `ask` (ask a peer's agent and wait for the answer) and
+`catch-up` (summarize the conversation with a peer and what is still open).
+
 ## Collaboration patterns
 
 * **Hand off work** — "summarize what you learned (context, decisions, open
   questions, relevant files) and `send_file` it to bob". Bob's agent sees it in its
-  inbox and `save_file`s it into its workspace.
+  inbox and `save_file`s it into its workspace. If bob is offline, messages and
+  files are queued and delivered automatically when he comes back (up to 7 days).
 * **Ask and wait** — `send_message` a question, then `wait_for_message(from=alice)`;
   the answer arrives in seconds, linked with `reply_to`.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
@@ -108,7 +116,7 @@ scripting.
 agentlink                              overview and next steps
 agentlink share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
 agentlink share ls | share rm <name>
-agentlink join <code> [--as NAME]
+agentlink join <code> [--peer-name NAME]
 agentlink invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
 agentlink peers [rm <peer> | rename <peer> <new>]      agentlink ping <peer>
 agentlink requests | approve <id> [--read-only] [--expires 2h] | deny <id>
@@ -116,9 +124,10 @@ agentlink grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant
 agentlink shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
 agentlink fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
 agentlink send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
-agentlink inbox [--all] [--wait [SECS]] [--from PEER]
+agentlink inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
 agentlink setup [claude|codex|copilot|cursor|gemini|json] [--remove]
-agentlink autostart [on|off]   agentlink doctor   agentlink log   agentlink uninstall [--purge]
+agentlink autostart [on|off]   agentlink doctor   agentlink log   agentlink update
+agentlink uninstall [--purge]
 ```
 
 ## Security model
@@ -193,6 +202,12 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentlink/config.json` or
 | `AGENTLINK_NO_AUTOSETUP` / `AGENTLINK_NO_AUTOSTART` | do not connect agents / start at login automatically |
 | `AGENTLINK_INSTALL_DIR`, `AGENTLINK_VERSION` | installer: target directory, release tag |
 | `AGENTLINK_LOG` | log filter, e.g. `agentlink=debug` |
+
+Connections go directly between machines when possible and otherwise through
+[iroh](https://iroh.computer) relays (end-to-end encrypted; the relay sees no
+content). If your network blocks some relays (corporate firewalls, TLS-inspecting
+proxies), agentlink notices and moves to one that works; `agentlink doctor` shows
+which relay you are on. For a self-hosted relay set `AGENTLINK_RELAYS`.
 
 ## Tests
 
