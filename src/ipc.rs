@@ -255,6 +255,11 @@ pub async fn wait_stopped(paths: &Paths, timeout: Duration) -> bool {
     false
 }
 
+/// Comparable form of a version like "0.2.0" (pre-release suffixes ignored).
+pub fn version_key(v: &str) -> Vec<u64> {
+    v.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect()
+}
+
 pub fn build_id() -> u64 {
     env!("AGENTLINK_BUILD_ID").parse().unwrap_or(0)
 }
@@ -263,15 +268,16 @@ pub fn build_id() -> u64 {
 /// replaces a running daemon that is older than this binary (after upgrades).
 pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
     if daemon_running(paths).await {
-        let running = call(paths, &Ctl::Status)
-            .await
-            .ok()
-            .and_then(|v| v["build"].as_u64())
-            .unwrap_or(0);
-        if running >= build_id() {
+        let status = call(paths, &Ctl::Status).await.unwrap_or_default();
+        // Release version first, then build time (for builds of one version).
+        let running = (
+            version_key(status["version"].as_str().unwrap_or("0")),
+            status["build"].as_u64().unwrap_or(0),
+        );
+        if running >= (version_key(env!("CARGO_PKG_VERSION")), build_id()) {
             return Ok(());
         }
-        tracing::info!("restarting agentlink daemon after an upgrade");
+        tracing::debug!("restarting agentlink daemon after an upgrade");
         let _ = call(paths, &Ctl::Shutdown).await;
         if !wait_stopped(paths, Duration::from_secs(15)).await {
             bail!("could not restart the old agentlink daemon; run `agentlink stop` and retry");

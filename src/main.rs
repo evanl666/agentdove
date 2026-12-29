@@ -1335,10 +1335,11 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
         }
     }
     if !found {
-        lines.push("No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI).".into());
-        if let Ok(snippet) = setup::json_snippet(paths) {
-            lines.push(format!("For another MCP client, add:\n{snippet}"));
-        }
+        lines.push(
+            "- No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI); \
+             for another MCP client, `agentlink setup json` prints its config."
+                .into(),
+        );
     }
     if let Ok(mut cfg) = config::load_config(paths) {
         cfg.agents_connected = true;
@@ -1727,8 +1728,7 @@ fn latest_release() -> Option<String> {
 }
 
 fn newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> { v.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect() };
-    parse(latest) > parse(current)
+    ipc::version_key(latest) > ipc::version_key(current)
 }
 
 async fn update(paths: &Paths) -> Result<()> {
@@ -1746,22 +1746,46 @@ async fn update(paths: &Paths) -> Result<()> {
         None => println!("Could not check the latest version; reinstalling the latest release..."),
     }
     let dir = exe.parent().context("locating the install directory")?;
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("curl -fsSL {} | sh", setup::shell_quote(&install_url())))
+    let url = install_url();
+    let script = std::process::Command::new("curl")
+        .args(["-fsSL", "-m", "120", &url])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("downloading the installer (is curl installed?)")?;
+    if !script.status.success() || script.stdout.is_empty() {
+        bail!("could not download the installer from {url}");
+    }
+    let mut child = std::process::Command::new("sh")
+        .arg("-s")
         .env("AGENTLINK_INSTALL_DIR", dir)
         .env("AGENTLINK_NO_AUTOSETUP", "1")
         .env("AGENTLINK_NO_MODIFY_PATH", "1")
-        .status()
-        .context("running the installer (is curl installed?)")?;
-    if !status.success() {
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .context("running the installer")?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().context("installer stdin")?;
+        stdin.write_all(&script.stdout)?;
+    }
+    let out = child.wait_with_output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        print!("{text}");
         bail!("update failed");
+    }
+    // The installer's first-run hints do not apply here; show the result only.
+    for line in text.lines().filter(|l| l.starts_with("✓ Installed")) {
+        println!("{line}");
     }
     // The new binary replaces the running (older) daemon on first contact.
     let _ = std::process::Command::new(&exe)
         .arg("status")
         .env("AGENTLINK_HOME", &paths.home)
         .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
     println!("✓ Updated. Restart open agent sessions to use the new version.");
     Ok(())
