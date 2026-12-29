@@ -208,20 +208,40 @@ impl Store {
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        let store = Self { conn };
+        store.housekeeping()?;
+        Ok(store)
+    }
+
+    /// Drops old read messages, received files nobody saved (their data is
+    /// then removed by the daemon) and settled requests. Run at start and
+    /// hourly.
+    pub fn housekeeping(&self) -> Result<()> {
+        let conn = &self.conn;
         conn.execute(
             "DELETE FROM audit WHERE seq <= (SELECT MAX(seq) FROM audit) - 100000",
             [],
         )?;
-        // Housekeeping: old read messages and settled requests.
         conn.execute(
-            "DELETE FROM messages WHERE read=1 AND delivered=1 AND created_at < ?1",
+            "DELETE FROM messages WHERE delivered=1 AND created_at < ?1
+             AND (read=1 OR (direction='in' AND kind='file'))",
             [now() - KEEP_READ_SECS],
         )?;
         conn.execute(
             "DELETE FROM requests WHERE status != 'pending' AND created_at < ?1",
             [now() - 90 * 86400],
         )?;
-        Ok(Self { conn })
+        Ok(())
+    }
+
+    /// Whether a received file message with this id exists from the peer
+    /// whose id starts with `peer_prefix` (the inbox folder name).
+    pub fn has_incoming_file(&self, peer_prefix: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE direction='in' AND kind='file' AND id=?2 AND substr(peer,1,16)=?1)",
+            [peer_prefix, id],
+            |r| r.get(0),
+        )?)
     }
 
     // ---- contacts ----
@@ -589,7 +609,7 @@ impl Store {
     /// Cancels an outstanding invite by id prefix. Returns how many matched.
     pub fn remove_invite(&self, id: &str) -> Result<usize> {
         if id.len() < 4 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
-            anyhow::bail!("invalid invite id {id:?} (see `agentdove invite ls`)");
+            anyhow::bail!("invalid invite id {id:?} (see `{} invite ls`)", crate::setup::cli());
         }
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM invites WHERE token_hash LIKE ?1 || '%'",
@@ -973,7 +993,9 @@ impl Store {
 
     pub fn mark_delivered(&self, peer: &str, id: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET delivered=1 WHERE direction='out' AND peer=?1 AND id=?2",
+            // Delivered after all (e.g. a cancel came too late): not failed.
+            "UPDATE messages SET delivered=1, data=json_remove(coalesce(data,'{}'),'$.failed')
+             WHERE direction='out' AND peer=?1 AND id=?2",
             [peer, id],
         )?;
         Ok(())

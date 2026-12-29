@@ -88,7 +88,7 @@ add_to_path() {
             ;;
         */fish)
             rc="$HOME/.config/fish/config.fish"
-            line="fish_add_path $dir"
+            line="fish_add_path \"$dir\""
             ;;
         *) rc="$HOME/.profile" ;;
     esac

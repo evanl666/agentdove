@@ -129,6 +129,29 @@ impl Dir {
         Ok(Some((kind, st.st_size as u64, st.st_mtime as i64)))
     }
 
+    /// Like [`Dir::stat`], plus the nanoseconds of the mtime (downloads get
+    /// whole-second mtimes, so non-zero nanoseconds mean an edit here).
+    pub fn stat_ns(&self, name: &str) -> io::Result<Option<(Kind, u64, i64, i64)>> {
+        let c = name_c(name)?;
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid dirfd, C string and out pointer.
+        let rc = unsafe {
+            libc::fstatat(self.fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(e) };
+        }
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Kind::File,
+            libc::S_IFDIR => Kind::Dir,
+            libc::S_IFLNK => Kind::Symlink,
+            _ => Kind::Other,
+        };
+        Ok(Some((kind, st.st_size as u64, st.st_mtime as i64, st.st_mtime_nsec as i64)))
+    }
+
     /// Permission bits of a regular file (None if missing or not a regular file).
     pub fn file_mode(&self, name: &str) -> io::Result<Option<u32>> {
         let c = name_c(name)?;

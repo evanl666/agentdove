@@ -303,7 +303,7 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
         tracing::debug!("restarting agentdove daemon after an upgrade");
         let _ = call(paths, &Ctl::Shutdown).await;
         if !wait_stopped(paths, Duration::from_secs(15)).await {
-            bail!("could not restart the old agentdove daemon; run `agentdove stop` and retry");
+            bail!("could not restart the old agentdove daemon; run `{} stop` and retry", crate::setup::cli());
         }
     }
     paths.ensure()?;

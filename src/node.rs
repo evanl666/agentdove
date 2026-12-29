@@ -247,6 +247,14 @@ pub enum WriteSource {
     File(std::fs::File),
 }
 
+/// What happened to one file of a fetch.
+pub enum Fetched {
+    Bytes(u64),
+    Unchanged,
+    /// Not downloaded: the local copy was kept (why).
+    Kept(String),
+}
+
 /// Where a download goes: `rel` below `root`. Only `root` itself may be a
 /// symlink (when `follow_root`); everything below is opened with O_NOFOLLOW.
 pub struct FetchTarget {
@@ -287,6 +295,9 @@ pub struct Node {
     fetching: Mutex<HashSet<PathBuf>>,
     /// When we last told the owner a peer's file did not fit (per peer).
     capacity_notices: Mutex<HashMap<String, i64>>,
+    /// Queued messages the outbox is delivering now ("peer/id"), so a
+    /// sender withdrawing one can stop the upload.
+    delivering: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -319,6 +330,7 @@ impl Node {
             receiving: Default::default(),
             fetching: Default::default(),
             capacity_notices: Default::default(),
+            delivering: Default::default(),
         }
     }
 
@@ -842,14 +854,15 @@ impl Node {
             let text = format!(
                 "\"{peer_name}\" (key {}…) is asking for {} access to your shared folder \"{}\":\n{}\n\n\
                  Their reason (written by them, may be misleading):\n{}\n\n\
-                 You can also decide later in a terminal:\n  agentdove approve {}\n  agentdove deny {}",
+                 You can also decide later in a terminal:\n  {cli} approve {}\n  {cli} deny {}",
                 short_id(&req.peer),
                 req.mode.as_str().to_uppercase(),
                 req.share,
                 share_path,
                 req.reason,
                 req.id,
-                req.id
+                req.id,
+                cli = crate::setup::cli()
             );
             let buttons: &'static [&'static str] = match req.mode {
                 Mode::Write => &["Deny", "Allow read only", "Allow write"],
@@ -1650,19 +1663,26 @@ impl Node {
                     .fetch_file(id, &name, share, &e.path, e, &leaf, fname, overwrite, sync, max_total - bytes)
                     .await
                 {
-                    Ok(Some(n)) => {
+                    Ok(Fetched::Bytes(n)) => {
                         files += 1;
                         bytes += n;
                     }
-                    Ok(None) => unchanged += 1,
+                    Ok(Fetched::Unchanged) => unchanged += 1,
+                    Ok(Fetched::Kept(why)) => skipped.push(format!("{sub}: {why}")),
                     Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
                 }
             }
             // A sync keeps local files the peer no longer has, but says so.
             let not_on_peer: Vec<String> = match (sync, dest_real.as_deref()) {
                 (true, Some(d)) if !truncated => {
-                    let remote: HashSet<String> = rels.iter().cloned().collect();
-                    local_files(d, 20_000).into_iter().filter(|f| !remote.contains(f)).collect()
+                    // Compare names the way this disk does (case, Unicode form).
+                    let key = |p: &str| p.split('/').map(|c| local_name_key(d, c)).collect::<Vec<_>>().join("/");
+                    let remote: HashSet<String> = rels
+                        .iter()
+                        .filter_map(|r| crate::sandbox::normalize_rel(r).ok())
+                        .map(|c| key(&c.join("/")))
+                        .collect();
+                    local_files(d, 20_000).into_iter().filter(|f| !remote.contains(&key(f))).collect()
                 }
                 _ => Vec::new(),
             };
@@ -1677,12 +1697,17 @@ impl Node {
             }
             let remote_name = entry.path.rsplit('/').next().unwrap_or("download").to_string();
             let (leaf, fname, shown) = file_target(&root, target, &remote_name)?;
-            let n = self
+            let (files, unchanged, bytes, skipped) = match self
                 .fetch_file(id, &name, share, &entry.path, &entry, &leaf, &fname, overwrite, sync, max_total)
-                .await?;
+                .await?
+            {
+                Fetched::Bytes(n) => (1u64, 0u64, n, vec![]),
+                Fetched::Unchanged => (0, 1, 0, vec![]),
+                Fetched::Kept(why) => (0, 0, 0, vec![format!("{fname}: {why}")]),
+            };
             Ok(json!({"peer": name, "share": share, "path": path, "dest": shown,
-                      "files": u64::from(n.is_some()), "unchanged": u64::from(n.is_none()),
-                      "bytes": n.unwrap_or(0), "truncated_listing": false, "skipped": [], "not_on_peer": []}))
+                      "files": files, "unchanged": unchanged, "bytes": bytes,
+                      "truncated_listing": false, "skipped": skipped, "not_on_peer": []}))
         }
     }
 
@@ -1699,12 +1724,18 @@ impl Node {
         overwrite: bool,
         sync: bool,
         max: u64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Fetched> {
         // One download per local file: two would append to the same partial.
         let dir_real = leaf.real_path().unwrap_or_default();
         let key = dir_real.join(local_name_key(&dir_real, fname));
-        if !self.fetching.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
-            bail!("a download to this file is already in progress (wait for it, or stop the daemon to cancel it)");
+        let mut tries = 0;
+        while !self.fetching.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone()) {
+            // A download interrupted a moment ago may still be letting go.
+            tries += 1;
+            if tries > 20 {
+                bail!("a download to this file is already in progress (wait for it to finish, or interrupt it)");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         struct Done<'a>(&'a Node, PathBuf);
         impl Drop for Done<'_> {
@@ -1720,25 +1751,30 @@ impl Node {
         // it was edited here (or never downloaded) and is kept.
         let replace = overwrite;
         let overwrite = overwrite || sync;
-        match leaf.stat(fname)? {
-            Some((Kind::File, size, mtime)) if sync && size == entry.size && mtime == entry.mtime => {
+        // Downloads get whole-second mtimes: non-zero nanoseconds mean the
+        // file was written here since.
+        let pre = leaf.stat_ns(fname)?;
+        match pre {
+            Some((Kind::File, size, mtime, 0)) if sync && size == entry.size && mtime == entry.mtime => {
                 let _ = self.db().record_download(&record_key, size, mtime);
-                return Ok(None);
+                return Ok(Fetched::Unchanged);
             }
-            Some((Kind::File, size, mtime))
-                if sync && !replace && self.db().download_record(&record_key)? != Some((size, mtime)) =>
+            Some((Kind::File, size, mtime, ns))
+                if sync && !replace && !(ns == 0 && self.db().download_record(&record_key)? == Some((size, mtime))) =>
             {
                 if self.db().download_record(&record_key)?.is_some() {
-                    bail!("changed here since it was downloaded; kept your version (pass overwrite to replace it)")
+                    return Ok(Fetched::Kept("changed here since it was downloaded; kept your version (use overwrite to replace it)".into()));
                 }
                 // Older versions kept no record, so a copy they downloaded
                 // cannot be told from a file of the user's: keep it.
-                bail!("exists here and agentdove has no record of downloading this copy; kept it (pass overwrite to replace it)")
+                return Ok(Fetched::Kept(
+                    "exists here and agentdove has no record of downloading this copy; kept it (use overwrite to replace it)".into(),
+                ));
             }
-            Some((Kind::File, _, _)) if !overwrite => {
+            Some((Kind::File, ..)) if !overwrite => {
                 bail!("already exists (pass overwrite to replace it)")
             }
-            Some((Kind::File, _, _)) | None => {}
+            Some((Kind::File, ..)) | None => {}
             Some(_) => bail!("destination exists and is not a regular file"),
         }
         // `<name>.agentdove-partial` (resumable across versions), or a short
@@ -1863,12 +1899,21 @@ impl Node {
                 Some((Kind::File, _)) | None => {}
                 Some(_) => bail!("destination exists and is not a regular file"),
             }
-            leaf.rename(&partial, fname)?;
+            // Edited here while we were downloading: keep the edit.
+            if sync && !replace && leaf.stat_ns(fname)? != pre {
+                let _ = leaf.remove(&partial);
+                let _ = leaf.remove(&marker);
+                return Ok(Fetched::Kept("changed here during the download; kept your version (use overwrite to replace it)".into()));
+            }
+            if let Err(e) = leaf.rename(&partial, fname) {
+                // Kept: fetching again finishes at once (once the file can be replaced).
+                bail!("could not replace {fname}: {e} (is it locked?)");
+            }
             let _ = leaf.remove(&marker);
             if let Ok(Some((Kind::File, size, mtime))) = leaf.stat(fname) {
                 let _ = self.db().record_download(&record_key, size, mtime);
             }
-            return Ok(Some(size));
+            return Ok(Fetched::Bytes(size));
         }
         bail!("file kept changing on {name} while downloading")
     }
@@ -2180,7 +2225,25 @@ impl Node {
                 self.db().add_message(&row(false, len))?;
                 self.outbox_kick.notify_one();
                 if behind {
-                    match self.wait_delivered(&id.to_string(), &msg_id).await {
+                    // Interrupted while waiting (Ctrl-C): withdraw the queued file.
+                    struct Withdraw<'a>(&'a Node, String, String, bool);
+                    impl Drop for Withdraw<'_> {
+                        fn drop(&mut self) {
+                            if !self.3 && self.0.db().is_pending_out(&self.1, &self.2).unwrap_or(false) {
+                                let _ = self.0.db().mark_failed(&self.1, &self.2, "cancelled by the sender");
+                                // Stop the upload if the outbox already started it.
+                                let key = format!("{}/{}", self.1, self.2);
+                                if let Some(stop) = self.0.delivering.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+                                    stop.notify_one();
+                                }
+                                let _ = std::fs::remove_dir_all(self.0.outbox_dir(&self.2));
+                            }
+                        }
+                    }
+                    let mut withdraw = Withdraw(self, id.to_string(), msg_id.clone(), false);
+                    let waited = self.wait_delivered(&id.to_string(), &msg_id).await;
+                    withdraw.3 = true;
+                    match waited {
                         Some(Ok(())) => {
                             return Ok(json!({"status": "delivered", "to": peer_name, "id": msg_id, "file": comps[0], "bytes": len}))
                         }
@@ -2315,7 +2378,10 @@ impl Node {
         }
         drop(out);
         drop(src);
-        leaf.rename(&tmp, &name)?;
+        if let Err(e) = leaf.rename(&tmp, &name) {
+            let _ = leaf.remove(&tmp);
+            bail!("could not replace {shown}: {e} (is it locked?)");
+        }
         self.db().mark_read(&m.peer, &m.id)?;
         // Saving moves the file out of the inbox, which frees the sender's quota.
         self.db().mark_saved(&m.peer, &m.id, &shown)?;
@@ -2558,6 +2624,7 @@ impl Node {
         // task so a slow upload to one peer never delays messages to another,
         // while messages to the same peer stay in order.
         let busy: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let mut last_housekeeping = std::time::Instant::now();
         loop {
             tokio::select! {
                 _ = self.outbox_kick.notified() => {}
@@ -2572,6 +2639,12 @@ impl Node {
                 }
             };
             self.gc_outbox(&pending);
+            if last_housekeeping.elapsed() > Duration::from_secs(3600) {
+                last_housekeeping = std::time::Instant::now();
+                if let Err(e) = self.db().housekeeping() {
+                    warn!("housekeeping: {e:#}");
+                }
+            }
             self.gc_received();
             let mut queues: Vec<(String, Vec<MessageRow>)> = Vec::new();
             for m in pending {
@@ -2629,7 +2702,17 @@ impl Node {
             }
             // Files may take a while to upload; text messages are small.
             let limit = if m.kind == "file" { Duration::from_secs(3600) } else { Duration::from_secs(30) };
-            match tokio::time::timeout(limit, self.deliver(&m)).await {
+            let key = format!("{}/{}", m.peer, m.id);
+            let stop = Arc::new(tokio::sync::Notify::new());
+            self.delivering.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), stop.clone());
+            let result = tokio::select! {
+                r = tokio::time::timeout(limit, self.deliver(&m)) => Some(r),
+                _ = stop.notified() => None,
+            };
+            self.delivering.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+            // Withdrawn by the sender while uploading (already marked).
+            let Some(result) = result else { continue };
+            match result {
                 Ok(Ok(())) => {
                     let _ = self.db().mark_delivered(&m.peer, &m.id);
                     self.drop_outbox(&m);
@@ -2671,7 +2754,8 @@ impl Node {
             let mut empty = true;
             for m in msgs.flatten() {
                 let id = m.file_name().to_string_lossy().into_owned();
-                let known = self.db().incoming_message(&id).ok().flatten().is_some_and(|row| row.kind == "file");
+                let prefix = p.file_name().to_string_lossy().into_owned();
+                let known = self.db().has_incoming_file(&prefix, &id).unwrap_or(true);
                 // An upload in progress only touches `.incoming`, not its folder,
                 // so the newer of the two says whether it is still alive.
                 let age = |p: &Path| {

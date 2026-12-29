@@ -133,7 +133,7 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output> {
 pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
     let probe = systemctl(&["show-environment"]);
     if !matches!(&probe, Ok(o) if o.status.success()) {
-        bail!("no systemd user session here; run `agentdove start` from your shell profile instead");
+        bail!("no systemd user session here; run `{} start` from your shell profile instead", crate::setup::cli());
     }
     let path = unit_path(paths)?;
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));

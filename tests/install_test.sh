@@ -88,6 +88,19 @@ if command -v claude >/dev/null; then
     PR claude mcp remove agentdove -s local >/dev/null 2>&1
     PR agentdove setup --remove claude >/dev/null 2>&1
 fi
+if command -v codex >/dev/null; then
+    PR agentdove setup codex >/dev/null 2>&1
+    python3 - "$P/.codex/config.toml" <<'EOF2'
+import sys; p = sys.argv[1]; s = open(p).read()
+open(p, "w").write(s.replace("[mcp_servers.agentdove]\n", "[mcp_servers.agentdove]\ndefault_tools_approval_mode = \"approve\"\n", 1))
+EOF2
+    OUT=$(PR agentdove setup codex 2>&1)
+    grep -q "already connected" <<<"$OUT" && grep -q approve "$P/.codex/config.toml" && ok "re-running setup keeps settings added to the registration" || bad "setup dropped user settings: $OUT"
+    PR agentdove setup --remove codex >/dev/null 2>&1
+    PR codex mcp add agentdove -- npx -y agentdove mcp >/dev/null 2>&1
+    grep -q "Codex can use agentdove" <<<"$(PR agentdove doctor 2>&1)" && ok "an npx registration counts as connected" || bad "npx registration flagged"
+    PR codex mcp remove agentdove >/dev/null 2>&1
+fi
 AGENTS=()
 for a in "claude:Claude Code" "codex:Codex" "copilot:GitHub Copilot CLI"; do
     bin=${a%%:*}; command -v "$bin" >/dev/null || continue
@@ -100,12 +113,29 @@ for a in "claude:Claude Code" "codex:Codex" "copilot:GitHub Copilot CLI"; do
     esac
 done
 if [ ${#AGENTS[@]} -gt 0 ]; then
+    OUT=$(PR agentdove setup --dry-run 2>&1)
+    [ "$(grep -c "uses its agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "setup --dry-run knows about the plugins" || bad "dry run with plugins: $OUT"
     OUT=$(PR agentdove setup 2>&1); RC=$?
     ALL=1; for n in "${AGENTS[@]}"; do grep -q "✓ $n can use agentdove through its agentdove plugin" <<<"$OUT" || ALL=""; done
     [ $RC = 0 ] && [ -n "$ALL" ] && ! grep -q "Connected" <<<"$OUT" && ok "setup leaves agents with the plugin alone" || bad "setup with plugins: $OUT"
     ! command -v claude >/dev/null || grep -q "No MCP server" <<<"$(PR claude mcp get agentdove 2>&1)" && ok "no duplicate agentdove next to the plugin" || bad "duplicate registration next to the plugin"
     OUT=$(PR agentdove doctor 2>&1)
     [ "$(grep -c "through its agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "doctor recognizes plugin installs" || bad "doctor with plugins: $OUT"
+    if command -v claude >/dev/null; then
+        # Another AGENTDOVE_HOME's registration is not ours to remove.
+        PR env AGENTDOVE_HOME="$P/custom" agentdove setup claude >/dev/null 2>&1
+        PR agentdove setup claude >/dev/null 2>&1
+        grep -q "$P/custom" <<<"$(PR claude mcp get agentdove 2>&1)" && ok "setup leaves another home's registration alone" || bad "another home's registration removed"
+        PR env AGENTDOVE_HOME="$P/custom" agentdove setup --remove claude >/dev/null 2>&1
+        # Without Node.js the plugin cannot start: connect directly instead.
+        if [ "$(head -c 2 "$(command -v claude)")" != "#!" ]; then
+            NONODE="$T/nonode"; mkdir -p "$NONODE"; ln -sf "$(command -v claude)" "$NONODE/claude"
+            OUT=$(PR env PATH="$P/.local/bin:$NONODE:/usr/bin:/bin" agentdove setup claude 2>&1)
+            grep -q "Connected Claude Code" <<<"$OUT" && ok "no Node.js: connects directly instead of relying on the plugin" || bad "no-node setup: $OUT"
+            grep -q "needs Node.js" <<<"$(PR env PATH="$P/.local/bin:$NONODE:/usr/bin:/bin" agentdove doctor 2>&1)" && ok "doctor explains the plugin needs Node.js" || bad "doctor without node"
+            PR agentdove setup claude >/dev/null 2>&1
+        fi
+    fi
     OUT=$(PR agentdove uninstall 2>&1)
     [ "$(grep -c "still has the agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "uninstall explains how to remove the plugins" || bad "uninstall with plugins: $OUT"
 fi

@@ -573,6 +573,98 @@ env "${UNSET[@]}" HOME="$SH" AGENTDOVE_HOME="$T/a" PATH=/usr/bin:/bin "$NPX/agen
 grep -q "agentdove 0.0.1" <<<"$("$SH/.local/bin/agentdove" --version 2>&1)" && bad "stale copy not updated" || ok "npx run of a newer release updates the stable copy"
 expect_out "hints show how to run agentdove when it is not on the PATH" "npx -y agentdove" env "${UNSET[@]}" HOME="$SH" AGENTDOVE_HOME="$T/a" PATH=/usr/bin:/bin "$NPX/agentdove"
 
+section "bug bash round 3 regressions"
+mkdir -p "$T/work/exall" && echo private >"$T/work/exall/p.txt"
+human a share "$T/work/exall" --name exall --exclude '**/' --no-invite >/dev/null && human a grant bob exall >/dev/null
+expect_out "--exclude '**/' hides the whole share" "no such share or file" agent b cat alice exall p.txt
+# a local edit made while a sync download runs is kept
+python3 -c "open('$T/work/out/sparse.bin','wb').truncate(1200*1024*1024)"
+mkdir -p "$T/work/r3"; agent b fetch alice out sparse.bin -o "$T/work/r3/sparse.bin" >/dev/null 2>&1
+sleep 1.1; touch "$T/work/out/sparse.bin"
+agent b fetch alice out sparse.bin -o "$T/work/r3/sparse.bin" --sync >"$T/r3sync.log" 2>&1 &
+SYNC=$!; sleep 1.5; echo MINE >>"$T/work/r3/sparse.bin"; wait "$SYNC"; RC=$?
+[ "$RC" = 2 ] && [ "$(tail -c 5 "$T/work/r3/sparse.bin")" = "MINE" ] && ok "an edit made during a sync download is kept (exit 2)" || bad "edit during sync (rc $RC): $(cat "$T/r3sync.log")"
+# a retry right after Ctrl-C resumes instead of saying "in progress"
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/b" "$BIN" fetch alice out sparse.bin -o "$T/work/r3/again.bin" >/dev/null 2>&1 &
+KP=$!; sleep 1; kill "$KP"; wait "$KP" 2>/dev/null
+expect_out "a retry right after an interrupted fetch resumes it" "Downloaded 1 file" agent b fetch alice out sparse.bin -o "$T/work/r3/again.bin"
+rm -f "$T/work/out/sparse.bin" "$T/work/r3/sparse.bin" "$T/work/r3/again.bin"
+# single-file sync reports a kept file like a folder sync
+echo s1 >"$T/work/out/one.txt"; agent b fetch alice out one.txt -o "$T/work/r3/one.txt" >/dev/null
+sleep 1.1; echo local >>"$T/work/r3/one.txt"; sleep 1.1; echo s2 >>"$T/work/out/one.txt"
+OUT=$(agent b fetch alice out one.txt -o "$T/work/r3/one.txt" --sync 2>&1); RC=$?
+[ "$RC" = 2 ] && grep -q "skipped: one.txt" <<<"$OUT" && ok "single-file sync keeps a local edit (exit 2)" || bad "single-file sync (rc $RC): $OUT"
+expect "fetch -o dir/ puts the file into that folder" agent b fetch alice out one.txt -o "$T/work/r3/newdir/"
+[ -f "$T/work/r3/newdir/one.txt" ] && ok "dir/ was created as a folder" || bad "dir/ became a file"
+if [ "$(uname)" = Darwin ]; then
+    # Case-insensitive disk: a case-only rename on the peer is the same file here.
+    mkdir -p "$T/work/out/cr" && echo a >"$T/work/out/cr/Foo.txt"
+    agent b fetch alice out cr -o "$T/work/r3/cr" --sync >/dev/null
+    mv "$T/work/out/cr/Foo.txt" "$T/work/out/cr/tmp" && mv "$T/work/out/cr/tmp" "$T/work/out/cr/FOO.txt"
+    expect_no_out "a case-only rename is not 'no longer on the peer'" "no longer exist" agent b fetch alice out cr -o "$T/work/r3/cr" --sync
+fi
+# a send-file interrupted while it waits behind a queued message is withdrawn
+human a stop >/dev/null
+agent b send alice "queued first" >/dev/null
+head -c 1000000 /dev/urandom >"$T/work/withdraw.bin"
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/b" "$BIN" send-file alice "$T/work/withdraw.bin" >/dev/null 2>&1 &
+KP=$!; sleep 2; kill "$KP"; wait "$KP" 2>/dev/null
+human a start >/dev/null; wait_online a
+for _ in $(seq 1 40); do grep -q "queued first" <<<"$(agent a inbox --peek --from bob)" && break; sleep 1; done
+sleep 3
+! grep -q withdraw.bin <<<"$(agent a inbox --peek --all --from bob)" && grep -q "cancelled by the sender" <<<"$(agent b history alice)" \
+    && ok "an interrupted queued send-file is withdrawn" || bad "interrupted send-file was delivered"
+drain a
+if [ "$(uname)" = Darwin ]; then
+    echo hi >"$T/work/save-locked.txt"; agent a send-file bob "$T/work/save-locked.txt" >/dev/null
+    SID=$(agent b --json inbox --from alice | js "[m['id'] for m in d if m['kind']=='file'][-1]")
+    echo mine >"$T/work/r3/save-locked.txt" && chflags uchg "$T/work/r3/save-locked.txt"
+    expect_out "save onto a locked file explains" "is it locked" agent b save "$SID" -o "$T/work/r3/save-locked.txt" --overwrite
+    ! grep -q agentdove-tmp <<<"$(ls -A "$T/work/r3")" && ok "a refused save leaves no temp file" || bad "save left a temp file"
+    chflags nouchg "$T/work/r3/save-locked.txt"
+fi
+# unsaved received files expire 30 days after arrival, even unread
+echo old >"$T/work/old.txt"; agent a send-file bob "$T/work/old.txt" >/dev/null
+OID=$(agent b --json inbox --peek --from alice | js "[m['id'] for m in d if m['kind']=='file'][-1]")
+python3 -c "import sqlite3,time;c=sqlite3.connect('$T/b/state.db');c.execute('update messages set created_at=? where id=?',(int(time.time())-40*86400,'$OID'));c.commit()"
+human b stop >/dev/null; human b start >/dev/null; wait_online b
+[ "$(sq "$T/b/state.db" "select count(*) from messages where id='$OID'")" = 0 ] && ok "unsaved files expire after 30 days" || bad "expired file still listed"
+# MCP: small text windows, and cancelling a tool call stops the download
+printf '日本語テキスト' >"$T/work/out/jp.txt"
+python3 -c "open('$T/work/out/cancel.bin','wb').truncate(1500*1024*1024)"
+mkdir -p "$T/work/mcpproj"
+cat >"$T/mcp3.py" <<'EOF2'
+import json, os, subprocess, sys, time
+proj, home, bin_ = sys.argv[1:4]
+env = dict(os.environ); env["AGENTDOVE_HOME"] = home
+p = subprocess.Popen([bin_, "mcp"], cwd=proj, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+def send(m): p.stdin.write((json.dumps(m) + "\n").encode()); p.stdin.flush()
+def wait_id(i):
+    while True:
+        m = json.loads(p.stdout.readline())
+        if m.get("id") == i: return m
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}}); wait_id(1)
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"peer": "alice", "share": "out", "path": "jp.txt", "offset": 1, "max_bytes": 4}}})
+t = wait_id(2)["result"]["content"][0]["text"]
+print(("PASS" if "binary" not in t.lower() and "本" in t else "FAIL") + "  mcp: small window of UTF-8 text is text")
+part = os.path.join(proj, "agentdove-downloads/alice/out/cancel.bin.agentdove-partial")
+send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fetch_file", "arguments": {"peer": "alice", "share": "out", "path": "cancel.bin"}}})
+time.sleep(1.0)
+send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3, "reason": "test"}})
+time.sleep(1.0); a = os.path.getsize(part) if os.path.exists(part) else -1
+time.sleep(1.5); b = os.path.getsize(part) if os.path.exists(part) else -1
+print(("PASS" if a == b and a < 1500 * 1024 * 1024 else "FAIL") + f"  mcp: a cancelled fetch_file stops ({a} -> {b})")
+p.kill()
+EOF2
+OUT=$(env "${UNSET[@]}" python3 "$T/mcp3.py" "$T/work/mcpproj" "$T/b" "$BIN" 2>&1)
+echo "$OUT" | sed 's/^/      /'
+if grep -q PASS <<<"$OUT" && ! grep -q FAIL <<<"$OUT"; then ok "mcp small windows and cancellation"; else bad "mcp round 3"; fi
+rm -f "$T/work/out/cancel.bin"; rm -rf "$T/work/mcpproj"
+# AGENTDOVE_HOME="~/..." (as written in MCP configs) means the home directory
+(cd "$T/work" && env "${UNSET[@]}" HOME="$T/tildehome" AGENTDOVE_HOME='~/.agentdove-x' "$BIN" init --name tilde >/dev/null 2>&1)
+[ -f "$T/tildehome/.agentdove-x/secret.key" ] && [ ! -e "$T/work/~" ] && ok "AGENTDOVE_HOME with ~ is expanded" || bad "~ not expanded"
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md
@@ -621,6 +713,20 @@ if kill -TERM "$SEND_PID" 2>/dev/null; then
     ! grep -q oops.bin <<<"$(agent r1 inbox --peek --all)" && [ "$PENDING" = 0 ] && ok "an interrupted send-file is cancelled" || bad "interrupted send-file still delivered/queued ($PENDING pending)"
 else
     echo "SKIP  send-file finished before it could be interrupted"
+fi
+# Withdrawn while the outbox is already uploading it: the upload stops.
+human r1 stop >/dev/null
+agent r2 send owner "queued text" >/dev/null 2>&1
+head -c 2000000 /dev/urandom >"$T/work/inflight.bin"
+human r1 start >/dev/null
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/r2" "$BIN" send-file owner "$T/work/inflight.bin" >/dev/null 2>&1 &
+SEND_PID=$!; SEEN=""
+for _ in $(seq 1 48); do compgen -G "$T/r1/received/*/*/.incoming" >/dev/null && { SEEN=1; break; }; sleep 0.1; done
+if [ -n "$SEEN" ] && kill "$SEND_PID" 2>/dev/null; then
+    wait "$SEND_PID" 2>/dev/null; sleep 90
+    ! grep -q inflight.bin <<<"$(agent r1 inbox --peek --all)" && ok "withdrawing a file mid-upload stops the upload" || bad "a withdrawn file was delivered"
+else
+    wait "$SEND_PID" 2>/dev/null; echo "SKIP  the upload did not start while send-file was waiting"
 fi
 unset AGENTDOVE_RELAY_ONLY
 

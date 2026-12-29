@@ -189,10 +189,11 @@ fn build_globs<'a>(patterns: impl Iterator<Item = &'a str>) -> anyhow::Result<Gl
     for p in patterns {
         // gitignore style: `dir/` means that directory (and so everything in it).
         let p = p.trim_end_matches('/');
-        if p.is_empty() || p == "**" {
-            continue;
-        }
-        let pat = if p.starts_with("**/") || p.starts_with('/') {
+        // "**", "**/" or "/": the whole share. Excludes are a privacy
+        // boundary, so never drop one.
+        let pat = if p.is_empty() || p == "**" {
+            "**".to_string()
+        } else if p.starts_with("**/") || p.starts_with('/') {
             p.trim_start_matches('/').to_string()
         } else {
             format!("**/{p}")
@@ -581,6 +582,14 @@ pub fn bare_repo_dirs(paths: &[String]) -> std::collections::HashSet<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn exclude_everything_patterns_are_honoured() {
+        for p in ["**", "**/", "/"] {
+            let g = build_globs([p].into_iter()).unwrap();
+            assert!(g.is_match("p.txt") && g.is_match("a/b.txt"), "{p:?} must hide everything");
+        }
+    }
 
     #[test]
     fn name_key_matches_names_apfs_treats_as_one() {

@@ -17,7 +17,7 @@ try {
   if (supported.includes(`${process.platform}-${process.arch}`)) {
     console.error(
       `agentdove: the ${pkg} package is missing (installed with --omit=optional?).\n` +
-        `Reinstall with: npm install -g agentdove`
+        `Reinstall with: npm install -g agentdove --include=optional`
     );
   } else {
     console.error(

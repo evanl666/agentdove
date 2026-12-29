@@ -27,8 +27,12 @@ pub fn confine_rel(root: &Path, p: &str, for_write: bool) -> Result<(PathBuf, Ve
     if !root.is_absolute() {
         bail!("working directory {} must be an absolute path", root.display());
     }
-    let canon_root = fs::canonicalize(root)
-        .map_err(|e| anyhow!("working directory {} is unavailable: {e}", root.display()))?;
+    let canon_root = fs::canonicalize(root).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            anyhow!("{p:?} is not in your working directory {} (that folder does not exist yet)", root.display())
+        }
+        _ => anyhow!("working directory {} is unavailable: {e}", root.display()),
+    })?;
     let raw = Path::new(p);
     let rel = if raw.is_absolute() {
         raw.strip_prefix(&canon_root)
@@ -163,6 +167,14 @@ fn text_window(bytes: &[u8], mid_file: bool) -> (Option<String>, usize) {
     }
 }
 
+/// `dest/` names a folder (like `cp`): create it, so the file goes inside.
+fn dir_if_slash(target: &FetchTarget, dest: &str) -> Result<()> {
+    if dest.ends_with('/') && !target.rel.is_empty() {
+        Dir::open(&target.root, target.follow_root)?.walk(&target.rel, true)?;
+    }
+    Ok(())
+}
+
 fn absolute(p: &str) -> Result<PathBuf> {
     let path = PathBuf::from(p);
     if !path.is_absolute() {
@@ -283,7 +295,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             raw,
         } => {
             let (bytes, size) = node
-                .remote_read(&peer, &share, &path, offset, max_bytes.clamp(1, MAX_READ_BYTES))
+                // Text windows need room for at least one whole character.
+                .remote_read(&peer, &share, &path, offset, max_bytes.clamp(if raw { 1 } else { 8 }, MAX_READ_BYTES))
                 .await?;
             // `len` is how far the caller should advance: text never ends (or,
             // past offset 0, starts) inside a multi-byte character.
@@ -327,6 +340,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     }
                 }
             };
+            dir_if_slash(&target, &dest)?;
             node.fetch(
                 &peer,
                 &share,
@@ -434,6 +448,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 .filter(|m| m.kind == "file")
                 .ok_or_else(|| anyhow!("no received file with id {id:?} (see inbox)"))?;
             let fname = msg.data.as_ref().and_then(|d| d["file"].as_str()).unwrap_or("file").to_string();
+            let dest_text = dest.clone();
             let target = match &confine {
                 Some(root) => {
                     let dest = dest.unwrap_or_else(|| {
@@ -454,6 +469,9 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     }
                 }
             };
+            if let Some(d) = &dest_text {
+                dir_if_slash(&target, d)?;
+            }
             node.save_received(&id, &target, overwrite)
         }
         Ctl::Search {

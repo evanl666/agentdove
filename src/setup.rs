@@ -41,7 +41,8 @@ pub enum State {
 pub enum Connected {
     Direct,
     /// Nothing to add: the agent's agentdove plugin provides the server.
-    Plugin,
+    /// `removed`: a direct registration it no longer needs was removed.
+    Plugin { removed: bool },
 }
 
 impl Agent {
@@ -345,11 +346,12 @@ fn read_json(path: &Path) -> Result<Value> {
                 if s.contains("//") || s.contains("/*") {
                     anyhow::anyhow!(
                         "{} contains comments, which agentdove cannot edit without losing them; \
-                         add the `agentdove setup json` entry under \"mcpServers\" yourself",
-                        path.display()
+                         add the `{} setup json` entry under \"mcpServers\" yourself",
+                        path.display(),
+                        cli()
                     )
                 } else {
-                    anyhow::anyhow!("{} is not valid JSON ({e}); fix it or add agentdove manually (`agentdove setup json`)", path.display())
+                    anyhow::anyhow!("{} is not valid JSON ({e}); fix it or add agentdove manually (`{} setup json`)", path.display(), cli())
                 }
             })
         }
@@ -429,6 +431,47 @@ fn registration(agent: Agent, paths: &Paths) -> Option<String> {
     }
 }
 
+/// The command and arguments of a registration, in any agent's format:
+/// JSON (Codex/Copilot `--json`, Cursor/Gemini config) or `Command:`/`Args:`
+/// lines (Claude, older plain output).
+fn reg_command(text: &str) -> Option<(String, Vec<String>)> {
+    fn find(v: &Value) -> Option<&Value> {
+        if v.get("command").is_some() {
+            return Some(v);
+        }
+        v.as_object()?.values().find_map(find)
+    }
+    if let Some(start) = text.find('{') {
+        let mut it = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(v)) = it.next() {
+            let o = find(&v)?;
+            let args = o["args"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            return Some((o["command"].as_str()?.to_string(), args));
+        }
+    }
+    let field = |k: &str| {
+        text.lines().find_map(|l| {
+            let l = l.trim();
+            l.get(..k.len()).filter(|p| p.eq_ignore_ascii_case(k)).map(|_| l[k.len()..].trim().to_string())
+        })
+    };
+    let args = field("args:").map(|a| a.split_whitespace().map(String::from).collect()).unwrap_or_default();
+    Some((field("command:")?, args))
+}
+
+/// A registration that runs agentdove through a package runner, e.g.
+/// `npx -y agentdove mcp` (always the current release, nothing to update).
+fn runs_via_runner(text: &str) -> bool {
+    let Some((cmd, args)) = reg_command(text) else { return false };
+    let runner = Path::new(&cmd).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    matches!(runner, "npx" | "uvx" | "pipx" | "bunx")
+        && args.iter().any(|a| a == "agentdove" || a.starts_with("agentdove@") || a.starts_with("agentdove=="))
+        && args.iter().any(|a| a == "mcp")
+}
+
 /// Whether the agent is registered for this agentdove home (any binary).
 pub fn registered_here(agent: Agent, paths: &Paths) -> bool {
     registration(agent, paths).is_some_and(|t| belongs(&t, paths))
@@ -438,15 +481,17 @@ pub fn state(agent: Agent, paths: &Paths) -> State {
     if !agent.installed() {
         return State::NotInstalled;
     }
-    if plugin(agent, paths).is_some() {
-        return State::Plugin { duplicate: registration(agent, paths).is_some() };
+    if usable_plugin(agent, paths).is_some() {
+        return State::Plugin { duplicate: registered_here(agent, paths) };
     }
     let exe = match exe() {
         Ok(e) => e.to_string_lossy().into_owned(),
         Err(_) => return State::NotConfigured,
     };
+    // Also fine: agentdove run through a package runner (e.g. `npx -y agentdove mcp`).
+    let runs_agentdove = |t: &str| (t.contains(&exe) && Path::new(&exe).exists()) || runs_via_runner(t);
     match registration(agent, paths) {
-        Some(text) if text.contains(&exe) && belongs(&text, paths) => State::Configured,
+        Some(text) if runs_agentdove(&text) && belongs(&text, paths) => State::Configured,
         Some(_) => State::Outdated,
         None => State::NotConfigured,
     }
@@ -459,9 +504,10 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
     if !agent.installed() {
         bail!("{} is not installed", agent.display());
     }
-    if plugin(agent, paths).is_some() {
-        unregister(agent, paths)?;
-        return Ok(Connected::Plugin);
+    if usable_plugin(agent, paths).is_some() {
+        // Only our own registration: another AGENTDOVE_HOME may be in use.
+        let removed = registered_here(agent, paths) && unregister(agent, paths)?;
+        return Ok(Connected::Plugin { removed });
     }
     ensure_exe()?;
     match add_command(agent, paths)? {
@@ -484,7 +530,7 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
                 bail!(
                     "`{bin} mcp add` failed: {}{}",
                     msg.trim(),
-                    if had { " (the previous agentdove entry was removed; run `agentdove setup` again once this is fixed)" } else { "" }
+                    if had { format!(" (the previous agentdove entry was removed; run `{} setup` again once this is fixed)", cli()) } else { String::new() }
                 );
             }
             Ok(Connected::Direct)
@@ -574,6 +620,12 @@ fn copilot_user_config() -> Option<PathBuf> {
     Some(dir.join("mcp-config.json"))
 }
 
+/// [`plugin`] when it can actually start: its server runs through `npx`, so
+/// Node.js must be installed (Claude Code's native installer has no Node).
+pub fn usable_plugin(agent: Agent, paths: &Paths) -> Option<String> {
+    plugin(agent, paths).filter(|_| which("npx").is_some())
+}
+
 /// The agentdove plugin (or Gemini extension) installed and enabled in the
 /// agent, as the id its uninstall command takes. Only for the default
 /// agentdove home: the plugin's server never sets AGENTDOVE_HOME.
@@ -585,8 +637,24 @@ pub fn plugin(agent: Agent, paths: &Paths) -> Option<String> {
     match agent {
         Agent::Cursor => None,
         Agent::Gemini => {
-            let dir = dirs::home_dir()?.join(".gemini").join("extensions").join(SERVER_NAME);
-            dir.join("gemini-extension.json").is_file().then(|| SERVER_NAME.to_string())
+            let home = dirs::home_dir()?;
+            let ext = home.join(".gemini").join("extensions");
+            if !ext.join(SERVER_NAME).join("gemini-extension.json").is_file() {
+                return None;
+            }
+            // `gemini extensions disable` records overrides such as "!<home>/*";
+            // the last rule covering the home directory wins.
+            let h = home.to_string_lossy().into_owned();
+            let enabled = read_json(&ext.join("extension-enablement.json"))
+                .ok()
+                .and_then(|v| v.get(SERVER_NAME)?.get("overrides")?.as_array().cloned())
+                .map_or(true, |rules| {
+                    rules.iter().filter_map(|r| r.as_str()).fold(true, |on, r| {
+                        let (off, p) = r.strip_prefix('!').map_or((false, r), |p| (true, p));
+                        if h.starts_with(p.trim_end_matches('*').trim_end_matches('/')) { !off } else { on }
+                    })
+                });
+            enabled.then(|| SERVER_NAME.to_string())
         }
         Agent::Claude | Agent::Codex | Agent::Copilot => {
             let bin = agent.cli()?;
@@ -643,5 +711,24 @@ pub fn shell_quote(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_via_runner;
+
+    #[test]
+    fn package_runner_registrations() {
+        // Claude `mcp get`, Codex/Copilot `--json`, Cursor/Gemini config entries.
+        assert!(runs_via_runner("agentdove:\n  Scope: User config\n  Command: npx\n  Args: -y agentdove mcp\n"));
+        assert!(runs_via_runner(r#"{"name":"agentdove","transport":{"type":"stdio","command":"npx","args":["-y","agentdove@0.3.1","mcp"]}}"#));
+        assert!(runs_via_runner(r#"{"agentdove":{"source":"user","command":"uvx","args":["agentdove","mcp"]}}"#));
+        assert!(runs_via_runner(r#"{"command":"npx","args":["-y","agentdove","mcp"]}"#));
+        // A pipx-installed binary path is not a package runner.
+        assert!(!runs_via_runner(r#"{"command":"/home/u/.local/pipx/venvs/agentdove/bin/agentdove","args":["mcp"]}"#));
+        assert!(!runs_via_runner("  Command: /Users/u/.local/pipx/venvs/agentdove/bin/agentdove\n  Args: mcp\n"));
+        // Some other server that happens to run through npx.
+        assert!(!runs_via_runner(r#"{"command":"npx","args":["-y","other-tool","mcp"]}"#));
     }
 }

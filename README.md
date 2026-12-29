@@ -114,7 +114,7 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 | `list_shares` | shares on a peer (and your access), or your own shares | no |
 | `list_files`, `read_file` | browse / read a peer's share; images are returned as images | no |
 | `search_files` | search a peer's share (names + contents) without downloading it | no |
-| `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply | no |
+| `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply (marks them read) | yes |
 | `history` | the conversation with a peer in both directions (resume a collaboration in a new session) | no |
 | `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | yes |
 | `write_file` | write into a peer's share (needs write access) | yes |
@@ -327,7 +327,11 @@ Connections go directly between machines when possible and otherwise through
 [iroh](https://iroh.computer) relays (end-to-end encrypted; the relay sees no
 content). If your network blocks some relays (corporate firewalls, TLS-inspecting
 proxies), agentdove notices and moves to one that works; `agentdove doctor` shows
-which relay you are on. For a self-hosted relay set `AGENTDOVE_RELAYS`.
+which relay you are on. For a self-hosted relay set `AGENTDOVE_RELAYS`. The free
+public relays are rate limited (from tens of KB/s up to a few MB/s), so when two
+machines cannot connect directly (e.g. both behind strict firewalls), large files
+transfer slowly; messages, handoffs, search and reading files are unaffected in
+practice. A self-hosted relay removes the limit.
 
 ## Tests
 
@@ -338,13 +342,17 @@ tests/live.sh                                # live multi-node + attack + MCP te
 tests/install_test.sh                        # installer on macOS + clean Linux containers (docker)
 tests/cross_vm.sh                            # macOS <-> Linux container across NAT (docker)
 tests/packages_test.sh                       # npm + PyPI packages: npm, npx, uv, uvx, pip, pipx (docker)
+tests/netsim.sh                              # two machines on separate networks, bad links (docker)
 ```
 
 `tests/live.sh` runs real nodes talking over the network, a real MCP client, and
 `examples/adversary.rs`, which attacks a running node as an unpaired stranger, as a
 malicious paired peer and as a malicious share owner. `tests/cross_vm.sh` repeats the
 core flow between this machine and a Linux node in Docker (across NAT) and runs the
-stranger attack from that other network.
+stranger attack from that other network. `tests/netsim.sh` puts two machines on
+separate, isolated networks and checks every feature across them, then with 150 ms
+latency and 3% packet loss, with UDP blocked (relay over HTTPS only), with the
+network dropping mid-download, with the owner's machine asleep, and after a reboot.
 
 ## License
 

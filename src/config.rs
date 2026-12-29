@@ -17,7 +17,11 @@ pub struct Paths {
 impl Paths {
     pub fn resolve() -> Result<Self> {
         let home = match std::env::var_os("AGENTDOVE_HOME") {
-            Some(h) if !h.is_empty() => PathBuf::from(h),
+            // MCP configs pass "~/..." literally (no shell to expand it).
+            Some(h) if !h.is_empty() => match PathBuf::from(&h).strip_prefix("~") {
+                Ok(rest) => dirs::home_dir().context("cannot determine home directory")?.join(rest),
+                Err(_) => PathBuf::from(h),
+            },
             _ => dirs::home_dir()
                 .context("cannot determine home directory")?
                 .join(".agentdove"),

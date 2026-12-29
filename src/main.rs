@@ -1203,12 +1203,15 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             sync,
         } => {
             // You chose this path: resolve symlinks in it (e.g. ~/Downloads -> elsewhere).
-            let dest = resolve_existing(&abs(&output.unwrap_or_else(|| PathBuf::from(".")))?);
+            let output = output.unwrap_or_else(|| PathBuf::from("."));
+            let dir_slash = output.to_string_lossy().ends_with('/');
+            let dest = resolve_existing(&abs(&output)?);
             let v = call(Ctl::Fetch {
                 peer,
                 share,
                 path,
-                dest: dest.to_string_lossy().into_owned(),
+                // Keep a trailing `/`: it means "into this folder".
+                dest: dest.to_string_lossy().into_owned() + if dir_slash { "/" } else { "" },
                 confine: None,
                 max_bytes: None,
                 overwrite,
@@ -1432,7 +1435,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
                         agent.display(),
                         agent.display()
                     )),
-                    Ok(setup::Connected::Plugin) => {
+                    Ok(setup::Connected::Plugin { .. }) => {
                         lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()))
                     }
                     Err(e) => lines.push(format!(
@@ -1485,6 +1488,23 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
     let mut failed = 0;
     for agent in list {
         if dry_run {
+            if !remove {
+                match setup::state(agent, paths) {
+                    setup::State::Plugin { duplicate } => {
+                        println!(
+                            "{}: uses its agentdove plugin; nothing to add{}",
+                            agent.display(),
+                            if duplicate { " (its direct registration would be removed)" } else { "" }
+                        );
+                        continue;
+                    }
+                    setup::State::Configured => {
+                        println!("{}: already connected", agent.display());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match (remove, setup::add_command(agent, paths)?) {
                 (true, _) => match setup::remove_command(agent) {
                     Some(cmd) => println!("{cmd}"),
@@ -1516,15 +1536,30 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
                 );
             }
         } else {
+            // Leave a working registration alone: re-adding it would drop
+            // settings the user added to it (approval mode, tool lists).
+            match setup::state(agent, paths) {
+                setup::State::Configured => {
+                    println!("✓ {} is already connected", agent.display());
+                    continue;
+                }
+                setup::State::Plugin { duplicate: false } => {
+                    println!("✓ {} can use agentdove through its agentdove plugin (nothing to add)", agent.display());
+                    continue;
+                }
+                _ => {}
+            }
             match setup::register(agent, paths) {
                 Ok(setup::Connected::Direct) => println!(
                     "✓ Connected {} (restart any open {} session to load it)",
                     agent.display(),
                     agent.display()
                 ),
-                Ok(setup::Connected::Plugin) => {
-                    println!("✓ {} can use agentdove through its agentdove plugin (nothing to add)", agent.display())
-                }
+                Ok(setup::Connected::Plugin { removed }) => println!(
+                    "✓ {} can use agentdove through its agentdove plugin ({})",
+                    agent.display(),
+                    if removed { "removed the direct registration it no longer needs" } else { "nothing to add" }
+                ),
                 Err(e) => {
                     failed += 1;
                     println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
@@ -1817,6 +1852,12 @@ async fn doctor(paths: &Paths) -> Result<()> {
     }
     let mut any_agent = false;
     for agent in setup::ALL {
+        if agent.installed() && setup::plugin(agent, paths).is_some() && setup::usable_plugin(agent, paths).is_none() {
+            println!(
+                "- {}'s agentdove plugin needs Node.js (npx), which is not on your PATH; a direct registration is used instead",
+                agent.display()
+            );
+        }
         match setup::state(agent, paths) {
             setup::State::NotInstalled => {}
             setup::State::Configured => {
@@ -1831,7 +1872,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
                 any_agent = true;
                 warn(
                     format!(
-                        "{} has agentdove twice (its plugin and a direct registration): {} setup {}",
+                        "{} has the agentdove plugin and also a direct registration: `{} setup {}` removes the direct one",
                         agent.display(),
                         setup::cli(),
                         agent.id()
@@ -1985,13 +2026,16 @@ async fn update(paths: &Paths) -> Result<()> {
     for line in text.lines().filter(|l| l.starts_with("✓ Installed")) {
         println!("{line}");
     }
-    // The new binary replaces the running (older) daemon on first contact.
-    let _ = std::process::Command::new(&exe)
+    // The new binary replaces the running (older) daemon on first contact;
+    // never start one (or create an identity) where none was running.
+    if ipc::daemon_running(paths).await {
+        let _ = std::process::Command::new(&exe)
         .arg("status")
         .env("AGENTDOVE_HOME", &paths.home)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     println!("✓ Updated. Restart open agent sessions to use the new version.");
     Ok(())
 }
@@ -2091,6 +2135,14 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
         }
     } else {
         println!("To remove the program itself: {}", setup::uninstall_command(&exe));
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rc in [".zshrc", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish/config.fish"] {
+            let p = home.join(rc);
+            if std::fs::read_to_string(&p).is_ok_and(|t| t.contains("added by the agentdove installer")) {
+                println!("The installer also added a PATH line to {} (marked \"added by the agentdove installer\"); remove it if you like.", p.display());
+            }
+        }
     }
     Ok(())
 }
