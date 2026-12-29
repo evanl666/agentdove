@@ -6,28 +6,28 @@
 #   tests/cross_vm.sh            (needs docker; builds the Linux binary itself)
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN="$ROOT/target/release/agentlink"
-T=${AGENTLINK_TEST_DIR:-/tmp/agentlink-xvm}
-C=agentlink-xvm
-export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1 AGENTLINK_NO_AUTOSETUP=1 AGENTLINK_NO_AUTOSTART=1 AGENTLINK_HOME="$T/unused-default-home"
+BIN="$ROOT/target/release/agentdove"
+T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-xvm}
+C=agentdove-xvm
+export AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 AGENTDOVE_NO_AUTOSETUP=1 AGENTDOVE_NO_AUTOSTART=1 AGENTDOVE_HOME="$T/unused-default-home"
 PASS=0; FAIL=0
 ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
 expect_out() { local n=$1 pat=$2; shift 2; local out; out=$("$@" 2>&1); if grep -qE -- "$pat" <<<"$out"; then ok "$n"; else bad "$n: $out"; fi; }
 VARS=(COPILOT_CLI COPILOT_AGENT_SESSION_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED CODEX_MANAGED_BY_NPM CURSOR_AGENT GEMINI_CLI)
 UNSET=(); for v in "${VARS[@]}"; do UNSET+=(-u "$v"); done
-M() { env "${UNSET[@]}" AGENTLINK_HOME="$T/mac" "$BIN" "$@"; }
-L() { docker exec "$C" /target/release/agentlink "$@"; }
+M() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/mac" "$BIN" "$@"; }
+L() { docker exec "$C" /target/release/agentdove "$@"; }
 js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 cleanup() { M stop >/dev/null 2>&1; docker rm -f "$C" >/dev/null 2>&1; true; }
 trap cleanup EXIT
 
 echo "building Linux binary in docker..."
-docker run --rm -v "$ROOT":/src:ro -v agentlink-target:/target -v agentlink-cargo:/usr/local/cargo/registry \
+docker run --rm -v "$ROOT":/src:ro -v agentdove-target:/target -v agentdove-cargo:/usr/local/cargo/registry \
     -w /src -e CARGO_TARGET_DIR=/target rust:latest cargo build --release --bins --examples -q || { echo "linux build failed"; exit 2; }
 cleanup
 rm -rf "$T" && mkdir -p "$T/out" && echo "hello from mac" >"$T/out/mac.md"
-docker run -d --name "$C" -v agentlink-target:/target:ro -e AGENTLINK_HOME=/state -e AGENTLINK_NO_NOTIFY=1 -e AGENTLINK_NO_AUTOSETUP=1 -e AGENTLINK_NO_AUTOSTART=1 rust:latest sleep infinity >/dev/null
+docker run -d --name "$C" -v agentdove-target:/target:ro -e AGENTDOVE_HOME=/state -e AGENTDOVE_NO_NOTIFY=1 -e AGENTDOVE_NO_AUTOSETUP=1 -e AGENTDOVE_NO_AUTOSTART=1 rust:latest sleep infinity >/dev/null
 docker exec "$C" sh -c 'mkdir -p /work/data && echo "hello from linux" > /work/data/linux.md && head -c 33554432 /dev/urandom > /work/data/blob.bin'
 L init --name linux-box >/dev/null && L start >/dev/null
 M init --name mac-box >/dev/null && M start >/dev/null
@@ -73,7 +73,7 @@ MACID=$(M --json status | js "d['id']")
 RELAY=$(M --json status | js "d['relay']")
 docker exec "$C" /target/release/examples/adversary stranger "{\"id\":\"$MACID\",\"addrs\":[{\"Relay\":\"$RELAY\"}]}" >"$T/stranger.log" 2>&1 \
     && ok "stranger attacks from another network blocked" || bad "stranger attacks: $(grep FAIL "$T/stranger.log")"
-expect_out "removing peer cuts access" "not_paired" bash -c "env ${UNSET[*]} AGENTLINK_HOME=$T/mac $BIN peers rm linux >/dev/null; docker exec $C /target/release/agentlink cat mac-box out mac.md"
+expect_out "removing peer cuts access" "not_paired" bash -c "env ${UNSET[*]} AGENTDOVE_HOME=$T/mac $BIN peers rm linux >/dev/null; docker exec $C /target/release/agentdove cat mac-box out mac.md"
 
 echo
 echo "================ $PASS passed, $FAIL failed ================"

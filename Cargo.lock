@@ -38,8 +38,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentlink"
-version = "0.2.2"
+name = "agentdove"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",

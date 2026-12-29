@@ -27,7 +27,7 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "**/.kube",
     "**/.docker",
     "**/.config/gcloud",
-    "**/.agentlink",
+    "**/.agentdove",
     "**/.env",
     "**/.env.*",
     "**/*.pem",
@@ -45,8 +45,8 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "**/.netrc",
     "**/.git-credentials",
     "**/*.kdbx",
-    "**/*.agentlink-partial",
-    "**/*.agentlink-tmp*",
+    "**/*.agentdove-partial",
+    "**/*.agentdove-tmp*",
 ];
 
 /// Additional names that must never be *written* by a peer (into a share) or
@@ -260,12 +260,12 @@ pub struct Share {
     pub root: PathBuf,
     excludes: GlobSet,
     write_excludes: GlobSet,
-    /// Canonical directories that must never be exposed (agentlink's own state).
+    /// Canonical directories that must never be exposed (agentdove's own state).
     forbidden: Vec<PathBuf>,
 }
 
 impl Share {
-    /// Hides `dir` (e.g. the agentlink home with the node's secret key) even if
+    /// Hides `dir` (e.g. the agentdove home with the node's secret key) even if
     /// it lies inside the share.
     pub fn forbid(mut self, dir: &Path) -> Self {
         if let Ok(c) = fs::canonicalize(dir) {
@@ -704,7 +704,7 @@ mod tests {
                 let mut b = [0u8; 8];
                 getrandom::fill(&mut b).unwrap();
                 let p = std::env::temp_dir().join(format!(
-                    "agentlink-test-{}",
+                    "agentdove-test-{}",
                     data_encoding::HEXLOWER.encode(&b)
                 ));
                 std::fs::create_dir_all(&p).unwrap();

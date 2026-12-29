@@ -27,19 +27,18 @@ jobs:
         run: |
           set -euo pipefail
           case "$(uname -s)-$(uname -m)" in
-            Darwin-arm64) T=aarch64-apple-darwin P=agentlink-darwin-arm64 ;;
-            Darwin-x86_64) T=x86_64-apple-darwin P=agentlink-darwin-x64 ;;
-            Linux-x86_64) T=x86_64-unknown-linux-musl P=agentlink-linux-x64 ;;
-            Linux-aarch64) T=aarch64-unknown-linux-musl P=agentlink-linux-arm64 ;;
+            Darwin-arm64) T=aarch64-apple-darwin P=agentdove-darwin-arm64 ;;
+            Darwin-x86_64) T=x86_64-apple-darwin P=agentdove-darwin-x64 ;;
+            Linux-x86_64) T=x86_64-unknown-linux-musl P=agentdove-linux-x64 ;;
+            Linux-aarch64) T=aarch64-unknown-linux-musl P=agentdove-linux-arm64 ;;
           esac
           W=$RUNNER_TEMP/pkg && mkdir -p "$W/assets"
-          tar -C target/release -czf "$W/assets/agentlink-$T.tar.gz" agentlink
+          tar -C target/release -czf "$W/assets/agentdove-$T.tar.gz" agentdove
           node packaging/npm/build.mjs 0.0.0 "$W/assets" "$W/npm"
           python3 packaging/pypi/make_wheels.py 0.0.0 "$W/assets" "$W/wheels"
           python3 -m venv "$W/venv"
-          "$W/venv/bin/pip" install -q --no-index --find-links "$W/wheels" agent-link
-          "$W/venv/bin/agentlink" --version
-          "$W/venv/bin/agent-link" --version
-          (cd "$W/npm/$P" && npm pack --pack-destination "$W") && (cd "$W/npm/agentlink" && npm pack --pack-destination "$W")
-          npm install -g --omit=optional --prefix "$W/g" "$W/$P-0.0.0.tgz" "$W/agentlink-0.0.0.tgz"
-          "$W/g/bin/agentlink" --version
+          "$W/venv/bin/pip" install -q --no-index --find-links "$W/wheels" agentdove
+          "$W/venv/bin/agentdove" --version
+          (cd "$W/npm/$P" && npm pack --pack-destination "$W") && (cd "$W/npm/agentdove" && npm pack --pack-destination "$W")
+          npm install -g --omit=optional --prefix "$W/g" "$W/$P-0.0.0.tgz" "$W/agentdove-0.0.0.tgz"
+          "$W/g/bin/agentdove" --version

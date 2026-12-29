@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Publishes the packages built by build.mjs: platform packages first, the
-# `agentlink` launcher last. Phase 1 packs everything and compares it with the
+# `agentdove` launcher last. Phase 1 packs everything and compares it with the
 # registry: a version that already exists is only accepted if it is
 # byte-for-byte this build (a re-run); anything else, e.g. a name someone else
 # registered, aborts before anything is published. Phase 2 publishes exactly
@@ -10,7 +10,7 @@
 set -euo pipefail
 version=$1 out=$2
 shift 2
-PACKAGES="agentlink-darwin-arm64 agentlink-darwin-x64 agentlink-linux-arm64 agentlink-linux-x64 agentlink"
+PACKAGES="agentdove-darwin-arm64 agentdove-darwin-x64 agentdove-linux-arm64 agentdove-linux-x64 agentdove"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

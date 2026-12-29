@@ -6,11 +6,11 @@
 use std::time::Duration;
 
 pub fn notifications_enabled() -> bool {
-    std::env::var_os("AGENTLINK_NO_NOTIFY").is_none()
+    std::env::var_os("AGENTDOVE_NO_NOTIFY").is_none()
 }
 
 pub fn dialogs_enabled() -> bool {
-    cfg!(target_os = "macos") && std::env::var_os("AGENTLINK_NO_DIALOG").is_none()
+    cfg!(target_os = "macos") && std::env::var_os("AGENTDOVE_NO_DIALOG").is_none()
 }
 
 /// Best-effort desktop notification. Text is passed as argv, never interpolated
@@ -58,7 +58,7 @@ pub async fn dialog(text: String, buttons: &'static [&'static str], timeout: Dur
         .collect::<Vec<_>>()
         .join(", ");
     let script = format!(
-        "set r to display dialog (item 1 of argv) with title \"agentlink: access request\" \
+        "set r to display dialog (item 1 of argv) with title \"agentdove: access request\" \
          buttons {{{list}}} default button 1 with icon caution giving up after {}",
         timeout.as_secs()
     );

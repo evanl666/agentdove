@@ -1,5 +1,5 @@
 //! Local control API between the daemon and its clients (CLI, MCP server).
-//! Transport: a Unix socket inside the 0700 agentlink home, mode 0600, so only
+//! Transport: a Unix socket inside the 0700 agentdove home, mode 0600, so only
 //! the owning user can talk to the daemon. One JSON request line per connection.
 
 use std::{
@@ -209,7 +209,7 @@ pub struct CtlResp {
 pub async fn call(paths: &Paths, ctl: &Ctl) -> Result<Value> {
     let mut s = UnixStream::connect(paths.socket())
         .await
-        .context("agentlink daemon is not running")?;
+        .context("agentdove daemon is not running")?;
     let mut line = serde_json::to_vec(ctl)?;
     line.push(b'\n');
     s.write_all(&line).await?;
@@ -229,7 +229,7 @@ pub async fn daemon_running(paths: &Paths) -> bool {
 }
 
 /// True while some daemon process (starting, running or shutting down) holds
-/// the lock for this agentlink home.
+/// the lock for this agentdove home.
 pub fn lock_held(paths: &Paths) -> bool {
     let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
@@ -261,7 +261,7 @@ pub fn version_key(v: &str) -> Vec<u64> {
 }
 
 pub fn build_id() -> u64 {
-    env!("AGENTLINK_BUILD_ID").parse().unwrap_or(0)
+    env!("AGENTDOVE_BUILD_ID").parse().unwrap_or(0)
 }
 
 /// Starts the daemon in the background if it is not already running, and
@@ -277,21 +277,21 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
         if running >= (version_key(env!("CARGO_PKG_VERSION")), build_id()) {
             return Ok(());
         }
-        tracing::debug!("restarting agentlink daemon after an upgrade");
+        tracing::debug!("restarting agentdove daemon after an upgrade");
         let _ = call(paths, &Ctl::Shutdown).await;
         if !wait_stopped(paths, Duration::from_secs(15)).await {
-            bail!("could not restart the old agentlink daemon; run `agentlink stop` and retry");
+            bail!("could not restart the old agentdove daemon; run `agentdove stop` and retry");
         }
     }
     paths.ensure()?;
-    let exe = std::env::current_exe().context("locating agentlink executable")?;
+    let exe = std::env::current_exe().context("locating agentdove executable")?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(paths.log())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("up")
-        .env("AGENTLINK_HOME", &paths.home)
+        .env("AGENTDOVE_HOME", &paths.home)
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -306,7 +306,7 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
             });
         }
     }
-    let mut child = cmd.spawn().context("starting agentlink daemon")?;
+    let mut child = cmd.spawn().context("starting agentdove daemon")?;
     for _ in 0..200 {
         if daemon_running(paths).await {
             // Reap the child in the background if it ever exits.
@@ -325,14 +325,14 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
                 continue;
             }
             bail!(
-                "agentlink daemon exited ({status}); see {}",
+                "agentdove daemon exited ({status}); see {}",
                 paths.log().display()
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     bail!(
-        "agentlink daemon did not start within 20s; see {}",
+        "agentdove daemon did not start within 20s; see {}",
         paths.log().display()
     )
 }

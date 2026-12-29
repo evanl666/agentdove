@@ -410,7 +410,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             let target = match &confine {
                 Some(root) => {
                     let dest = dest.unwrap_or_else(|| {
-                        format!("agentlink-received/{}/{fname}", node.peer_label(&msg.peer))
+                        format!("agentdove-received/{}/{fname}", node.peer_label(&msg.peer))
                     });
                     let (root, rel) = confine_rel(Path::new(root), &dest, true)?;
                     FetchTarget { root, follow_root: false, rel }
@@ -494,7 +494,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             }
             let state = fs::canonicalize(&node.paths.home)?;
             if root.starts_with(&state) {
-                bail!("refusing to share agentlink's own state directory");
+                bail!("refusing to share agentdove's own state directory");
             }
             build_excludes(&excludes)?;
             Share::open(&name, &root, &excludes).map_err(|e| anyhow!("{e}"))?;
@@ -535,7 +535,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::Invites => Ok(json!(node.db().invites()?)),
         Ctl::InviteRemove { id } => {
             if node.db().remove_invite(&id)? == 0 {
-                bail!("no outstanding invite with id {id:?} (see `agentlink invite ls`)");
+                bail!("no outstanding invite with id {id:?} (see `agentdove invite ls`)");
             }
             Ok(json!({"removed": id}))
         }
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn confine_rel_stays_inside_root() {
-        let base = std::env::temp_dir().join(format!("agentlink-confine-{}", crate::store::new_id()));
+        let base = std::env::temp_dir().join(format!("agentdove-confine-{}", crate::store::new_id()));
         let root = base.join("ws");
         fs::create_dir_all(root.join("sub")).unwrap();
         let root_c = fs::canonicalize(&root).unwrap();

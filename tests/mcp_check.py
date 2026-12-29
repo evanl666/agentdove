@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Drives `agentlink mcp` over stdio exactly like an agent would and checks results.
+"""Drives `agentdove mcp` over stdio exactly like an agent would and checks results.
 
-usage: mcp_check.py <agentlink-binary> <workdir> <peer> <share>
+usage: mcp_check.py <agentdove-binary> <workdir> <peer> <share>
 """
 import json
 import os
@@ -57,7 +57,7 @@ init = request("initialize", {
     "protocolVersion": "2025-06-18", "capabilities": {},
     "clientInfo": {"name": "mcp_check", "version": "1"},
 })
-check("initialize", "result" in init and "agentlink" in json.dumps(init["result"]), init)
+check("initialize", "result" in init and "agentdove" in json.dumps(init["result"]), init)
 instructions = init.get("result", {}).get("instructions", "")
 check("instructions warn about untrusted content", "untrusted" in instructions.lower(), instructions)
 check("prompts capability advertised", "prompts" in init.get("result", {}).get("capabilities", {}), init)
@@ -107,21 +107,21 @@ res, text = call("read_file", peer=PEER, share=SHARE, path=".env")
 check("read_file .env refused", res.get("isError") and "SECRET" not in text, text)
 
 res, text = call("fetch_file", peer=PEER, share=SHARE, path="docs")
-target = os.path.join(WORKDIR, "agentlink-downloads", PEER, SHARE, "docs", "notes.md")
+target = os.path.join(WORKDIR, "agentdove-downloads", PEER, SHARE, "docs", "notes.md")
 check("fetch_file directory into workdir", not res.get("isError") and os.path.exists(target), text)
 
-for dest in ["../escape-mcp", "/tmp/agentlink-escape-mcp", ".git/hooks/post-checkout", ".env"]:
+for dest in ["../escape-mcp", "/tmp/agentdove-escape-mcp", ".git/hooks/post-checkout", ".env"]:
     res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest=dest)
     check(f"fetch_file dest {dest!r} refused", res.get("isError"), text)
 check("nothing written outside workdir",
       not os.path.exists(os.path.join(os.path.dirname(WORKDIR), "escape-mcp"))
-      and not os.path.exists("/tmp/agentlink-escape-mcp"))
+      and not os.path.exists("/tmp/agentdove-escape-mcp"))
 
 # Local symlink tricks must not let the daemon write/read outside the workdir.
 outside = os.path.join(os.path.dirname(WORKDIR), "victim.txt")
 with open(outside, "w") as f:
     f.write("keep")
-os.symlink(outside, os.path.join(WORKDIR, "x.agentlink-partial.json"))
+os.symlink(outside, os.path.join(WORKDIR, "x.agentdove-partial.json"))
 res, text = call("fetch_file", peer=PEER, share=SHARE, path="readme.md", dest="x")
 check("marker symlink not followed", open(outside).read() == "keep", open(outside).read())
 os.symlink(os.path.dirname(WORKDIR), os.path.join(WORKDIR, "outlink"))
@@ -163,7 +163,7 @@ ids = _re.findall(r'save_file\(message_id="([^"]+)"\)', text)
 check("inbox lists received file with its id", bool(ids), text)
 if ids:
     res, text = call("save_file", message_id=ids[-1])
-    saved = os.path.join(WORKDIR, "agentlink-received", PEER, "handoff.md")
+    saved = os.path.join(WORKDIR, "agentdove-received", PEER, "handoff.md")
     check("save_file into workdir", not res.get("isError") and os.path.exists(saved), text)
     res, text = call("save_file", message_id=ids[-1], dest="../stolen.md")
     check("save_file outside workdir refused", res.get("isError"), text)

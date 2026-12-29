@@ -1,21 +1,21 @@
 #!/bin/sh
-# agentlink installer — no Rust, no sudo, one command.
+# agentdove installer — no Rust, no sudo, one command.
 #
-#   curl -fsSL https://github.com/evanl666/agentlink/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
 #   curl -fsSL …/install.sh | sh -s -- join <code>      # install, then pair in one step
 #
 # Environment:
-#   AGENTLINK_INSTALL_DIR     where to put the binary (default: ~/.local/bin)
-#   AGENTLINK_VERSION         release tag to install (default: latest)
-#   AGENTLINK_DOWNLOAD_BASE   override the download URL (mirrors, testing)
-#   AGENTLINK_NO_MODIFY_PATH  do not add the install dir to your shell profile
-#   AGENTLINK_NO_AUTOSETUP    do not connect agentlink to the coding agents found
+#   AGENTDOVE_INSTALL_DIR     where to put the binary (default: ~/.local/bin)
+#   AGENTDOVE_VERSION         release tag to install (default: latest)
+#   AGENTDOVE_DOWNLOAD_BASE   override the download URL (mirrors, testing)
+#   AGENTDOVE_NO_MODIFY_PATH  do not add the install dir to your shell profile
+#   AGENTDOVE_NO_AUTOSETUP    do not connect agentdove to the coding agents found
 set -eu
 
-REPO="evanl666/agentlink"
+REPO="evanl666/agentdove"
 
 say() { printf '%s\n' "$*"; }
-err() { printf 'agentlink install: %s\n' "$*" >&2; exit 1; }
+err() { printf 'agentdove install: %s\n' "$*" >&2; exit 1; }
 
 fetch() {
     if command -v curl >/dev/null 2>&1; then
@@ -23,7 +23,7 @@ fetch() {
     elif command -v wget >/dev/null 2>&1; then
         wget -q -T 30 -O "$2" "$1" || err "download failed: $1"
     else
-        err "need curl or wget to download agentlink"
+        err "need curl or wget to download agentdove"
     fi
 }
 
@@ -45,7 +45,7 @@ detect_target() {
     case "$os" in
         Darwin) os=apple-darwin ;;
         Linux) os=unknown-linux-musl ;;
-        *) err "unsupported OS: $os (agentlink supports macOS and Linux)" ;;
+        *) err "unsupported OS: $os (agentdove supports macOS and Linux)" ;;
     esac
     case "$arch" in
         arm64 | aarch64) arch=aarch64 ;;
@@ -64,8 +64,8 @@ add_to_path() {
     dir=$1
     case ":$PATH:" in *":$dir:"*) return 0 ;; esac
     line="export PATH=\"$dir:\$PATH\""
-    if [ -n "${AGENTLINK_NO_MODIFY_PATH:-}" ]; then
-        say "Add agentlink to your PATH:  $line"
+    if [ -n "${AGENTDOVE_NO_MODIFY_PATH:-}" ]; then
+        say "Add agentdove to your PATH:  $line"
         return 0
     fi
     case "${SHELL:-}" in
@@ -81,58 +81,58 @@ add_to_path() {
         return 0
     fi
     mkdir -p "$(dirname "$rc")"
-    printf '\n# added by the agentlink installer\n%s\n' "$line" >>"$rc"
-    say "✓ Added $dir to your PATH in $rc (open a new terminal to use \`agentlink\`)"
+    printf '\n# added by the agentdove installer\n%s\n' "$line" >>"$rc"
+    say "✓ Added $dir to your PATH in $rc (open a new terminal to use \`agentdove\`)"
 }
 
 main() {
     target=$(detect_target)
-    if [ -n "${AGENTLINK_DOWNLOAD_BASE:-}" ]; then
-        base=$AGENTLINK_DOWNLOAD_BASE
-    elif [ -n "${AGENTLINK_VERSION:-}" ]; then
-        base="https://github.com/$REPO/releases/download/$AGENTLINK_VERSION"
+    if [ -n "${AGENTDOVE_DOWNLOAD_BASE:-}" ]; then
+        base=$AGENTDOVE_DOWNLOAD_BASE
+    elif [ -n "${AGENTDOVE_VERSION:-}" ]; then
+        base="https://github.com/$REPO/releases/download/$AGENTDOVE_VERSION"
     else
         base="https://github.com/$REPO/releases/latest/download"
     fi
-    dir=${AGENTLINK_INSTALL_DIR:-$HOME/.local/bin}
+    dir=${AGENTDOVE_INSTALL_DIR:-$HOME/.local/bin}
 
-    tmp=$(mktemp -d 2>/dev/null || mktemp -d -t agentlink)
+    tmp=$(mktemp -d 2>/dev/null || mktemp -d -t agentdove)
     trap 'rm -rf "$tmp"' EXIT INT TERM
 
-    say "Downloading agentlink ($target)..."
-    fetch "$base/agentlink-$target.tar.gz" "$tmp/agentlink.tar.gz"
-    fetch "$base/agentlink-$target.tar.gz.sha256" "$tmp/agentlink.sha256"
-    expected=$(cut -d' ' -f1 <"$tmp/agentlink.sha256")
-    actual=$(sha256_of "$tmp/agentlink.tar.gz")
+    say "Downloading agentdove ($target)..."
+    fetch "$base/agentdove-$target.tar.gz" "$tmp/agentdove.tar.gz"
+    fetch "$base/agentdove-$target.tar.gz.sha256" "$tmp/agentdove.sha256"
+    expected=$(cut -d' ' -f1 <"$tmp/agentdove.sha256")
+    actual=$(sha256_of "$tmp/agentdove.tar.gz")
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || err "checksum mismatch; refusing to install"
-    tar -xzf "$tmp/agentlink.tar.gz" -C "$tmp"
-    [ -f "$tmp/agentlink" ] || err "archive does not contain agentlink"
+    tar -xzf "$tmp/agentdove.tar.gz" -C "$tmp"
+    [ -f "$tmp/agentdove" ] || err "archive does not contain agentdove"
 
     mkdir -p "$dir"
-    # Copy then rename: atomic, and safe while an older agentlink is running.
-    cp "$tmp/agentlink" "$dir/.agentlink.new"
-    chmod 755 "$dir/.agentlink.new"
-    mv -f "$dir/.agentlink.new" "$dir/agentlink"
+    # Copy then rename: atomic, and safe while an older agentdove is running.
+    cp "$tmp/agentdove" "$dir/.agentdove.new"
+    chmod 755 "$dir/.agentdove.new"
+    mv -f "$dir/.agentdove.new" "$dir/agentdove"
     if [ "$(uname -s)" = Darwin ]; then
-        xattr -d com.apple.quarantine "$dir/agentlink" 2>/dev/null || true
+        xattr -d com.apple.quarantine "$dir/agentdove" 2>/dev/null || true
     fi
-    version=$("$dir/agentlink" --version 2>/dev/null) || err "the installed binary does not run on this machine"
-    say "✓ Installed $version to $dir/agentlink"
+    version=$("$dir/agentdove" --version 2>/dev/null) || err "the installed binary does not run on this machine"
+    say "✓ Installed $version to $dir/agentdove"
     add_to_path "$dir"
 
-    if [ -z "${AGENTLINK_NO_AUTOSETUP:-}" ]; then
-        "$dir/agentlink" setup || true
+    if [ -z "${AGENTDOVE_NO_AUTOSETUP:-}" ]; then
+        "$dir/agentdove" setup || true
     fi
 
     if [ $# -gt 0 ]; then
         say ""
-        "$dir/agentlink" "$@"
+        "$dir/agentdove" "$@"
     else
         say ""
         say "Next:"
-        say "  agentlink share <folder>   share a folder; prints a code for the other machine"
-        say "  agentlink join <code>      use a code someone sent you"
-        say "  agentlink doctor           check that everything works"
+        say "  agentdove share <folder>   share a folder; prints a code for the other machine"
+        say "  agentdove join <code>      use a code someone sent you"
+        say "  agentdove doctor           check that everything works"
     fi
 }
 

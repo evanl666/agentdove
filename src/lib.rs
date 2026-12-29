@@ -1,4 +1,4 @@
-//! agentlink: lets AI agents on different machines message each other and
+//! agentdove: lets AI agents on different machines message each other and
 //! access folders their owners chose to share, with owner-approved access.
 
 pub mod api;

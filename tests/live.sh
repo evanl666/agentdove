@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end and adversarial tests for agentlink.
+# Live end-to-end and adversarial tests for agentdove.
 #
 # Runs several real nodes on this machine that talk over iroh (direct QUIC and,
 # in a separate section, relay-only), real attack clients (examples/adversary.rs)
@@ -9,10 +9,10 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN="$ROOT/target/release/agentlink"
+BIN="$ROOT/target/release/agentdove"
 ADV="$ROOT/target/release/examples/adversary"
-T=${AGENTLINK_TEST_DIR:-/tmp/agentlink-live}
-export AGENTLINK_NO_DIALOG=1 AGENTLINK_NO_NOTIFY=1 AGENTLINK_NO_AUTOSETUP=1 AGENTLINK_NO_AUTOSTART=1
+T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-live}
+export AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 AGENTDOVE_NO_AUTOSETUP=1 AGENTDOVE_NO_AUTOSTART=1
 PASS=0
 FAIL=0
 EVIL_PID=""
@@ -40,14 +40,14 @@ AGENT_VARS=(COPILOT_CLI COPILOT_AGENT_SESSION_ID CLAUDECODE CLAUDE_CODE_ENTRYPOI
     CODEX_SANDBOX_NETWORK_DISABLED CODEX_MANAGED_BY_NPM CURSOR_AGENT GEMINI_CLI)
 UNSET=(); for v in "${AGENT_VARS[@]}"; do UNSET+=(-u "$v"); done
 # A command as typed by an AI agent (agent marker present) / by a human.
-agent() { local h=$1; shift; env "${UNSET[@]}" CLAUDECODE=1 AGENTLINK_HOME="$T/$h" "$BIN" "$@"; }
-human() { local h=$1; shift; env "${UNSET[@]}" AGENTLINK_HOME="$T/$h" "$BIN" "$@"; }
+agent() { local h=$1; shift; env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
+human() { local h=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
 js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
     for h in a b c d e r1 r2; do
-        [ -S "$T/$h/agentlink.sock" ] && human "$h" stop >/dev/null 2>&1
+        [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
     true
@@ -63,8 +63,8 @@ wait_online() {
 }
 
 [ -x "$BIN" ] && [ -x "$ADV" ] || { echo "build first: cargo build --release --bins --examples"; exit 2; }
-# Never let a test touch the real ~/.agentlink.
-export AGENTLINK_HOME="$T/unused-default-home"
+# Never let a test touch the real ~/.agentdove.
+export AGENTDOVE_HOME="$T/unused-default-home"
 cleanup
 rm -rf "$T"
 mkdir -p "$T/work/out/docs" "$T/work/pub" "$T/work/hidden" "$T/work/bws" "$T/work/dl"
@@ -90,16 +90,16 @@ expect "start c" human c start
 wait_online a && ok "alice online via relay" || bad "alice online via relay"
 wait_online b && ok "bob online via relay" || bad "bob online via relay"
 expect_out "invalid name rejected" "invalid name" human a init --name "Bad Name!"
-expect_out "second daemon exits cleanly" "already running" env AGENTLINK_HOME="$T/a" "$BIN" up
+expect_out "second daemon exits cleanly" "already running" env AGENTDOVE_HOME="$T/a" "$BIN" up
 [ "$(perm "$T/a")" = "700" ] && ok "home dir is 0700" || bad "home dir perms $(perm "$T/a")"
 [ "$(perm "$T/a/secret.key")" = "600" ] && ok "secret key is 0600" || bad "secret key perms"
-[ "$(perm "$T/a/agentlink.sock")" = "600" ] && ok "control socket is 0600" || bad "socket perms"
+[ "$(perm "$T/a/agentdove.sock")" = "600" ] && ok "control socket is 0600" || bad "socket perms"
 
 section "owner actions are human-only"
 expect_out "agent cannot share" "must be run by a human" agent a share "$T/work/out" --name out
 expect_out "overview for a new user" "Get started" human a
 OUT=$(human a share "$T/work/out" --name out)
-grep -q "agentlink join al2" <<<"$OUT" && grep -q "curl -fsSL .* | sh -s -- join al2" <<<"$OUT" && ok "one-step share prints join + install commands" || bad "share output: $OUT"
+grep -q "agentdove join ad2" <<<"$OUT" && grep -q "curl -fsSL .* | sh -s -- join ad2" <<<"$OUT" && ok "one-step share prints join + install commands" || bad "share output: $OUT"
 OUT2=$(human a share "$T/work/out")
 grep -q "as 'out'" <<<"$OUT2" && ok "re-sharing the same folder reuses the share" || bad "re-share: $OUT2"
 expect "human shares pub (listed)" human a share "$T/work/pub" --name pub --listed --no-invite
@@ -127,7 +127,7 @@ expect_out "human joins" "Paired with 'alice'" human b join "$CODE" --peer-name 
 expect_out "overview after pairing" "Peers: 1" human b
 expect_out "invite is single use" "invalid, expired or already used" human c join "$CODE"
 expect_out "own invite refused" "your own invite" human a join "$(human a --json invite | js "d['code']")"
-expect_out "truncated code refused" "corrupted|not an agentlink" human c join "${CODE:0:40}"
+expect_out "truncated code refused" "corrupted|not an agentdove" human c join "${CODE:0:40}"
 SHORT=$(human a --json invite --ttl 1m | js "d['code']")
 [ -n "$SHORT" ] && ok "short-lived invite created" || bad "ttl 1m invite"
 expect_out "ttl bounds enforced" "between 1 minute and 30 days" human a invite --ttl 31d
@@ -197,17 +197,17 @@ for p in .env .git/hooks/pre-commit escape-link.txt state-link/x outside-dir-lin
     expect_fail "write $p refused" agent b put alice out "$T/work/bws/r.txt" "$p"
 done
 [ "$(cat "$T/work/outside.txt")" = "outside" ] && ok "outside file untouched" || bad "outside file modified"
-[ -z "$(find "$T/work/out" -name '*.agentlink-tmp*')" ] && ok "no temp files left" || bad "temp files left"
+[ -z "$(find "$T/work/out" -name '*.agentdove-tmp*')" ] && ok "no temp files left" || bad "temp files left"
 GID=$(human a --json grants | js "[g['id'] for g in d['issued'] if g['mode']=='write'][0]")
 expect "owner revokes write" human a revoke "$GID"
 expect_out "write refused after revoke" "read-only" agent b put alice out "$T/work/bws/r.txt" results/r2.txt
 sleep 1
 expect_out "bob notified of revoke" "Revoked your" agent b inbox
 expect_out "deny works" "Denied" bash -c "
-    env ${UNSET[*]} CLAUDECODE=1 AGENTLINK_HOME=$T/b $BIN request alice pub --reason 'want it' >/dev/null
-    RID2=\$(env ${UNSET[*]} AGENTLINK_HOME=$T/a $BIN --json requests | python3 -c 'import json,sys;print([r[\"id\"] for r in json.load(sys.stdin)[\"incoming\"] if r[\"share\"]==\"pub\"][0])')
-    env ${UNSET[*]} CLAUDECODE=1 AGENTLINK_HOME=$T/a $BIN deny \$RID2"
-expect_out "expiring grant" "expires in" bash -c "env ${UNSET[*]} AGENTLINK_HOME=$T/a $BIN grant bob pub --expires 1h >/dev/null && env ${UNSET[*]} AGENTLINK_HOME=$T/a $BIN share ls"
+    env ${UNSET[*]} CLAUDECODE=1 AGENTDOVE_HOME=$T/b $BIN request alice pub --reason 'want it' >/dev/null
+    RID2=\$(env ${UNSET[*]} AGENTDOVE_HOME=$T/a $BIN --json requests | python3 -c 'import json,sys;print([r[\"id\"] for r in json.load(sys.stdin)[\"incoming\"] if r[\"share\"]==\"pub\"][0])')
+    env ${UNSET[*]} CLAUDECODE=1 AGENTDOVE_HOME=$T/a $BIN deny \$RID2"
+expect_out "expiring grant" "expires in" bash -c "env ${UNSET[*]} AGENTDOVE_HOME=$T/a $BIN grant bob pub --expires 1h >/dev/null && env ${UNSET[*]} AGENTDOVE_HOME=$T/a $BIN share ls"
 
 section "messaging"
 expect_out "send" "Delivered" agent b send alice "hello alice"
@@ -232,7 +232,7 @@ section "collaboration: handoff files, replies, waiting, search, sync"
 printf '# Handoff\n- decided: ship on Oct 14\n- open: pricing\n' >"$T/work/bws/handoff.md"
 expect_out "send a handoff file" "Sent handoff.md" agent b send-file alice "$T/work/bws/handoff.md" --note "context for the launch task"
 FID=$(human a --json inbox --peek | js "[m['id'] for m in d if m['kind']=='file'][-1]")
-expect_out "receiver sees the file in inbox" "agentlink save $FID" agent a inbox --peek
+expect_out "receiver sees the file in inbox" "agentdove save $FID" agent a inbox --peek
 mkdir -p "$T/work/aws"
 expect "receiver saves the file" agent a save "$FID" -o "$T/work/aws"
 [ "$(cat "$T/work/aws/handoff.md")" = "$(cat "$T/work/bws/handoff.md")" ] && ok "saved file matches" || bad "saved file differs"
@@ -288,7 +288,7 @@ for _ in $(seq 1 20); do [ -z "$(ls "$T/b/outbox" 2>/dev/null)" ] && break; slee
 expect_no_out "history no longer shows it queued" "\\[queued\\]" agent b history alice
 expect_out "history shows sent messages" "you → alice" agent b history alice
 expect_out "history shows received messages" "alice → you" agent b history alice
-expect_out "history -n limits output" "^1$" bash -c "env ${UNSET[*]} AGENTLINK_HOME=$T/b $BIN --json history alice -n 1 | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))'"
+expect_out "history -n limits output" "^1$" bash -c "env ${UNSET[*]} AGENTDOVE_HOME=$T/b $BIN --json history alice -n 1 | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))'"
 expect_fail "history with an unknown peer fails" agent b history nobody
 
 expect_out "alice sends bob a file for the MCP test" "Sent" agent a send-file bob "$T/work/aws/handoff.md" --note "for your agent"
@@ -296,7 +296,7 @@ expect_out "alice sends bob a file for the MCP test" "Sent" agent a send-file bo
 section "MCP server (as used by agents)"
 # The MCP check needs write access for its write_file tests.
 human a grant bob out --write >/dev/null
-AGENTLINK_HOME="$T/b" python3 "$ROOT/tests/mcp_check.py" "$BIN" "$T/work/bws" alice out >"$T/mcp.log" 2>&1 </dev/null && ok "mcp checks" || bad "mcp checks"
+AGENTDOVE_HOME="$T/b" python3 "$ROOT/tests/mcp_check.py" "$BIN" "$T/work/bws" alice out >"$T/mcp.log" 2>&1 </dev/null && ok "mcp checks" || bad "mcp checks"
 grep -E "^(PASS|FAIL)" "$T/mcp.log" | sed 's/^/      /'
 [ "$(cat "$T/work/out/mcp/hello.md" 2>/dev/null)" = "written via MCP" ] && ok "mcp write landed on owner" || bad "mcp write missing"
 
@@ -360,7 +360,7 @@ for f in .git/config docs/.env .vscode/tasks.json x repo/config repo/HEAD repo/h
     ok "evil owner could not plant $f"
 done
 [ -e "$T/work/dl/evil/repo/objects/ab" ] && ok "harmless repo files still fetched" || bad "repo data missing"
-[ -z "$(find "$T/work/dl/evil" -name '*.agentlink-partial*' ! -name 'liar.bin*')" ] && ok "no stray partial files" || bad "stray partial files: $(find "$T/work/dl/evil" -name '*.agentlink-partial*')"
+[ -z "$(find "$T/work/dl/evil" -name '*.agentdove-partial*' ! -name 'liar.bin*')" ] && ok "no stray partial files" || bad "stray partial files: $(find "$T/work/dl/evil" -name '*.agentdove-partial*')"
 echo changed >"$T/work/dl/evil/ok.txt"
 human b fetch evil evil ok.txt -o "$T/work/dl/evil/ok.txt" >/dev/null 2>&1
 [ "$(cat "$T/work/dl/evil/ok.txt")" = "changed" ] && ok "existing file not overwritten without --overwrite" || bad "file overwritten"
@@ -388,7 +388,7 @@ expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.
 expect_out "removed peer cannot message" "not_paired" agent b send alice "still there?"
 
 section "relay-only connectivity, resumable download"
-export AGENTLINK_RELAY_ONLY=1
+export AGENTDOVE_RELAY_ONLY=1
 human r1 init --name relay-owner >/dev/null && human r2 init --name relay-peer >/dev/null
 human r1 start >/dev/null && human r2 start >/dev/null
 wait_online r1 && wait_online r2 && ok "relay-only nodes online" || bad "relay-only nodes online"
@@ -402,11 +402,11 @@ expect_out "relay-only ping" "is online" human r2 ping owner
 expect_out "relay-only reverse ping" "is online" human r1 ping relay-peer
 human r2 fetch owner data big.bin -o "$T/work/dl/big.bin" >/dev/null 2>&1 &
 FETCH_PID=$!
-for _ in $(seq 1 100); do [ -s "$T/work/dl/big.bin.agentlink-partial" ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ -s "$T/work/dl/big.bin.agentdove-partial" ] && break; sleep 0.1; done
 sleep 1
 human r2 stop >/dev/null
 wait "$FETCH_PID" 2>/dev/null
-PART="$T/work/dl/big.bin.agentlink-partial"
+PART="$T/work/dl/big.bin.agentdove-partial"
 if [ -f "$PART" ]; then
     PSIZE=$(fsize "$PART")
     ok "interrupted download left partial file ($PSIZE bytes)"
@@ -420,7 +420,7 @@ END=$(python3 -c 'import time;print(time.time())')
 echo "      relay resume took $(python3 -c "print(round($END-$START,1))")s"
 [ "$(sha "$T/work/dl/big.bin")" = "$(sha "$T/work/r1/big.bin")" ] && ok "resumed file matches (sha256)" || bad "resumed file differs"
 [ ! -e "$PART" ] && ok "partial file cleaned up" || bad "partial file left"
-unset AGENTLINK_RELAY_ONLY
+unset AGENTDOVE_RELAY_ONLY
 
 echo
 echo "================ $PASS passed, $FAIL failed ================"

@@ -37,17 +37,17 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test
         if: "!(matrix.target == 'x86_64-apple-darwin')"
-        run: target/${{ matrix.target }}/release/agentlink --version
+        run: target/${{ matrix.target }}/release/agentdove --version
       - name: Package
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czf "agentlink-${{ matrix.target }}.tar.gz" agentlink
-          shasum -a 256 "agentlink-${{ matrix.target }}.tar.gz" > "agentlink-${{ matrix.target }}.tar.gz.sha256"
+          tar -czf "agentdove-${{ matrix.target }}.tar.gz" agentdove
+          shasum -a 256 "agentdove-${{ matrix.target }}.tar.gz" > "agentdove-${{ matrix.target }}.tar.gz.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: agentlink-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/agentlink-${{ matrix.target }}.tar.gz*
+          name: agentdove-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/agentdove-${{ matrix.target }}.tar.gz*
 
   publish:
     if: github.event_name == 'push'
@@ -73,7 +73,7 @@ jobs:
           files: dist/*
           generate_release_notes: true
 
-  # npm: `agentlink` (launcher) + `agentlink-<os>-<arch>` (binaries), built
+  # npm: `agentdove` (launcher) + `agentdove-<os>-<arch>` (binaries), built
   # from the release archives. Auth: npm trusted publishing (OIDC), or the
   # NPM_TOKEN secret until trusted publishing is configured.
   npm:
@@ -98,7 +98,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentlink-*.tar.gz*'
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentdove-*.tar.gz*'
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - run: node packaging/npm/build.mjs "$VERSION" assets npm-out
       - name: Publish
@@ -109,8 +109,8 @@ jobs:
           # Refuses to publish if any version already on the registry is not this build.
           packaging/npm/publish.sh "$VERSION" npm-out --provenance
 
-  # PyPI: `agent-link` wheels carrying the same binaries. Auth: PyPI trusted
-  # publishing (project agent-link, workflow release.yml, environment pypi).
+  # PyPI: `agentdove` wheels carrying the same binaries. Auth: PyPI trusted
+  # publishing (project agentdove, workflow release.yml, environment pypi).
   pypi:
     needs: publish
     if: ${{ !cancelled() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch') }}
@@ -130,7 +130,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentlink-*.tar.gz*'
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D assets -p 'agentdove-*.tar.gz*'
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - run: python3 packaging/pypi/make_wheels.py "$VERSION" assets dist && ls -la dist
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

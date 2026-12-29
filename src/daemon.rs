@@ -36,7 +36,7 @@ async fn acquire_lock(paths: &Paths) -> Result<DaemonLock> {
     bail!("{ALREADY_RUNNING} for {}", paths.home.display())
 }
 
-pub const ALREADY_RUNNING: &str = "another agentlink daemon is already running";
+pub const ALREADY_RUNNING: &str = "another agentdove daemon is already running";
 
 pub async fn run(paths: Paths) -> Result<()> {
     paths.ensure()?;
@@ -64,7 +64,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         info!("using custom relays: {relays:?}");
         builder = builder.relay_mode(iroh::RelayMode::custom(relays));
     }
-    if std::env::var_os("AGENTLINK_RELAY_ONLY").is_some() {
+    if std::env::var_os("AGENTDOVE_RELAY_ONLY").is_some() {
         // Test aid: force traffic through the relay, as between two NATed machines.
         builder = builder.clear_ip_transports();
     }
@@ -73,7 +73,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let router = Router::builder(endpoint.clone())
         .accept(ALPN, Handler(node.clone()))
         .spawn();
-    info!("agentlink node '{}' id {}", node.name, node.id());
+    info!("agentdove node '{}' id {}", node.name, node.id());
 
     let listener = ipc::bind(&paths.socket())?;
     let my_uid = unsafe { libc::getuid() };

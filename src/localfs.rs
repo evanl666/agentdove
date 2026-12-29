@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn never_follows_symlinks_below_root() {
-        let base = std::env::temp_dir().join(format!("agentlink-localfs-{}", crate::store::new_id()));
+        let base = std::env::temp_dir().join(format!("agentdove-localfs-{}", crate::store::new_id()));
         let root = base.join("root");
         std::fs::create_dir_all(root.join("real")).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();

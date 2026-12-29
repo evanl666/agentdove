@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Builds the npm packages from release archives:
-//   agentlink                 tiny launcher (bin/agentlink.js), depends on:
-//   agentlink-<os>-<arch>     the prebuilt binary for one platform
+//   agentdove                 tiny launcher (bin/agentdove.js), depends on:
+//   agentdove-<os>-<arch>     the prebuilt binary for one platform
 //
 // usage: node packaging/npm/build.mjs <version> <assets-dir> <out-dir>
-// <assets-dir> holds agentlink-<target>.tar.gz (+ .sha256) from a GitHub release.
+// <assets-dir> holds agentdove-<target>.tar.gz (+ .sha256) from a GitHub release.
 // Missing targets are skipped with a warning (for local tests).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -31,9 +31,9 @@ const cargo = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
 const license = (cargo.match(/^license\s*=\s*"([^"]+)"/m) || [])[1];
 const common = {
   version,
-  homepage: "https://github.com/evanl666/agentlink",
-  repository: { type: "git", url: "git+https://github.com/evanl666/agentlink.git" },
-  bugs: "https://github.com/evanl666/agentlink/issues",
+  homepage: "https://github.com/evanl666/agentdove",
+  repository: { type: "git", url: "git+https://github.com/evanl666/agentdove.git" },
+  bugs: "https://github.com/evanl666/agentdove/issues",
   ...(license ? { license } : {}),
 };
 
@@ -46,9 +46,9 @@ const write = (file, data) => {
 fs.rmSync(out, { recursive: true, force: true });
 const optionalDependencies = {};
 for (const [target, t] of Object.entries(TARGETS)) {
-  const name = `agentlink-${t.os}-${t.cpu}`;
+  const name = `agentdove-${t.os}-${t.cpu}`;
   optionalDependencies[name] = version;
-  const archive = path.join(assets, `agentlink-${target}.tar.gz`);
+  const archive = path.join(assets, `agentdove-${target}.tar.gz`);
   if (!fs.existsSync(archive)) {
     console.warn(`skipping ${name}: ${archive} not found`);
     continue;
@@ -60,18 +60,18 @@ for (const [target, t] of Object.entries(TARGETS)) {
   }
   const dir = path.join(out, name);
   fs.mkdirSync(path.join(dir, "bin"), { recursive: true });
-  execFileSync("tar", ["-xzf", archive, "-C", path.join(dir, "bin"), "agentlink"]);
-  fs.chmodSync(path.join(dir, "bin", "agentlink"), 0o755);
+  execFileSync("tar", ["-xzf", archive, "-C", path.join(dir, "bin"), "agentdove"]);
+  fs.chmodSync(path.join(dir, "bin", "agentdove"), 0o755);
   write(
     path.join(dir, "package.json"),
     JSON.stringify(
       {
         name,
         ...common,
-        description: `The agentlink binary for ${t.label}. Install the "agentlink" package instead.`,
+        description: `The agentdove binary for ${t.label}. Install the "agentdove" package instead.`,
         os: [t.os],
         cpu: [t.cpu],
-        files: ["bin/agentlink", "LICENSE"],
+        files: ["bin/agentdove", "LICENSE"],
         preferUnplugged: true,
       },
       null,
@@ -79,27 +79,27 @@ for (const [target, t] of Object.entries(TARGETS)) {
     ) + "\n"
   );
   fs.copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
-  write(path.join(dir, "README.md"), `# ${name}\n\nThe prebuilt [agentlink](https://github.com/evanl666/agentlink) binary for ${t.label}.\nInstall \`agentlink\` instead: \`npm install -g agentlink\`.\n`);
+  write(path.join(dir, "README.md"), `# ${name}\n\nThe prebuilt [agentdove](https://github.com/evanl666/agentdove) binary for ${t.label}.\nInstall \`agentdove\` instead: \`npm install -g agentdove\`.\n`);
   console.log(`built ${name}@${version}`);
 }
 
-const main = path.join(out, "agentlink");
+const main = path.join(out, "agentdove");
 fs.mkdirSync(path.join(main, "bin"), { recursive: true });
-fs.copyFileSync(path.join(here, "agentlink", "bin", "agentlink.js"), path.join(main, "bin", "agentlink.js"));
-fs.chmodSync(path.join(main, "bin", "agentlink.js"), 0o755);
+fs.copyFileSync(path.join(here, "agentdove", "bin", "agentdove.js"), path.join(main, "bin", "agentdove.js"));
+fs.chmodSync(path.join(main, "bin", "agentdove.js"), 0o755);
 fs.copyFileSync(path.join(root, "README.md"), path.join(main, "README.md"));
 fs.copyFileSync(path.join(root, "LICENSE"), path.join(main, "LICENSE"));
 write(
   path.join(main, "package.json"),
   JSON.stringify(
     {
-      name: "agentlink",
+      name: "agentdove",
       ...common,
       description:
         "Let AI coding agents on different machines talk and share folders, with owner-approved access (MCP server + CLI).",
       keywords: ["mcp", "agents", "claude-code", "codex", "copilot", "p2p", "file-sharing", "collaboration"],
-      bin: { agentlink: "bin/agentlink.js" },
-      files: ["bin/agentlink.js", "README.md", "LICENSE"],
+      bin: { agentdove: "bin/agentdove.js" },
+      files: ["bin/agentdove.js", "README.md", "LICENSE"],
       os: ["darwin", "linux"],
       engines: { node: ">=16" },
       optionalDependencies,
@@ -108,4 +108,4 @@ write(
     2
   ) + "\n"
 );
-console.log(`built agentlink@${version}`);
+console.log(`built agentdove@${version}`);

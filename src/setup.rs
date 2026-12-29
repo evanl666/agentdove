@@ -1,4 +1,4 @@
-//! Connects the agentlink MCP server to the coding agents installed on this
+//! Connects the agentdove MCP server to the coding agents installed on this
 //! machine (and disconnects it again). Every operation is idempotent.
 
 use std::{
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::config::Paths;
 
-pub const SERVER_NAME: &str = "agentlink";
+pub const SERVER_NAME: &str = "agentdove";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
@@ -29,7 +29,7 @@ pub enum State {
     NotInstalled,
     NotConfigured,
     Configured,
-    /// Configured, but pointing at a different agentlink binary or home.
+    /// Configured, but pointing at a different agentdove binary or home.
     Outdated,
 }
 
@@ -106,17 +106,17 @@ pub fn which(bin: &str) -> Option<PathBuf> {
 pub fn running_exe() -> Result<PathBuf> {
     std::env::current_exe()?
         .canonicalize()
-        .context("locating the agentlink executable")
+        .context("locating the agentdove executable")
 }
 
-/// How this copy of agentlink was installed.
+/// How this copy of agentdove was installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     /// install.sh, a release tarball, or a source build.
     Standalone,
-    /// `npm install -g agentlink` (or npx).
+    /// `npm install -g agentdove` (or npx).
     Npm,
-    /// `uv tool install` / `pipx install` / `pip install agent-link` (or uvx).
+    /// `uv tool install` / `pipx install` / `pip install agentdove` (or uvx).
     Pip,
 }
 
@@ -134,7 +134,7 @@ pub fn channel(exe: &Path) -> Channel {
             .flat_map(|entries| entries.flatten())
             .any(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
-                n.starts_with("agent_link-") && n.ends_with(".dist-info")
+                n.starts_with("agentdove-") && n.ends_with(".dist-info")
             })
     });
     if from_wheel { Channel::Pip } else { Channel::Standalone }
@@ -161,12 +161,12 @@ fn python_tool(exe: &Path) -> &'static str {
 /// The command that upgrades this installation.
 pub fn update_command(exe: &Path) -> &'static str {
     match channel(exe) {
-        Channel::Standalone => "agentlink update",
-        Channel::Npm => "npm install -g agentlink@latest",
+        Channel::Standalone => "agentdove update",
+        Channel::Npm => "npm install -g agentdove@latest",
         Channel::Pip => match python_tool(exe) {
-            "uv" => "uv tool upgrade agent-link",
-            "pipx" => "pipx upgrade agent-link",
-            _ => "pip install -U agent-link",
+            "uv" => "uv tool upgrade agentdove",
+            "pipx" => "pipx upgrade agentdove",
+            _ => "pip install -U agentdove",
         },
     }
 }
@@ -175,11 +175,11 @@ pub fn update_command(exe: &Path) -> &'static str {
 pub fn uninstall_command(exe: &Path) -> String {
     match channel(exe) {
         Channel::Standalone => format!("rm {}", exe.display()),
-        Channel::Npm => "npm uninstall -g agentlink".into(),
+        Channel::Npm => "npm uninstall -g agentdove".into(),
         Channel::Pip => match python_tool(exe) {
-            "uv" => "uv tool uninstall agent-link".into(),
-            "pipx" => "pipx uninstall agent-link".into(),
-            _ => "pip uninstall agent-link".into(),
+            "uv" => "uv tool uninstall agentdove".into(),
+            "pipx" => "pipx uninstall agentdove".into(),
+            _ => "pip uninstall agentdove".into(),
         },
     }
 }
@@ -189,7 +189,7 @@ fn stable_path() -> Result<PathBuf> {
         .context("cannot find your home directory")?
         .join(".local")
         .join("bin")
-        .join("agentlink"))
+        .join("agentdove"))
 }
 
 /// The command agents and the login item should run: this binary, or for a
@@ -207,11 +207,11 @@ fn version_of(path: &Path) -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    text.trim().strip_prefix("agentlink ").map(|v| v.trim().to_string())
+    text.trim().strip_prefix("agentdove ").map(|v| v.trim().to_string())
 }
 
 /// Like [`exe`], but when running from a package runner's cache first
-/// installs a stable copy at ~/.local/bin/agentlink, unless an agentlink at
+/// installs a stable copy at ~/.local/bin/agentdove, unless an agentdove at
 /// least as new is already there (a package manager's link is never replaced).
 pub fn ensure_exe() -> Result<PathBuf> {
     let running = running_exe()?;
@@ -229,8 +229,8 @@ pub fn ensure_exe() -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let dir = target.parent().context("install directory")?;
         std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".agentlink.{}.tmp", std::process::id()));
-        std::fs::copy(&running, &tmp).context("installing a stable copy of agentlink")?;
+        let tmp = dir.join(format!(".agentdove.{}.tmp", std::process::id()));
+        std::fs::copy(&running, &tmp).context("installing a stable copy of agentdove")?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
         // Rename, never write in place: a running binary may be using the old file.
         std::fs::rename(&tmp, &target)?;
@@ -239,7 +239,7 @@ pub fn ensure_exe() -> Result<PathBuf> {
 }
 
 fn custom_home(paths: &Paths) -> Option<String> {
-    std::env::var_os("AGENTLINK_HOME").map(|_| paths.home.to_string_lossy().into_owned())
+    std::env::var_os("AGENTDOVE_HOME").map(|_| paths.home.to_string_lossy().into_owned())
 }
 
 fn run_quiet(program: &str, args: &[String]) -> Result<std::process::Output> {
@@ -250,7 +250,7 @@ fn run_quiet(program: &str, args: &[String]) -> Result<std::process::Output> {
         .with_context(|| format!("running {program}"))
 }
 
-/// The CLI commands that register agentlink with `agent` (for display / dry run).
+/// The CLI commands that register agentdove with `agent` (for display / dry run).
 pub fn add_command(agent: Agent, paths: &Paths) -> Result<Option<(String, Vec<String>)>> {
     let exe = exe()?.to_string_lossy().into_owned();
     let home = custom_home(paths);
@@ -259,13 +259,13 @@ pub fn add_command(agent: Agent, paths: &Paths) -> Result<Option<(String, Vec<St
         Agent::Claude => {
             a.extend(["--scope".into(), "user".into(), SERVER_NAME.into()]);
             if let Some(h) = &home {
-                a.extend(["-e".into(), format!("AGENTLINK_HOME={h}")]);
+                a.extend(["-e".into(), format!("AGENTDOVE_HOME={h}")]);
             }
         }
         Agent::Codex | Agent::Copilot => {
             a.push(SERVER_NAME.into());
             if let Some(h) = &home {
-                a.extend(["--env".into(), format!("AGENTLINK_HOME={h}")]);
+                a.extend(["--env".into(), format!("AGENTDOVE_HOME={h}")]);
             }
         }
         Agent::Cursor | Agent::Gemini => return Ok(None),
@@ -277,7 +277,7 @@ pub fn add_command(agent: Agent, paths: &Paths) -> Result<Option<(String, Vec<St
 fn server_json(paths: &Paths) -> Result<Value> {
     let mut v = json!({"command": exe()?.to_string_lossy(), "args": ["mcp"]});
     if let Some(h) = custom_home(paths) {
-        v["env"] = json!({"AGENTLINK_HOME": h});
+        v["env"] = json!({"AGENTDOVE_HOME": h});
     }
     Ok(v)
 }
@@ -286,7 +286,7 @@ fn read_json(path: &Path) -> Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(s) if s.trim().is_empty() => Ok(json!({})),
         Ok(s) => serde_json::from_str(&s)
-            .with_context(|| format!("{} is not valid JSON; fix it or add agentlink manually", path.display())),
+            .with_context(|| format!("{} is not valid JSON; fix it or add agentdove manually", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(e.into()),
     }
@@ -294,7 +294,7 @@ fn read_json(path: &Path) -> Result<Value> {
 
 fn write_json(path: &Path, v: &Value) -> Result<()> {
     if path.exists() {
-        let bak = path.with_extension("json.agentlink-backup");
+        let bak = path.with_extension("json.agentdove-backup");
         if !bak.exists() {
             std::fs::copy(path, &bak)?;
         }
@@ -302,7 +302,7 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.agentlink-tmp");
+    let tmp = path.with_extension("json.agentdove-tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(v)? + "\n")?;
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -342,7 +342,7 @@ pub fn state(agent: Agent, paths: &Paths) -> State {
     }
 }
 
-/// Registers agentlink with an agent, replacing any previous registration.
+/// Registers agentdove with an agent, replacing any previous registration.
 pub fn register(agent: Agent, paths: &Paths) -> Result<()> {
     if !agent.installed() {
         bail!("{} is not installed", agent.display());

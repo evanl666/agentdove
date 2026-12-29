@@ -179,7 +179,7 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             anyhow::bail!(
-                "{} was created by a newer agentlink (schema {version}); please upgrade agentlink",
+                "{} was created by a newer agentdove (schema {version}); please upgrade agentdove",
                 path.display()
             );
         }
@@ -577,7 +577,7 @@ impl Store {
     /// Cancels an outstanding invite by id prefix. Returns how many matched.
     pub fn remove_invite(&self, id: &str) -> Result<usize> {
         if id.len() < 4 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
-            anyhow::bail!("invalid invite id {id:?} (see `agentlink invite ls`)");
+            anyhow::bail!("invalid invite id {id:?} (see `agentdove invite ls`)");
         }
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM invites WHERE token_hash LIKE ?1 || '%'",
@@ -938,7 +938,7 @@ mod tests {
     use super::*;
 
     fn mem() -> Store {
-        let p = std::env::temp_dir().join(format!("agentlink-store-{}.db", new_id()));
+        let p = std::env::temp_dir().join(format!("agentdove-store-{}.db", new_id()));
         let s = Store::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         s
@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn migrates_v1_database() {
-        let p = std::env::temp_dir().join(format!("agentlink-mig-{}.db", new_id()));
+        let p = std::env::temp_dir().join(format!("agentdove-mig-{}.db", new_id()));
         {
             let c = Connection::open(&p).unwrap();
             c.execute_batch(
@@ -966,7 +966,7 @@ mod tests {
             c.pragma_update(None, "user_version", 99).unwrap();
         }
         let err = Store::open(&p).err().unwrap().to_string();
-        assert!(err.contains("newer agentlink"), "{err}");
+        assert!(err.contains("newer agentdove"), "{err}");
         let _ = std::fs::remove_file(&p);
     }
 

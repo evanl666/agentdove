@@ -1,4 +1,4 @@
-//! Starts the agentlink daemon at login so peers can reach this machine and
+//! Starts the agentdove daemon at login so peers can reach this machine and
 //! messages arrive even when no agent is running.
 //! macOS: a launchd LaunchAgent. Linux: a systemd user service.
 
@@ -8,14 +8,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::Paths;
 
-/// Distinct per agentlink home so test/secondary identities do not collide.
+/// Distinct per agentdove home so test/secondary identities do not collide.
 pub fn label(paths: &Paths) -> String {
-    let default = dirs::home_dir().map(|h| h.join(".agentlink"));
-    if std::env::var_os("AGENTLINK_HOME").is_none() || default.as_deref() == Some(paths.home.as_path()) {
-        "dev.agentlink.daemon".to_string()
+    let default = dirs::home_dir().map(|h| h.join(".agentdove"));
+    if std::env::var_os("AGENTDOVE_HOME").is_none() || default.as_deref() == Some(paths.home.as_path()) {
+        "dev.agentdove.daemon".to_string()
     } else {
         let h = blake3::hash(paths.home.to_string_lossy().as_bytes()).to_hex();
-        format!("dev.agentlink.daemon.{}", &h[..10])
+        format!("dev.agentdove.daemon.{}", &h[..10])
     }
 }
 
@@ -56,7 +56,7 @@ pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
   <key>ProgramArguments</key>
   <array><string>{exe}</string><string>up</string></array>
   <key>EnvironmentVariables</key>
-  <dict><key>AGENTLINK_HOME</key><string>{home}</string></dict>
+  <dict><key>AGENTDOVE_HOME</key><string>{home}</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
@@ -104,7 +104,7 @@ pub fn disable(paths: &Paths) -> Result<bool> {
 
 #[cfg(not(target_os = "macos"))]
 fn unit_name(paths: &Paths) -> String {
-    format!("{}.service", label(paths).replace("dev.agentlink.daemon", "agentlink"))
+    format!("{}.service", label(paths).replace("dev.agentdove.daemon", "agentdove"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -133,16 +133,16 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output> {
 pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
     let probe = systemctl(&["show-environment"]);
     if !matches!(&probe, Ok(o) if o.status.success()) {
-        bail!("no systemd user session here; run `agentlink start` from your shell profile instead");
+        bail!("no systemd user session here; run `agentdove start` from your shell profile instead");
     }
     let path = unit_path(paths)?;
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let content = format!(
-        "[Unit]\nDescription=agentlink daemon\nAfter=network-online.target\n\n\
+        "[Unit]\nDescription=agentdove daemon\nAfter=network-online.target\n\n\
          [Service]\nExecStart={} up\nEnvironment={}\nRestart=on-failure\nRestartSec=10\n\n\
          [Install]\nWantedBy=default.target\n",
         quote(&exe.to_string_lossy()),
-        quote(&format!("AGENTLINK_HOME={}", paths.home.display())),
+        quote(&format!("AGENTDOVE_HOME={}", paths.home.display())),
     );
     std::fs::create_dir_all(path.parent().expect("has parent"))?;
     std::fs::write(&path, content)?;

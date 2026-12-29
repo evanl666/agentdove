@@ -5,7 +5,7 @@ fn main() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    println!("cargo:rustc-env=AGENTLINK_BUILD_ID={ts}");
+    println!("cargo:rustc-env=AGENTDOVE_BUILD_ID={ts}");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
 }

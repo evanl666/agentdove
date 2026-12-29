@@ -114,13 +114,13 @@ impl From<rusqlite::Error> for PErr {
 
 type PResult<T> = std::result::Result<T, PErr>;
 
-/// Invite codes (compact binary, base64url, prefix `al2`):
+/// Invite codes (compact binary, base64url, prefix `ad2`):
 ///   version(2) | flags | inviter public key (32) | single-use token (16)
 ///   | [n0 relay region] | [custom relay URL] | [direct addresses]
 /// They carry the inviter's key (so the joiner authenticates the inviter), how
 /// to reach it, and a 128-bit secret. IP addresses are only included when no
 /// relay is available, so codes pasted in chats do not leak network details.
-pub const INVITE_PREFIX: &str = "al2";
+pub const INVITE_PREFIX: &str = "ad2";
 const N0_RELAY_SUFFIX: &str = ".relay.n0.iroh.link";
 const F_N0_RELAY: u8 = 1;
 const F_RELAY_URL: u8 = 2;
@@ -187,7 +187,7 @@ pub fn decode_invite(code: &str) -> Result<(EndpointAddr, String)> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let body = code
         .strip_prefix(INVITE_PREFIX)
-        .context("not an agentlink invite code (it should start with al2)")?;
+        .context("not an agentdove invite code (it should start with ad2)")?;
     let corrupt = || anyhow!("invite code is corrupted (was it copied completely?)");
     let buf = data_encoding::BASE64URL_NOPAD
         .decode(body.as_bytes())
@@ -341,7 +341,7 @@ impl Node {
                 anyhow!("unknown peer {who:?}; known peers: {}", {
                     let names: Vec<String> =
                         db.contacts().unwrap_or_default().into_iter().map(|c| c.name).collect();
-                    if names.is_empty() { "(none yet — pair with `agentlink invite` / `agentlink join`)".to_string() } else { names.join(", ") }
+                    if names.is_empty() { "(none yet — pair with `agentdove invite` / `agentdove join`)".to_string() } else { names.join(", ") }
                 })
             })?,
         };
@@ -412,7 +412,7 @@ impl Node {
         }
         let name = self.peer_label(peer);
         let preview = clean_text(preview, 140).replace(['\n', '\t'], " ");
-        notify::notify(&format!("agentlink: {what} from {name}"), &preview);
+        notify::notify(&format!("agentdove: {what} from {name}"), &preview);
     }
 
     // =====================================================================
@@ -648,12 +648,12 @@ impl Node {
             .map(|g| format!(" with {} access to '{}'", g.mode, g.share))
             .unwrap_or_default();
         let body = format!(
-            "{} ({}) joined using your invite{access}. Remove them any time with `agentlink peers rm {}`.",
+            "{} ({}) joined using your invite{access}. Remove them any time with `agentdove peers rm {}`.",
             contact.name,
             short_id(&peer_s),
             contact.name
         );
-        notify::notify("agentlink: new peer", &body);
+        notify::notify("agentdove: new peer", &body);
         self.local_notice(&peer_s, body, Some(json!({"type": "peer_joined"})));
         Ok(Resp::Invited {
             name: self.name.clone(),
@@ -794,8 +794,8 @@ impl Node {
         // Peer-written text (the reason) is kept out of the trusted notice body.
         let body = format!(
             "{peer_name} requests {} access to your share '{}'. Only a human may decide: use the \
-             dialog, or `agentlink requests` (shows their stated reason) then `agentlink approve {}` \
-             or `agentlink deny {}`.",
+             dialog, or `agentdove requests` (shows their stated reason) then `agentdove approve {}` \
+             or `agentdove deny {}`.",
             req.mode, req.share, req.id, req.id
         );
         self.local_notice(
@@ -812,11 +812,11 @@ impl Node {
 
     fn prompt_approval(self: &Arc<Self>, req: RequestRow, peer_name: String, share_path: String) {
         let summary = format!(
-            "{peer_name} requests {} access to '{}'. Run: agentlink approve {}",
+            "{peer_name} requests {} access to '{}'. Run: agentdove approve {}",
             req.mode, req.share, req.id
         );
         if !notify::dialogs_enabled() {
-            notify::notify("agentlink: access request", &summary);
+            notify::notify("agentdove: access request", &summary);
             return;
         }
         let node = self.clone();
@@ -829,7 +829,7 @@ impl Node {
             let text = format!(
                 "\"{peer_name}\" (key {}…) is asking for {} access to your shared folder \"{}\":\n{}\n\n\
                  Their reason (written by them, may be misleading):\n{}\n\n\
-                 You can also decide later in a terminal:\n  agentlink approve {}\n  agentlink deny {}",
+                 You can also decide later in a terminal:\n  agentdove approve {}\n  agentdove deny {}",
                 short_id(&req.peer),
                 req.mode.as_str().to_uppercase(),
                 req.share,
@@ -842,7 +842,7 @@ impl Node {
                 Mode::Write => &["Deny", "Allow read only", "Allow write"],
                 Mode::Read => &["Deny", "Allow read"],
             };
-            let secs = std::env::var("AGENTLINK_DIALOG_TIMEOUT")
+            let secs = std::env::var("AGENTDOVE_DIALOG_TIMEOUT")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(600)
@@ -861,7 +861,7 @@ impl Node {
                     }
                 }
                 // Dialog timed out (owner away): leave a reminder.
-                None => notify::notify("agentlink: access request waiting", &summary),
+                None => notify::notify("agentdove: access request waiting", &summary),
             }
         });
     }
@@ -1004,7 +1004,7 @@ impl Node {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let tmp = target.with_file_name(format!(".{fname}.agentlink-tmp-{}", new_id()));
+        let tmp = target.with_file_name(format!(".{fname}.agentdove-tmp-{}", new_id()));
         let result: Result<()> = async {
             let mut f = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -1256,7 +1256,7 @@ impl Node {
         let label = self.peer_label(&id.to_string());
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
             .await
-            .map_err(|_| anyhow!("timed out connecting to {label} (is its agentlink daemon running?)"))?
+            .map_err(|_| anyhow!("timed out connecting to {label} (is its agentdove daemon running?)"))?
             .map_err(|e| net_err(&label, &anyhow!(e)))?;
         self.conns.lock().await.insert(id, conn.clone());
         let announce = conn.clone();
@@ -1617,8 +1617,8 @@ impl Node {
             Some((Kind::File, _, _)) | None => {}
             Some(_) => bail!("destination exists and is not a regular file"),
         }
-        let partial = format!("{fname}.agentlink-partial");
-        let marker = format!("{fname}.agentlink-partial.json");
+        let partial = format!("{fname}.agentdove-partial");
+        let marker = format!("{fname}.agentdove-partial.json");
         let want = json!({"size": entry.size, "mtime": entry.mtime, "share": share, "path": rpath, "peer": id.to_string()})
             .to_string();
         for attempt in 0..2 {
@@ -2049,7 +2049,7 @@ impl Node {
             Some((Kind::File, _)) | None => {}
             Some(_) => bail!("{shown} exists and is not a regular file"),
         }
-        let tmp = format!(".{name}.agentlink-tmp-{}", new_id());
+        let tmp = format!(".{name}.agentdove-tmp-{}", new_id());
         let mut out = leaf.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
         let n = std::io::copy(&mut src, &mut out);
         let n = match n {
@@ -2526,7 +2526,7 @@ impl Node {
         let mode = match (&share, mode) {
             (Some(s), m) => {
                 if self.db().share(s)?.is_none() {
-                    bail!("no share named '{s}' (create it with `agentlink share add`)");
+                    bail!("no share named '{s}' (create it with `agentdove share add`)");
                 }
                 Some(m.unwrap_or(Mode::Read))
             }
@@ -2577,7 +2577,7 @@ impl Node {
         // Invites are single use, so never retry; use a dedicated connection.
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inviter.clone(), ALPN))
             .await
-            .map_err(|_| anyhow!("timed out connecting to the inviter (is their agentlink running?)"))?
+            .map_err(|_| anyhow!("timed out connecting to the inviter (is their agentdove running?)"))?
             .map_err(|e| net_err("the inviter", &anyhow!(e)))?;
         let resp: Result<Resp> = async {
             let (mut s, mut r) = conn.open_bi().await?;
@@ -2639,7 +2639,7 @@ fn net_err(peer: &str, e: &anyhow::Error) -> anyhow::Error {
     } else if s.contains("closed by peer") || s.contains("aborted by peer") || s.contains("closed by remote") {
         anyhow!("the connection was closed by {peer}")
     } else if s.contains("timed out") || s.contains("timeout") {
-        anyhow!("the connection to {peer} timed out (is its agentlink daemon running?)")
+        anyhow!("the connection to {peer} timed out (is its agentdove daemon running?)")
     } else if s.contains("reset") {
         anyhow!("the connection to {peer} was reset")
     } else {
@@ -2945,7 +2945,7 @@ mod tests {
 
     #[test]
     fn search_respects_sandbox_and_budgets() {
-        let base = std::env::temp_dir().join(format!("agentlink-search-{}", new_id()));
+        let base = std::env::temp_dir().join(format!("agentdove-search-{}", new_id()));
         let root = base.join("share");
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/notes.md"), "intro\nThe Launch date is Oct 14\nend").unwrap();

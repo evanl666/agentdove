@@ -16,11 +16,11 @@ pub struct Paths {
 
 impl Paths {
     pub fn resolve() -> Result<Self> {
-        let home = match std::env::var_os("AGENTLINK_HOME") {
+        let home = match std::env::var_os("AGENTDOVE_HOME") {
             Some(h) if !h.is_empty() => PathBuf::from(h),
             _ => dirs::home_dir()
                 .context("cannot determine home directory")?
-                .join(".agentlink"),
+                .join(".agentdove"),
         };
         let home = if home.is_absolute() {
             home
@@ -38,7 +38,7 @@ impl Paths {
     }
 
     pub fn socket(&self) -> PathBuf {
-        self.home.join("agentlink.sock")
+        self.home.join("agentdove.sock")
     }
     pub fn db(&self) -> PathBuf {
         self.home.join("state.db")
@@ -64,17 +64,17 @@ impl Paths {
 pub struct Config {
     pub name: String,
     /// Custom relay servers (e.g. a self-hosted iroh-relay). Empty = n0 defaults.
-    /// Overridable with AGENTLINK_RELAYS (comma separated).
+    /// Overridable with AGENTDOVE_RELAYS (comma separated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<String>,
-    /// Set once agentlink has been connected to the local coding agents.
+    /// Set once agentdove has been connected to the local coding agents.
     #[serde(default)]
     pub agents_connected: bool,
 }
 
 impl Config {
     pub fn relay_urls(&self) -> Result<Vec<iroh::RelayUrl>> {
-        let list: Vec<String> = match std::env::var("AGENTLINK_RELAYS") {
+        let list: Vec<String> = match std::env::var("AGENTDOVE_RELAYS") {
             Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_string()).collect(),
             _ => self.relays.clone(),
         };

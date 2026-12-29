@@ -1,4 +1,4 @@
-//! Wire protocol spoken between agentlink nodes over iroh (QUIC + TLS 1.3,
+//! Wire protocol spoken between agentdove nodes over iroh (QUIC + TLS 1.3,
 //! peers authenticated by their Ed25519 public keys).
 //!
 //! Every request uses its own bidirectional stream:
@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const ALPN: &[u8] = b"agentlink/0";
+pub const ALPN: &[u8] = b"agentdove/0";
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_REASON_BYTES: usize = 2 * 1024;

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use agentlink::{
+use agentdove::{
     autostart,
     config::{self, Paths},
     daemon, ipc,
@@ -16,10 +16,10 @@ use agentlink::{
 
 #[derive(Parser)]
 #[command(
-    name = "agentlink",
+    name = "agentdove",
     version,
     about = "Let AI agents on different machines talk and share folders, with owner-approved access.",
-    after_help = "Quick start:\n  on the machine with the files:   agentlink share ./my-folder\n  on the other machine:            agentlink join <code>\n\nThen ask your agent, e.g. \"list the files <peer> shared with me\".\nTrouble? agentlink doctor.  State lives in ~/.agentlink (AGENTLINK_HOME)."
+    after_help = "Quick start:\n  on the machine with the files:   agentdove share ./my-folder\n  on the other machine:            agentdove join <code>\n\nThen ask your agent, e.g. \"list the files <peer> shared with me\".\nTrouble? agentdove doctor.  State lives in ~/.agentdove (AGENTDOVE_HOME)."
 )]
 struct Cli {
     /// Print raw JSON output.
@@ -48,7 +48,7 @@ enum Cmd {
     /// Run the MCP server on stdio (used by Claude Code, Codex, Copilot, ...).
     #[command(hide = true)]
     Mcp,
-    /// Connect agentlink to your coding agents (all detected ones by default).
+    /// Connect agentdove to your coding agents (all detected ones by default).
     Setup {
         /// claude, codex, copilot, cursor, gemini, or json (print config).
         agents: Vec<String>,
@@ -59,7 +59,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Start agentlink at login so peers can reach you: on | off | status.
+    /// Start agentdove at login so peers can reach you: on | off | status.
     Autostart { action: Option<String> },
     /// Check that everything works and explain how to fix what doesn't.
     Doctor,
@@ -105,13 +105,13 @@ enum Cmd {
     Join {
         code: String,
         /// What to call the other machine here (default: its own name).
-        /// To change your own name use `agentlink init --name`.
+        /// To change your own name use `agentdove init --name`.
         #[arg(long = "peer-name", alias = "as", value_name = "NAME")]
         as_name: Option<String>,
-        /// Do not connect agentlink to the coding agents on this machine.
+        /// Do not connect agentdove to the coding agents on this machine.
         #[arg(long)]
         no_setup: bool,
-        /// Do not start agentlink at login.
+        /// Do not start agentdove at login.
         #[arg(long)]
         no_autostart: bool,
     },
@@ -151,7 +151,7 @@ enum Cmd {
     },
     /// List access you granted and access you hold.
     Grants,
-    /// Revoke a grant by id (see `agentlink grants`).
+    /// Revoke a grant by id (see `agentdove grants`).
     Revoke { id: String },
     /// Send a message to a peer.
     Send {
@@ -172,7 +172,7 @@ enum Cmd {
         #[arg(long)]
         reply_to: Option<String>,
     },
-    /// Save a file someone sent you (id from `agentlink inbox`).
+    /// Save a file someone sent you (id from `agentdove inbox`).
     Save {
         id: String,
         /// Destination (default: current directory).
@@ -202,7 +202,7 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 30)]
         limit: usize,
     },
-    /// Update agentlink to the latest release.
+    /// Update agentdove to the latest release.
     Update,
     /// Search a peer's shared folder (file names and contents).
     Search {
@@ -309,7 +309,7 @@ struct ShareArgs {
     /// Only share; do not create an invite code.
     #[arg(long)]
     no_invite: bool,
-    /// Do not start agentlink at login.
+    /// Do not start agentdove at login.
     #[arg(long)]
     no_autostart: bool,
 }
@@ -363,7 +363,7 @@ const AGENT_ENV_VARS: &[&str] = &[
 fn require_human(action: &str) -> Result<()> {
     if let Some(v) = AGENT_ENV_VARS.iter().find(|v| std::env::var_os(v).is_some()) {
         bail!(
-            "`agentlink {action}` changes who can access this machine, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it."
+            "`agentdove {action}` changes who can access this machine, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it."
         );
     }
     Ok(())
@@ -420,8 +420,8 @@ fn abs(p: &std::path::Path) -> Result<PathBuf> {
 
 fn main() {
     let cli = Cli::parse();
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AGENTLINK_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("agentlink=info,iroh=warn"));
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AGENTDOVE_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("agentdove=info,iroh=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -466,7 +466,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
             let key = config::load_or_create_key(&paths)?;
             if ipc::daemon_running(&paths).await {
-                eprintln!("note: run `agentlink stop` so a name change takes effect");
+                eprintln!("note: run `agentdove stop` so a name change takes effect");
             }
             let v = json!({"name": cfg.name, "id": key.public().to_string(), "home": paths.home});
             if json_out {
@@ -483,18 +483,18 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
         Cmd::Up => daemon::run(paths).await?,
         Cmd::Start => {
             ipc::ensure_daemon(&paths).await?;
-            println!("agentlink daemon running");
+            println!("agentdove daemon running");
         }
         Cmd::Stop => {
             if !ipc::daemon_running(&paths).await {
-                println!("agentlink daemon is not running");
+                println!("agentdove daemon is not running");
                 return Ok(());
             }
             ipc::call(&paths, &Ctl::Shutdown).await?;
             if !ipc::wait_stopped(&paths, Duration::from_secs(15)).await {
                 bail!("daemon did not stop within 15s");
             }
-            println!("agentlink daemon stopped");
+            println!("agentdove daemon stopped");
         }
         Cmd::Status => {
             let v = call(Ctl::Status).await?;
@@ -528,7 +528,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if json_out {
                 print_json(&v);
             } else if list.is_empty() {
-                println!("You are not sharing anything. Share a folder with `agentlink share <folder>`.");
+                println!("You are not sharing anything. Share a folder with `agentdove share <folder>`.");
             } else {
                 for sh in list {
                     println!(
@@ -547,7 +547,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                             .map(|t| format!(", expires {}", ago(t)))
                             .unwrap_or_default();
                         println!(
-                            "    {} can {}{}   (revoke: agentlink revoke {})",
+                            "    {} can {}{}   (revoke: agentdove revoke {})",
                             s(&a["peer"]),
                             s(&a["mode"]),
                             exp,
@@ -588,7 +588,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         i["access_seconds"].as_i64().map(|t| format!(", access lasts {}", humantime::format_duration(Duration::from_secs(t.max(0) as u64)))).unwrap_or_default(),
                     );
                 }
-                println!("Cancel one with: agentlink invite rm <id>");
+                println!("Cancel one with: agentdove invite rm <id>");
             }
         }
         Cmd::Invite { cmd: Some(InviteCmd::Rm { id }), .. } => {
@@ -665,7 +665,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 Some(sh) => println!("    \"List the files {peer} shared with me in '{sh}'.\""),
                 None => println!("    \"Send {peer} a message saying hello.\""),
             }
-            println!("or from the terminal:  agentlink shares {peer}");
+            println!("or from the terminal:  agentdove shares {peer}");
         }
         Cmd::Peers { cmd } => match cmd.unwrap_or(PeersCmd::Ls) {
             PeersCmd::Ls => {
@@ -674,7 +674,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 if json_out {
                     print_json(&v);
                 } else if list.is_empty() {
-                    println!("No peers yet. Pair with `agentlink invite` on one machine and `agentlink join <code>` on the other.");
+                    println!("No peers yet. Pair with `agentdove invite` on one machine and `agentdove join <code>` on the other.");
                 } else {
                     for p in list {
                         let seen = p["last_seen"]
@@ -739,7 +739,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     println!("    reason (written by them): {}", s(&r["reason"]));
                     if r["status"] == json!("pending") {
                         println!(
-                            "    agentlink approve {0}   |   agentlink deny {0}",
+                            "    agentdove approve {0}   |   agentdove deny {0}",
                             s(&r["id"])
                         );
                     }
@@ -1023,7 +1023,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
                     );
                     if tag == "file" {
-                        println!("    {} ({} bytes) — save with: agentlink save {}", s(&m["file"]), m["size"], s(&m["id"]));
+                        println!("    {} ({} bytes) — save with: agentdove save {}", s(&m["file"]), m["size"], s(&m["id"]));
                     }
                     for line in s(&m["body"]).lines() {
                         println!("    {line}");
@@ -1043,7 +1043,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 for sh in shares {
                     let acc = match sh["access"].as_str() {
                         Some(m) => format!("you can {m}"),
-                        None => "no access yet (use `agentlink request`)".into(),
+                        None => "no access yet (use `agentdove request`)".into(),
                     };
                     println!("{}  — {}", s(&sh["name"]), acc);
                 }
@@ -1101,7 +1101,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     }
                 } else if let Some(b) = v["base64"].as_str() {
                     if tty {
-                        bail!("binary file; use `agentlink fetch` or redirect output to a file");
+                        bail!("binary file; use `agentdove fetch` or redirect output to a file");
                     }
                     out.write_all(&data_encoding::BASE64.decode(b.as_bytes())?)?;
                 }
@@ -1205,7 +1205,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("You already have {} access.", s(&v["grant"]["mode"]));
             } else {
                 println!(
-                    "Request {} sent to {}; waiting for their approval. Check `agentlink inbox`.",
+                    "Request {} sent to {}; waiting for their approval. Check `agentdove inbox`.",
                     s(&v["request_id"]),
                     s(&v["peer"])
                 );
@@ -1242,12 +1242,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Where `curl … | sh` fetches the installer from. Overridable for mirrors
-/// and tests with AGENTLINK_INSTALL_URL.
+/// and tests with AGENTDOVE_INSTALL_URL.
 const DEFAULT_INSTALL_URL: &str =
-    "https://github.com/evanl666/agentlink/releases/latest/download/install.sh";
+    "https://github.com/evanl666/agentdove/releases/latest/download/install.sh";
 
 fn install_url() -> String {
-    std::env::var("AGENTLINK_INSTALL_URL").unwrap_or_else(|_| DEFAULT_INSTALL_URL.to_string())
+    std::env::var("AGENTDOVE_INSTALL_URL").unwrap_or_else(|_| DEFAULT_INSTALL_URL.to_string())
 }
 
 fn env_flag(name: &str) -> bool {
@@ -1256,10 +1256,10 @@ fn env_flag(name: &str) -> bool {
 
 fn print_invite(v: &Value) {
     let code = s(&v["code"]);
-    println!("On the other machine, run:\n\n    agentlink join {code}\n");
-    println!("No agentlink there yet? This installs it and joins in one step:\n");
+    println!("On the other machine, run:\n\n    agentdove join {code}\n");
+    println!("No agentdove there yet? This installs it and joins in one step:\n");
     println!("    curl -fsSL {} | sh -s -- join {code}\n", install_url());
-    println!("(or, with Node.js:  npx -y agentlink join {code})\n");
+    println!("(or, with Node.js:  npx -y agentdove join {code})\n");
     let uses = v["uses"].as_u64().unwrap_or(1);
     let access = match v["access_seconds"].as_i64() {
         Some(secs) => format!(" Access ends {} after it is used.", humantime::format_duration(Duration::from_secs(secs.max(0) as u64))),
@@ -1271,17 +1271,17 @@ fn print_invite(v: &Value) {
         ago(v["expires_at"].as_i64().unwrap_or(0))
     );
     if v["reachable_via_relay"] != json!(true) {
-        println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now (see `agentlink doctor`).");
+        println!("\nwarning: not connected to a relay yet; only machines on your local network can use this code right now (see `agentdove doctor`).");
     }
 }
 
 /// Turns on start-at-login unless disabled; returns a line to show.
 async fn ensure_autostart(paths: &Paths) -> Option<String> {
-    if env_flag("AGENTLINK_NO_AUTOSTART") || autostart::is_enabled(paths) {
+    if env_flag("AGENTDOVE_NO_AUTOSTART") || autostart::is_enabled(paths) {
         return None;
     }
     Some(match autostart_on(paths).await {
-        Ok(()) => "✓ agentlink now starts at login, so peers can reach you (turn off: agentlink autostart off)".into(),
+        Ok(()) => "✓ agentdove now starts at login, so peers can reach you (turn off: agentdove autostart off)".into(),
         Err(e) => format!("! could not set up start at login: {}", clean_text(&format!("{e:#}"), 300)),
     })
 }
@@ -1304,9 +1304,9 @@ async fn autostart_on(paths: &Paths) -> Result<()> {
     result
 }
 
-/// Connects agentlink to every installed coding agent (idempotent).
+/// Connects agentdove to every installed coding agent (idempotent).
 fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
-    if env_flag("AGENTLINK_NO_AUTOSETUP") && !force {
+    if env_flag("AGENTDOVE_NO_AUTOSETUP") && !force {
         return Vec::new();
     }
     let mut lines = Vec::new();
@@ -1316,7 +1316,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
             setup::State::NotInstalled => continue,
             setup::State::Configured => {
                 found = true;
-                lines.push(format!("✓ {} can use agentlink", agent.display()));
+                lines.push(format!("✓ {} can use agentdove", agent.display()));
             }
             setup::State::NotConfigured | setup::State::Outdated => {
                 found = true;
@@ -1338,7 +1338,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     if !found {
         lines.push(
             "- No supported coding agent found (Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI); \
-             for another MCP client, `agentlink setup json` prints its config."
+             for another MCP client, `agentdove setup json` prints its config."
                 .into(),
         );
     }
@@ -1404,29 +1404,29 @@ async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
     match action.unwrap_or("status") {
         "on" | "enable" => {
             autostart_on(paths).await?;
-            println!("✓ agentlink starts at login (and is running now).");
+            println!("✓ agentdove starts at login (and is running now).");
         }
         "off" | "disable" => {
             if autostart::disable(paths)? {
-                println!("✓ agentlink no longer starts at login.");
+                println!("✓ agentdove no longer starts at login.");
             } else {
-                println!("agentlink was not set to start at login.");
+                println!("agentdove was not set to start at login.");
             }
         }
         "status" => println!(
             "start at login: {}",
-            if autostart::is_enabled(paths) { "on" } else { "off (agentlink autostart on)" }
+            if autostart::is_enabled(paths) { "on" } else { "off (agentdove autostart on)" }
         ),
         other => bail!("unknown action {other:?}; use on, off or status"),
     }
     Ok(())
 }
 
-/// `agentlink share <folder>`: share (or reuse the share of) a folder, invite.
+/// `agentdove share <folder>`: share (or reuse the share of) a folder, invite.
 async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
     require_human("share")?;
     let Some(path) = args.path else {
-        bail!("which folder? usage: agentlink share <folder>   (or: agentlink share ls)");
+        bail!("which folder? usage: agentdove share <folder>   (or: agentdove share ls)");
     };
     let path = std::fs::canonicalize(abs(&path)?)
         .with_context(|| format!("{} does not exist", path.display()))?;
@@ -1467,7 +1467,7 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
             n
         }
         Some(n) => bail!(
-            "this folder is already shared as '{n}'; use that name, or run `agentlink share rm {n}` first"
+            "this folder is already shared as '{n}'; use that name, or run `agentdove share rm {n}` first"
         ),
         None => {
             let base = match &args.name {
@@ -1547,14 +1547,14 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// `agentlink` with no arguments: where am I, what next.
+/// `agentdove` with no arguments: where am I, what next.
 async fn overview(paths: &Paths, json_out: bool) -> Result<()> {
     let v = ipc::call_auto(paths, &Ctl::Status).await?;
     if json_out {
         print_json(&v);
         return Ok(());
     }
-    println!("agentlink {} — connect AI agents across machines\n", env!("CARGO_PKG_VERSION"));
+    println!("agentdove {} — connect AI agents across machines\n", env!("CARGO_PKG_VERSION"));
     println!(
         "This machine: {}  ({})",
         s(&v["name"]),
@@ -1566,15 +1566,15 @@ async fn overview(paths: &Paths, json_out: bool) -> Result<()> {
     );
     if v["peers"] == json!(0) {
         println!("\nGet started:");
-        println!("  agentlink share <folder>   share a folder; prints a code for the other machine");
-        println!("  agentlink join <code>      use a code someone sent you");
+        println!("  agentdove share <folder>   share a folder; prints a code for the other machine");
+        println!("  agentdove join <code>      use a code someone sent you");
     } else {
-        println!("\nUseful: agentlink peers · agentlink inbox · agentlink share ls · agentlink requests");
+        println!("\nUseful: agentdove peers · agentdove inbox · agentdove share ls · agentdove requests");
     }
     if v["pending_requests"].as_u64().unwrap_or(0) > 0 {
-        println!("\nSomeone is waiting for your approval: agentlink requests");
+        println!("\nSomeone is waiting for your approval: agentdove requests");
     }
-    println!("\nConnect your agents: agentlink setup   ·   Something wrong? agentlink doctor");
+    println!("\nConnect your agents: agentdove setup   ·   Something wrong? agentdove doctor");
     Ok(())
 }
 
@@ -1586,22 +1586,22 @@ async fn doctor(paths: &Paths) -> Result<()> {
         println!("✗ {m}");
     };
     let exe = setup::running_exe()?;
-    ok(format!("agentlink {} at {}", env!("CARGO_PKG_VERSION"), exe.display()));
+    ok(format!("agentdove {} at {}", env!("CARGO_PKG_VERSION"), exe.display()));
     if let Some(latest) = tokio::task::spawn_blocking(latest_release).await.ok().flatten() {
         if newer(&latest, env!("CARGO_PKG_VERSION")) && !setup::is_ephemeral(&exe) {
-            println!("! agentlink {latest} is available: {}", setup::update_command(&exe));
+            println!("! agentdove {latest} is available: {}", setup::update_command(&exe));
         }
     }
     // With npm, PATH holds npm's launcher script, which runs this binary.
     let ours = |p: &std::path::Path| {
         std::fs::canonicalize(p).is_ok_and(|c| {
-            c == exe || (c.ends_with("agentlink/bin/agentlink.js") && setup::channel(&exe) == setup::Channel::Npm)
+            c == exe || (c.ends_with("agentdove/bin/agentdove.js") && setup::channel(&exe) == setup::Channel::Npm)
         })
     };
-    match setup::which("agentlink") {
-        Some(p) if ours(&p) => ok("`agentlink` is on your PATH".into()),
-        Some(p) => println!("! another agentlink is first on your PATH: {}", p.display()),
-        None => println!("! `agentlink` is not on your PATH (agents use the full path, so this only affects typing it)"),
+    match setup::which("agentdove") {
+        Some(p) if ours(&p) => ok("`agentdove` is on your PATH".into()),
+        Some(p) => println!("! another agentdove is first on your PATH: {}", p.display()),
+        None => println!("! `agentdove` is not on your PATH (agents use the full path, so this only affects typing it)"),
     }
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(&paths.home) {
@@ -1640,7 +1640,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
     if autostart::is_enabled(paths) {
         ok("starts at login".into());
     } else {
-        println!("! does not start at login, so peers cannot reach you after a restart (agentlink autostart on)");
+        println!("! does not start at login, so peers cannot reach you after a restart (agentdove autostart on)");
     }
     let mut any_agent = false;
     for agent in setup::ALL {
@@ -1648,20 +1648,20 @@ async fn doctor(paths: &Paths) -> Result<()> {
             setup::State::NotInstalled => {}
             setup::State::Configured => {
                 any_agent = true;
-                ok(format!("{} can use agentlink", agent.display()));
+                ok(format!("{} can use agentdove", agent.display()));
             }
             setup::State::NotConfigured => {
                 any_agent = true;
-                warn(format!("{} is installed but not connected: agentlink setup {}", agent.display(), agent.id()), &mut problems);
+                warn(format!("{} is installed but not connected: agentdove setup {}", agent.display(), agent.id()), &mut problems);
             }
             setup::State::Outdated => {
                 any_agent = true;
-                warn(format!("{} points at another agentlink install: agentlink setup {}", agent.display(), agent.id()), &mut problems);
+                warn(format!("{} points at another agentdove install: agentdove setup {}", agent.display(), agent.id()), &mut problems);
             }
         }
     }
     if !any_agent {
-        println!("- no supported coding agent found (agentlink setup json prints a config for others)");
+        println!("- no supported coding agent found (agentdove setup json prints a config for others)");
     }
     if status.is_some() {
         let shares = ipc::call(paths, &Ctl::MyShares).await.unwrap_or(Value::Null);
@@ -1670,7 +1670,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
             if std::path::Path::new(&p).is_dir() {
                 ok(format!("shared folder '{}' → {p}", s(&sh["name"])));
             } else {
-                warn(format!("shared folder '{}' is missing: {p} (agentlink share rm {})", s(&sh["name"]), s(&sh["name"])), &mut problems);
+                warn(format!("shared folder '{}' is missing: {p} (agentdove share rm {})", s(&sh["name"]), s(&sh["name"])), &mut problems);
             }
         }
         let peers = ipc::call(paths, &Ctl::Peers).await.unwrap_or(Value::Null);
@@ -1692,7 +1692,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
         for (n, r) in futures_join_all(checks).await {
             match r {
                 Ok(Ok(v)) => ok(format!("peer {n} reachable ({} ms)", v["rtt_ms"])),
-                _ => println!("! peer {n} is not reachable right now (offline, or its agentlink is not running)"),
+                _ => println!("! peer {n} is not reachable right now (offline, or its agentdove is not running)"),
             }
         }
     }
@@ -1720,7 +1720,7 @@ where
     out
 }
 
-const RELEASES_API: &str = "https://api.github.com/repos/evanl666/agentlink/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/evanl666/agentdove/releases/latest";
 
 /// Latest published version (without the leading "v"), best effort.
 fn latest_release() -> Option<String> {
@@ -1741,11 +1741,11 @@ fn newer(latest: &str, current: &str) -> bool {
 async fn update(paths: &Paths) -> Result<()> {
     let exe = setup::running_exe()?;
     if setup::is_ephemeral(&exe) {
-        println!("This agentlink was started by npx/uvx; run it as `npx -y agentlink@latest` or `uvx agent-link@latest` to get the latest release.");
+        println!("This agentdove was started by npx/uvx; run it as `npx -y agentdove@latest` or `uvx agentdove@latest` to get the latest release.");
         return Ok(());
     }
     if setup::channel(&exe) != setup::Channel::Standalone {
-        bail!("agentlink was installed with a package manager; update it with: {}", setup::update_command(&exe));
+        bail!("agentdove was installed with a package manager; update it with: {}", setup::update_command(&exe));
     }
     if exe.components().any(|c| c.as_os_str() == "target") {
         bail!("this is a development build ({}); update it with git pull && cargo build --release", exe.display());
@@ -1753,10 +1753,10 @@ async fn update(paths: &Paths) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     match latest_release() {
         Some(latest) if !newer(&latest, current) => {
-            println!("agentlink {current} is up to date.");
+            println!("agentdove {current} is up to date.");
             return Ok(());
         }
-        Some(latest) => println!("Updating agentlink {current} → {latest}..."),
+        Some(latest) => println!("Updating agentdove {current} → {latest}..."),
         None => println!("Could not check the latest version; reinstalling the latest release..."),
     }
     let dir = exe.parent().context("locating the install directory")?;
@@ -1771,9 +1771,9 @@ async fn update(paths: &Paths) -> Result<()> {
     }
     let mut child = std::process::Command::new("sh")
         .arg("-s")
-        .env("AGENTLINK_INSTALL_DIR", dir)
-        .env("AGENTLINK_NO_AUTOSETUP", "1")
-        .env("AGENTLINK_NO_MODIFY_PATH", "1")
+        .env("AGENTDOVE_INSTALL_DIR", dir)
+        .env("AGENTDOVE_NO_AUTOSETUP", "1")
+        .env("AGENTDOVE_NO_MODIFY_PATH", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -1797,7 +1797,7 @@ async fn update(paths: &Paths) -> Result<()> {
     // The new binary replaces the running (older) daemon on first contact.
     let _ = std::process::Command::new(&exe)
         .arg("status")
-        .env("AGENTLINK_HOME", &paths.home)
+        .env("AGENTDOVE_HOME", &paths.home)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

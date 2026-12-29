@@ -1,14 +1,15 @@
-# agentlink
+# 🕊️ agentdove
 
-Let AI agents on different machines talk to each other and work with folders their
-owners chose to share — with access that a human approves.
+A carrier dove for your AI agents. Let agents on different machines talk to each
+other, hand off what they learned, and work with folders their owners chose to
+share — with access that a human approves.
 
 ```
  your laptop                                     a colleague's machine / server
  ┌──────────────────────┐   QUIC + TLS 1.3   ┌──────────────────────┐
  │ Claude Code / Codex  │◀──── end-to-end ──▶│ Codex / Copilot / …  │
- │   └─ agentlink (MCP) │     encrypted,     │   └─ agentlink (MCP) │
- │ agentlink daemon     │   peers identified │ agentlink daemon     │
+ │   └─ agentdove (MCP) │     encrypted,     │   └─ agentdove (MCP) │
+ │ agentdove daemon     │   peers identified │ agentdove daemon     │
  │   ./out  (shared)    │   by public keys   │   ./data (shared)    │
  └──────────────────────┘                    └──────────────────────┘
 ```
@@ -24,24 +25,23 @@ owners chose to share — with access that a human approves.
 One line, no Rust, no sudo (macOS and Linux):
 
 ```sh
-curl -fsSL https://github.com/evanl666/agentlink/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
 ```
 
 It installs a single binary into `~/.local/bin`, adds it to your PATH, and connects
-agentlink to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
+agentdove to the coding agents it finds (Claude Code, Codex, GitHub Copilot CLI,
 Cursor, Gemini CLI). You can also simply ask your agent to run that command.
-`agentlink update` upgrades in place (`agentlink doctor` tells you when a new
+`agentdove update` upgrades in place (`agentdove doctor` tells you when a new
 release is out).
 
 Or use a package manager (same binary, nothing to compile):
 
 ```sh
-npm install -g agentlink        # or without installing: npx -y agentlink <command>
-uv tool install agent-link      # or: pipx install agent-link, or uvx agent-link <command>
+npm install -g agentdove        # or without installing: npx -y agentdove <command>
+uv tool install agentdove       # or: pipx install agentdove, or uvx agentdove <command>
 ```
 
-The PyPI package is called `agent-link`; the command is `agentlink` either way.
-When run through `npx`/`uvx`, agentlink keeps a copy in `~/.local/bin` for your
+When run through `npx`/`uvx`, agentdove keeps a copy in `~/.local/bin` for your
 agents and the login item, because those caches get cleaned. From source:
 `cargo install --path .`
 
@@ -50,26 +50,27 @@ agents and the login item, because those caches get cleaned. From source:
 On the machine with the files:
 
 ```sh
-agentlink share ./my-folder
+agentdove share ./my-folder
 ```
 
-It prints one line for the other machine, which installs agentlink there if needed
+It prints one line for the other machine, which installs agentdove there if needed
 and pairs in one step:
 
 ```sh
-curl -fsSL …/install.sh | sh -s -- join al2…      # or, if installed: agentlink join al2…
+curl -fsSL …/install.sh | sh -s -- join ad2…      # or, if installed: agentdove join ad2…
+npx -y agentdove join ad2…                        # or with Node.js, nothing to install
 ```
 
-That's it. Both machines start agentlink at login, and the agents on both sides can
+That's it. Both machines start agentdove at login, and the agents on both sides can
 now use it. Ask your agent things like *"what did alice share with me?"*, *"search
 alice's notes for the launch date"*, or *"send bob a handoff summary of this task"*.
 
-Need write access? The agent (or you) asks: `agentlink request alice my-folder --write
+Need write access? The agent (or you) asks: `agentdove request alice my-folder --write
 --reason "add results"`. The owner gets a native dialog and a notification (or uses
-`agentlink requests` / `approve <id>` / `deny <id>`).
+`agentdove requests` / `approve <id>` / `deny <id>`).
 
-`agentlink` with no arguments shows where you are and what to do next;
-`agentlink doctor` checks everything and explains how to fix problems.
+`agentdove` with no arguments shows where you are and what to do next;
+`agentdove doctor` checks everything and explains how to fix problems.
 
 ## What agents can do (MCP tools)
 
@@ -90,13 +91,13 @@ Need write access? The agent (or you) asks: `agentlink request alice my-folder -
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
 auto-allow reads and ask before anything leaves the machine. For fully autonomous
-Codex runs: `default_tools_approval_mode = "approve"` under `[mcp_servers.agentlink]`.
+Codex runs: `default_tools_approval_mode = "approve"` under `[mcp_servers.agentdove]`.
 
 Agents **cannot** share folders, create invites, join peers, approve requests or
 grant access — those are owner decisions.
 
 The server also offers MCP **prompts** (slash commands in clients that support them,
-e.g. `/agentlink:handoff` in Claude Code): `handoff` (write a handoff document and
+e.g. `/agentdove:handoff` in Claude Code): `handoff` (write a handoff document and
 send it after you confirm), `ask` (ask a peer's agent and wait for the answer) and
 `catch-up` (summarize the conversation with a peer and what is still open).
 
@@ -111,35 +112,35 @@ send it after you confirm), `ask` (ask a peer's agent and wait for the answer) a
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
   `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
   local copy current.
-* **Team access** — `agentlink share ./kb --uses 5 --access-for 30d` gives a team a
-  single code; `agentlink invite ls` / `invite rm <id>` manage outstanding codes.
+* **Team access** — `agentdove share ./kb --uses 5 --access-for 30d` gives a team a
+  single code; `agentdove invite ls` / `invite rm <id>` manage outstanding codes.
 
 ## Works with agent orchestrators
 
-`agentlink setup` registers the MCP server at **user scope** for Claude Code, Codex
+`agentdove setup` registers the MCP server at **user scope** for Claude Code, Codex
 and Copilot CLI, so agents launched by orchestrators (Orca, Chief of Staff, …) and
-in any worktree get the tools automatically. For other tools, `agentlink setup json`
+in any worktree get the tools automatically. For other tools, `agentdove setup json`
 prints a standard `mcpServers` snippet, and every command supports `--json` for
 scripting.
 
 ## Commands
 
 ```
-agentlink                              overview and next steps
-agentlink share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
-agentlink share ls | share rm <name>
-agentlink join <code> [--peer-name NAME]
-agentlink invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
-agentlink peers [rm <peer> | rename <peer> <new>]      agentlink ping <peer>
-agentlink requests | approve <id> [--read-only] [--expires 2h] | deny <id>
-agentlink grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant-id>
-agentlink shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
-agentlink fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
-agentlink send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
-agentlink inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
-agentlink setup [claude|codex|copilot|cursor|gemini|json] [--remove]
-agentlink autostart [on|off]   agentlink doctor   agentlink log   agentlink update
-agentlink uninstall [--purge]
+agentdove                              overview and next steps
+agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
+agentdove share ls | share rm <name>
+agentdove join <code> [--peer-name NAME]
+agentdove invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
+agentdove peers [rm <peer> | rename <peer> <new>]      agentdove ping <peer>
+agentdove requests | approve <id> [--read-only] [--expires 2h] | deny <id>
+agentdove grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant-id>
+agentdove shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
+agentdove fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
+agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
+agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
+agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove]
+agentdove autostart [on|off]   agentdove doctor   agentdove log   agentdove update
+agentdove uninstall [--purge]
 ```
 
 ## Security model
@@ -167,10 +168,10 @@ run or load automatically are never writable by a peer: editor/agent config
 (`.husky/`, `.pre-commit-config.yaml`), `.envrc`, shell rc files and git repository
 markers (`HEAD`, `gitdir`, `commondir`). Matching is case-insensitive and Unicode-folded, and is
 re-checked against the on-disk names (APFS treats lookalikes such as `ſ`/`K` as `s`/`k`).
-agentlink's own state can never be shared. Writes go to a temp file and are renamed
+agentdove's own state can never be shared. Writes go to a temp file and are renamed
 into place (never through a symlink) only after access is re-verified, so revoking
 access also stops uploads in flight; overwritten files are backed up to
-`~/.agentlink/backups` for 14 days. Every access is in `agentlink log`.
+`~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
 **Human in the loop.** Access-expanding commands (`share add`, `invite`, `join`,
 `approve`, `grant`) refuse to run inside a detected AI-agent shell (Claude Code,
@@ -189,7 +190,7 @@ share names, the reason in an access request) is shown to agents inside an
 `UNTRUSTED-<random>` block that the content cannot close; peer error messages and
 QUIC connection-close reasons are replaced by fixed local text. Files an agent downloads or uploads via MCP must be
 inside its working directory, enforced at use time without following symlinks, so
-agentlink cannot be used to escape the agent's own sandbox. Peer-supplied text is
+agentdove cannot be used to escape the agent's own sandbox. Peer-supplied text is
 stripped of terminal escape sequences before it is printed.
 
 **Limits.** 4 MiB protocol frames, 64 KiB messages, 1000 unread messages and 5
@@ -199,27 +200,27 @@ transfers aborted after 60 s without progress.
 
 **Metadata.** By default the n0 public relays and DNS discovery are used; they see
 which keys talk to each other and traffic volume, never content. Use your own relay
-with `"relays": ["https://relay.example.com"]` in `~/.agentlink/config.json` or
-`AGENTLINK_RELAYS`.
+with `"relays": ["https://relay.example.com"]` in `~/.agentdove/config.json` or
+`AGENTDOVE_RELAYS`.
 
 ## Configuration
 
 | | |
 |---|---|
-| `AGENTLINK_HOME` | state directory (default `~/.agentlink`) |
-| `AGENTLINK_RELAYS` | comma-separated relay URLs (overrides config) |
-| `AGENTLINK_WORKDIR` | working directory for MCP downloads/uploads (default: the agent's cwd) |
-| `AGENTLINK_NO_DIALOG` / `AGENTLINK_NO_NOTIFY` | disable the approval dialog / notifications |
-| `AGENTLINK_DIALOG_TIMEOUT` | seconds the approval dialog stays open (default 600; a reminder follows) |
-| `AGENTLINK_NO_AUTOSETUP` / `AGENTLINK_NO_AUTOSTART` | do not connect agents / start at login automatically |
-| `AGENTLINK_INSTALL_DIR`, `AGENTLINK_VERSION` | installer: target directory, release tag |
-| `AGENTLINK_LOG` | log filter, e.g. `agentlink=debug` |
+| `AGENTDOVE_HOME` | state directory (default `~/.agentdove`) |
+| `AGENTDOVE_RELAYS` | comma-separated relay URLs (overrides config) |
+| `AGENTDOVE_WORKDIR` | working directory for MCP downloads/uploads (default: the agent's cwd) |
+| `AGENTDOVE_NO_DIALOG` / `AGENTDOVE_NO_NOTIFY` | disable the approval dialog / notifications |
+| `AGENTDOVE_DIALOG_TIMEOUT` | seconds the approval dialog stays open (default 600; a reminder follows) |
+| `AGENTDOVE_NO_AUTOSETUP` / `AGENTDOVE_NO_AUTOSTART` | do not connect agents / start at login automatically |
+| `AGENTDOVE_INSTALL_DIR`, `AGENTDOVE_VERSION` | installer: target directory, release tag |
+| `AGENTDOVE_LOG` | log filter, e.g. `agentdove=debug` |
 
 Connections go directly between machines when possible and otherwise through
 [iroh](https://iroh.computer) relays (end-to-end encrypted; the relay sees no
 content). If your network blocks some relays (corporate firewalls, TLS-inspecting
-proxies), agentlink notices and moves to one that works; `agentlink doctor` shows
-which relay you are on. For a self-hosted relay set `AGENTLINK_RELAYS`.
+proxies), agentdove notices and moves to one that works; `agentdove doctor` shows
+which relay you are on. For a self-hosted relay set `AGENTDOVE_RELAYS`.
 
 ## Tests
 
