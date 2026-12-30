@@ -23,7 +23,9 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo build --release --locked --bins --examples
       - name: Live tests (real nodes over the network)
-        run: tests/live.sh
+        # A hang prints stacks and daemon logs after 5 quiet minutes.
+        timeout-minutes: 75
+        run: tests/hang_watch.sh 300 tests/live.sh
       - name: Package smoke test (npm + PyPI, from this build)
         shell: bash
         run: |

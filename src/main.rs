@@ -816,6 +816,10 @@ fn pair_server_error(e: impl std::fmt::Display) -> anyhow::Error {
 /// it (a PAKE proves it knows the code), sends it a single-use invite over
 /// the encrypted wormhole.
 async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, grant_secs: Option<i64>, json_out: bool) -> Result<()> {
+    // Ctrl-C is handled from the start (also when this runs in the background
+    // of a script, where SIGINT would otherwise be ignored): whatever pair
+    // created is cleaned up.
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     // Fail early, before anything is shared or a code is shown.
     if let Some(g) = grant_secs {
         agentdove::node::check_grant_secs(g)?;
@@ -827,7 +831,7 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
         }
         None => (None, false),
     };
-    let result = pair_offer_code(paths, share.clone(), mode, grant_secs, json_out).await;
+    let result = pair_offer_code(paths, share.clone(), mode, grant_secs, json_out, &mut sigint).await;
     // A folder shared just for this pairing is not left shared if nobody got it.
     if let (Err(_), true, Some(name)) = (&result, created, &share) {
         if let Ok(grants) = ipc::call_auto(paths, &Ctl::Grants).await {
@@ -861,14 +865,23 @@ async fn pair_share(paths: &Paths, value: &str, json_out: bool) -> Result<(Strin
     Ok((name, created))
 }
 
-async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode>, grant_secs: Option<i64>, json_out: bool) -> Result<()> {
+async fn pair_offer_code(
+    paths: &Paths,
+    share: Option<String>,
+    mode: Option<Mode>,
+    grant_secs: Option<i64>,
+    json_out: bool,
+    sigint: &mut tokio::signal::unix::Signal,
+) -> Result<()> {
     use magic_wormhole::{MailboxConnection, Wormhole, WormholeError};
     // Starts the daemon if needed, before a code is shown.
     ipc::call_auto(paths, &Ctl::Status).await?;
-    let mailbox = mailbox(20, || MailboxConnection::create(pair_config(), 2))
-        .await
-        .map_err(pair_server_error)?
-        .map_err(wormhole_error)?;
+    let mailbox = tokio::select! {
+        m = mailbox(20, || MailboxConnection::create(pair_config(), 2)) => m,
+        _ = sigint.recv() => bail!("cancelled"),
+    }
+    .map_err(pair_server_error)?
+    .map_err(wormhole_error)?;
     let code = mailbox.code().to_string();
     // The number part comes from the server: never print anything else as
     // part of a command to run.
@@ -883,7 +896,7 @@ async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode
     }
     let connected = tokio::select! {
         r = guarded(600, Wormhole::connect(mailbox)) => r,
-        _ = tokio::signal::ctrl_c() => bail!("cancelled"),
+        _ = sigint.recv() => bail!("cancelled"),
     };
     let mut hole = match connected {
         Err(Guard::TimedOut) => bail!("nobody used the code within 10 minutes; run `{} pair` again for a new one", setup::cli()),
@@ -930,7 +943,7 @@ async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode
     };
     let reply = tokio::select! {
         r = exchange => r,
-        _ = tokio::signal::ctrl_c() => Err("cancelled"),
+        _ = sigint.recv() => Err("cancelled"),
     };
     let _ = guarded(5, hole.close()).await;
     // Whether the invite was used, and by whom, comes from our own records:
