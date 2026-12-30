@@ -1313,13 +1313,29 @@ offer pa
 offer_result
 [ "$PAIR_RC" = 0 ] && grep -q "Paired with 'mallet'" "$PAIR_OUT" && ! grep -q quinn "$PAIR_OUT" \
     && ok "the machine that really used the invite is shown, whatever the joiner claims" || bad "redeem-lie: rc=$PAIR_RC $(cat "$PAIR_OUT") $(cat "$T/adv-redeem.log")"
+offer pa --share pshare
+"$ADV" pair-joiner "$CODE" redeem-fail x >"$T/adv-fail.log" 2>&1
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "used the invite but could not finish pairing: disk full" "$PAIR_OUT" && grep -q "peers rm halfway" "$PAIR_OUT" \
+    && ok "a joiner that used the invite but failed is reported as a failure, with how to undo it" || bad "redeem-fail: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+mkdir -p "$T/work/pfolder" "$T/work/pcancel" && echo "folder notes" >"$T/work/pfolder/f.md"
+offer pa --share "$T/work/pfolder"
+human pb pair "$CODE" --no-setup --no-autostart >/dev/null 2>&1
+offer_result
+[ "$PAIR_RC" = 0 ] && grep -q "Sharing .*pfolder as 'pfolder'" "$PAIR_OUT" && agent pb ls paula pfolder 2>&1 | grep -q f.md \
+    && ok "pair --share <folder> shares the folder and pairs" || bad "pair --share folder: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+offer pa --share "$T/work/pcancel"
+kill -INT "$(pgrep -f "agentdove pair --share $T/work/pcancel" | tail -1)" 2>/dev/null
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "cancelled" "$PAIR_OUT" && ! human pa share ls | grep -q pcancel \
+    && ok "Ctrl-C while waiting: cancelled, and the folder shared for it is not left shared" || bad "pair cancel: rc=$PAIR_RC $(cat "$PAIR_OUT") $(human pa share ls)"
 if command -v uv >/dev/null 2>&1; then
-    EVIL_PORTS="4791 4792 4793"
-    for m in nameplate:4791 noclosed:4792 xphase:4793; do
+    EVIL_PORTS="4791 4792 4793 4794"
+    for m in nameplate:4791 noclosed:4792 xphase:4793 hashcash:4794; do
         MODE=${m%%:*} PORT=${m##*:} uv run -q --with magic-wormhole-mailbox-server python "$ROOT/tests/evil_mailbox.py" >"$T/evil-${m%%:*}.log" 2>&1 &
     done
     for _ in $(seq 1 120); do
-        python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793)]" 2>/dev/null && break
+        python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793, 4794)]" 2>/dev/null && break
         sleep 1
     done
     export AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4791/v1
@@ -1339,6 +1355,9 @@ if command -v uv >/dev/null 2>&1; then
     offer_result
     ! grep -q panicked "$PAIR_OUT" && { [ "$PAIR_RC" = 0 ] || grep -q "connection through the pairing server failed, so nothing was paired" "$PAIR_OUT"; } \
         && [ "$(invites pa)" = "$N0" ] && ok "a message magic-wormhole cannot handle does not crash pair or leave an invite" || bad "xphase: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+    S=$SECONDS; OUT=$(AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4794/v1 human pa pair 2>&1)
+    [ $((SECONDS - S)) -lt 40 ] && grep -q "could not reach the pairing server.*timed out" <<<"$OUT" \
+        && ok "a server demanding endless proof of work cannot hang pair" || bad "hashcash ($((SECONDS - S))s): $OUT"
     unset AGENTDOVE_PAIR_SERVER
     stop_evil_mailboxes
 else

@@ -4,9 +4,10 @@
 //!   adversary stranger <target-addr-json>
 //!   adversary contact <invite-code> <state-dir>     (redeems the invite first)
 //!   adversary evil-owner <code-out-file>            (malicious share owner)
-//!   adversary pair-joiner <code> silent|lie|redeem-lie <id>   (`pair` joiner
+//!   adversary pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>   (`pair` joiner
 //!       that proves the code, then never answers / claims success as <id>
-//!       without joining / joins with its own key but claims to be <id>)
+//!       without joining / joins with its own key but claims to be <id> /
+//!       joins, then reports that it failed)
 //!
 //! Prints PASS/FAIL lines and exits non-zero if any check fails.
 
@@ -565,6 +566,16 @@ async fn pair_joiner(code: &str, how: &str, id: &str) -> Result<()> {
     check("pair: an invite arrives once the code is proven", msg["invite"].as_str().is_some_and(|i| i.starts_with("ad2")), &msg);
     match how {
         "silent" => tokio::time::sleep(Duration::from_secs(150)).await,
+        "redeem-fail" => {
+            let (addr, token) = agentdove::node::decode_invite(msg["invite"].as_str().unwrap_or_default())?;
+            let ep = endpoint(SecretKey::generate()).await?;
+            let conn = connect(&ep, addr).await?;
+            let r = rpc(&conn, &Req::RedeemInvite { token, name: "halfway".into(), addr: Some(ep.addr()) }).await;
+            check("pair: the invite is redeemed", matches!(r, Ok(Resp::Invited { .. })), &r);
+            conn.close(0u32.into(), b"");
+            hole.send_json(&serde_json::json!({"ok": false, "error": "disk full"})).await?;
+            let _ = hole.close().await;
+        }
         "redeem-lie" => {
             let (addr, token) = agentdove::node::decode_invite(msg["invite"].as_str().unwrap_or_default())?;
             let ep = endpoint(SecretKey::generate()).await?;
@@ -591,7 +602,7 @@ async fn main() -> Result<()> {
         Some("contact") => contact(&args[2], PathBuf::from(&args[3])).await?,
         Some("evil-owner") => evil_owner(PathBuf::from(&args[2])).await?,
         Some("pair-joiner") => pair_joiner(&args[2], &args[3], args.get(4).map_or("", |s| s.as_str())).await?,
-        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | pair-joiner <code> silent|lie|redeem-lie <id>"),
+        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>"),
     }
     let fails = FAILS.load(Ordering::SeqCst);
     if fails > 0 {

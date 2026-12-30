@@ -5,6 +5,7 @@ server from magic-wormhole-mailbox-server, patched).
   MODE=noclosed   never answers `close`
   MODE=xphase     after each phase-0 message also delivers one with phase "x"
                   (magic-wormhole 0.8.1 hits a todo!() on it)
+  MODE=hashcash   demands an impossible hashcash stamp (200 bits) in `welcome`
 
   MODE=… PORT=… uv run --with magic-wormhole-mailbox-server python tests/evil_mailbox.py
 """
@@ -23,6 +24,8 @@ orig_send, orig_claim, orig_release = P.send, P.handle_claim, P.handle_release
 def send(self, mtype, **kw):
     if MODE == "noclosed" and mtype == "closed":
         return None
+    if MODE == "hashcash" and mtype == "welcome":
+        kw["welcome"] = dict(kw["welcome"], **{"permission-required": {"none": {}, "hashcash": {"bits": 200, "resource": "x"}}})
     if MODE == "nameplate" and mtype == "allocated":
         real[EVIL] = kw["nameplate"]
         kw["nameplate"] = EVIL

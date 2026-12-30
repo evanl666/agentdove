@@ -125,8 +125,9 @@ enum Cmd {
     Pair {
         /// The code shown on the other machine, e.g. 7-purple-sausage.
         code: Option<String>,
-        /// Also grant access to this share (on the machine showing the code).
-        #[arg(long, conflicts_with = "code")]
+        /// Also give access to this share, or to this folder (shared now if it
+        /// is not yet); on the machine showing the code.
+        #[arg(long, value_name = "NAME|FOLDER", conflicts_with = "code")]
         share: Option<String>,
         /// Grant write access instead of read-only.
         #[arg(long, requires = "share")]
@@ -726,6 +727,15 @@ impl std::fmt::Display for Guard {
 /// becomes an error here, and is not printed.
 async fn guarded<T>(secs: u64, step: impl std::future::Future<Output = T>) -> Result<T, Guard> {
     use futures_util::FutureExt;
+    quiet_wormhole_panics();
+    match tokio::time::timeout(Duration::from_secs(secs), std::panic::AssertUnwindSafe(step).catch_unwind()).await {
+        Err(_) => Err(Guard::TimedOut),
+        Ok(Err(_)) => Err(Guard::Panicked),
+        Ok(Ok(v)) => Ok(v),
+    }
+}
+
+fn quiet_wormhole_panics() {
     static QUIET: std::sync::Once = std::sync::Once::new();
     QUIET.call_once(|| {
         let prev = std::panic::take_hook();
@@ -735,10 +745,31 @@ async fn guarded<T>(secs: u64, step: impl std::future::Future<Output = T>) -> Re
             }
         }));
     });
-    match tokio::time::timeout(Duration::from_secs(secs), std::panic::AssertUnwindSafe(step).catch_unwind()).await {
+}
+
+type Mailbox = Result<magic_wormhole::MailboxConnection<Value>, magic_wormhole::WormholeError>;
+
+/// Connects to the mailbox server on a thread of its own: the server can make
+/// magic-wormhole compute a hashcash stamp of any size, synchronously, which
+/// on this thread would also stop the timer meant to end it.
+async fn mailbox<F, Fut>(secs: u64, connect: F) -> Result<Mailbox, Guard>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Mailbox>,
+{
+    use futures_util::FutureExt;
+    quiet_wormhole_panics();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        if let Ok(r) = rt.block_on(std::panic::AssertUnwindSafe(connect()).catch_unwind()) {
+            let _ = tx.send(r);
+        }
+    });
+    match tokio::time::timeout(Duration::from_secs(secs), rx).await {
         Err(_) => Err(Guard::TimedOut),
         Ok(Err(_)) => Err(Guard::Panicked),
-        Ok(Ok(v)) => Ok(v),
+        Ok(Ok(r)) => Ok(r),
     }
 }
 
@@ -785,20 +816,55 @@ fn pair_server_error(e: impl std::fmt::Display) -> anyhow::Error {
 /// it (a PAKE proves it knows the code), sends it a single-use invite over
 /// the encrypted wormhole.
 async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, grant_secs: Option<i64>, json_out: bool) -> Result<()> {
-    use magic_wormhole::{MailboxConnection, Wormhole, WormholeError};
-    // Fail early (e.g. no such share) before showing a code.
+    // Fail early, before anything is shared or a code is shown.
     if let Some(g) = grant_secs {
         agentdove::node::check_grant_secs(g)?;
     }
-    if let Some(sh) = &share {
-        let shares = ipc::call_auto(paths, &Ctl::MyShares).await?;
-        if !shares.as_array().into_iter().flatten().any(|x| x["name"].as_str() == Some(sh)) {
-            bail!("you have no share named '{sh}' (see `{} share ls`)", setup::cli());
+    let (share, created) = match share {
+        Some(sh) => {
+            let (name, created) = pair_share(paths, &sh, json_out).await?;
+            (Some(name), created)
+        }
+        None => (None, false),
+    };
+    let result = pair_offer_code(paths, share.clone(), mode, grant_secs, json_out).await;
+    // A folder shared just for this pairing is not left shared if nobody got it.
+    if let (Err(_), true, Some(name)) = (&result, created, &share) {
+        let grants = ipc::call_auto(paths, &Ctl::Grants).await.unwrap_or_default();
+        if !grants.as_array().into_iter().flatten().any(|g| g["share"].as_str() == Some(name)) {
+            let _ = ipc::call_auto(paths, &Ctl::ShareRemove { name: name.clone() }).await;
         }
     }
+    result
+}
+
+/// `pair --share`: the name of a share, or a folder (shared now, like `share
+/// <folder>`, if it is not yet).
+async fn pair_share(paths: &Paths, value: &str, json_out: bool) -> Result<(String, bool)> {
+    let shares = ipc::call_auto(paths, &Ctl::MyShares).await?;
+    if shares.as_array().into_iter().flatten().any(|x| x["name"].as_str() == Some(value)) {
+        return Ok((value.to_string(), false));
+    }
+    let p = std::path::Path::new(value);
+    if !value.contains('/') && !p.is_dir() {
+        bail!("you have no share named '{value}' (see `{} share ls`), and there is no folder by that name here", setup::cli());
+    }
+    let path = std::fs::canonicalize(abs(p)?).with_context(|| format!("{value} does not exist"))?;
+    if !path.is_dir() {
+        bail!("{} is not a folder (share the folder that contains it)", path.display());
+    }
+    let (name, created) = ensure_share(paths, &path, None, false, &[], false, json_out).await?;
+    if created && !json_out {
+        println!("✓ Sharing {} as '{name}'. Secrets (.env, keys, .git, …) stay hidden.\n", path.display());
+    }
+    Ok((name, created))
+}
+
+async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode>, grant_secs: Option<i64>, json_out: bool) -> Result<()> {
+    use magic_wormhole::{MailboxConnection, Wormhole, WormholeError};
     // Starts the daemon if needed, before a code is shown.
     ipc::call_auto(paths, &Ctl::Status).await?;
-    let mailbox = guarded(20, MailboxConnection::create(pair_config(), 2))
+    let mailbox = mailbox(20, || MailboxConnection::create(pair_config(), 2))
         .await
         .map_err(pair_server_error)?
         .map_err(wormhole_error)?;
@@ -814,7 +880,11 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
         println!("On the other machine, run:\n\n    {} pair {code}\n", setup::cli());
         println!("The code works once, for the next 10 minutes. Waiting for the other machine…");
     }
-    let mut hole = match guarded(600, Wormhole::connect(mailbox)).await {
+    let connected = tokio::select! {
+        r = guarded(600, Wormhole::connect(mailbox)) => r,
+        _ = tokio::signal::ctrl_c() => bail!("cancelled"),
+    };
+    let mut hole = match connected {
         Err(Guard::TimedOut) => bail!("nobody used the code within 10 minutes; run `{} pair` again for a new one", setup::cli()),
         Err(e) => return Err(pair_server_error(e)),
         Ok(Err(WormholeError::PakeFailed)) => bail!(
@@ -865,12 +935,26 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
     let redeemed = closed["redeemed_by"].as_array().cloned().unwrap_or_default();
     if let Some(p) = redeemed.first() {
         let who = p["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("{}…", short(&p["id"])));
+        if let Ok(r) = &reply {
+            if r["ok"] == json!(false) {
+                let access = invite["share"].as_str().map(|sh| format!(" with {} access to your '{sh}'", s(&invite["mode"]))).unwrap_or_default();
+                bail!(
+                    "the other machine used the invite but could not finish pairing: {}. Here, '{who}' is now a peer{access}; undo that with `{cli} peers rm {who}`, then run `{cli} pair` again",
+                    clean_text(r["error"].as_str().unwrap_or("unknown error"), 300),
+                    cli = setup::cli()
+                );
+            }
+        }
+        let confirmed = reply.is_ok();
         if json_out {
-            print_json(&json!({"paired": who, "id": p["id"], "share": invite["share"], "mode": invite["mode"]}));
+            print_json(&json!({"paired": who, "id": p["id"], "share": invite["share"], "mode": invite["mode"], "confirmed": confirmed}));
         } else {
             println!("✓ Paired with '{who}'.");
             if let Some(sh) = invite["share"].as_str() {
                 println!("✓ They have {} access to your '{sh}'.", s(&invite["mode"]));
+            }
+            if !confirmed {
+                println!("The other machine did not confirm; check `{} peers` there.", setup::cli());
             }
         }
         return Ok(());
@@ -898,7 +982,7 @@ async fn pair_accept(paths: &Paths, code: &str, as_name: Option<String>) -> Resu
         }
     }
     let status = ipc::call_auto(paths, &Ctl::Status).await?;
-    let mailbox = match guarded(20, MailboxConnection::connect(pair_config(), code, false)).await {
+    let mailbox = match mailbox(20, move || MailboxConnection::connect(pair_config(), code, false)).await {
         Err(e) => return Err(pair_server_error(e)),
         Ok(Err(WormholeError::UnclaimedNameplate(_))) => {
             bail!("no pairing is waiting for that code (it may have expired or been used); ask for a new one")
@@ -2467,19 +2551,18 @@ async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
 }
 
 /// `agentdove share <folder>`: share (or reuse the share of) a folder, invite.
-async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
-    require_human("share")?;
-    let Some(path) = args.path else {
-        bail!("which folder? usage: {0} share <folder>   (or: {0} share ls)", setup::cli());
-    };
-    let path = std::fs::canonicalize(abs(&path)?)
-        .with_context(|| format!("{} does not exist", path.display()))?;
-    if !path.is_dir() {
-        bail!("{} is not a folder (share the folder that contains it)", path.display());
-    }
-    // Check the invite options before anything is created.
-    let ttl_secs = parse_duration(&args.ttl)?;
-    let grant_secs = args.access_for.as_deref().map(parse_duration).transpose()?;
+/// Shares `path` (already canonical), or reuses the share it already is
+/// (re-sharing never loosens settings). Returns the share name and whether
+/// it was created now.
+async fn ensure_share(
+    paths: &Paths,
+    path: &std::path::Path,
+    name: Option<String>,
+    listed: bool,
+    excludes: &[String],
+    allow_broad: bool,
+    json_out: bool,
+) -> Result<(String, bool)> {
     let existing = ipc::call_auto(paths, &Ctl::MyShares).await?;
     let mine = existing.as_array().cloned().unwrap_or_default();
     let reuse = mine
@@ -2488,15 +2571,15 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
         .and_then(|sh| sh["name"].as_str().map(|n| n.to_string()));
     let created = reuse.is_none();
     let name = match reuse {
-        Some(n) if args.name.as_ref().is_none_or(|want| *want == n) => {
+        Some(n) if name.as_ref().is_none_or(|want| *want == n) => {
             // Re-sharing never loosens settings: new exclusions are added.
             let current = mine.iter().find(|sh| sh["name"].as_str() == Some(&n)).cloned().unwrap_or_default();
             let have: Vec<String> = current["excludes"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let new: Vec<String> = args.excludes.iter().filter(|e| !have.contains(e)).cloned().collect();
-            let make_listed = args.listed && current["listed"] != json!(true);
+            let new: Vec<String> = excludes.iter().filter(|e| !have.contains(e)).cloned().collect();
+            let make_listed = listed && current["listed"] != json!(true);
             if !new.is_empty() || make_listed {
                 ipc::call_auto(
                     paths,
@@ -2519,14 +2602,14 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
             c = setup::cli()
         ),
         None => {
-            let base = match &args.name {
+            let base = match &name {
                 Some(n) => n.clone(),
                 None => config::sanitize_name(
                     &path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "share".into()),
                 ),
             };
             let taken = |n: &str| mine.iter().any(|sh| sh["name"].as_str() == Some(n));
-            if args.name.is_some() && taken(&base) {
+            if name.is_some() && taken(&base) {
                 bail!("a different folder is already shared as '{base}'; pick another --name");
             }
             let mut name = base.clone();
@@ -2540,15 +2623,33 @@ async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
                 &Ctl::ShareAdd {
                     name: name.clone(),
                     path: path.to_string_lossy().into_owned(),
-                    listed: args.listed,
-                    excludes: args.excludes.clone(),
-                    allow_broad: args.allow_broad,
+                    listed,
+                    excludes: excludes.to_vec(),
+                    allow_broad,
                 },
             )
             .await?;
             name
         }
     };
+    Ok((name, created))
+}
+
+async fn share(paths: &Paths, args: ShareArgs, json_out: bool) -> Result<()> {
+    require_human("share")?;
+    let Some(path) = args.path else {
+        bail!("which folder? usage: {0} share <folder>   (or: {0} share ls)", setup::cli());
+    };
+    let path = std::fs::canonicalize(abs(&path)?)
+        .with_context(|| format!("{} does not exist", path.display()))?;
+    if !path.is_dir() {
+        bail!("{} is not a folder (share the folder that contains it)", path.display());
+    }
+    // Check the invite options before anything is created.
+    let ttl_secs = parse_duration(&args.ttl)?;
+    let grant_secs = args.access_for.as_deref().map(parse_duration).transpose()?;
+    let (name, created) =
+        ensure_share(paths, &path, args.name.clone(), args.listed, &args.excludes, args.allow_broad, json_out).await?;
     let mode = if args.write { Mode::Write } else { Mode::Read };
     let invite = if args.no_invite {
         None

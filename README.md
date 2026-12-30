@@ -106,7 +106,7 @@ alice's notes for the launch date"*, or *"send bob a handoff summary of this tas
 **Pairing by voice or chat:** if a long code is awkward to pass along, run
 `agentdove pair` on one machine. It shows a short code such as `7-purple-sausage`;
 on the other machine run `agentdove pair 7-purple-sausage`. The code works once and
-expires after 10 minutes. Add `--share ./my-folder` to also share a folder. This uses the public
+expires after 10 minutes. Add `--share ./my-folder` to also share a folder (or `--share NAME` for one you already share). This uses the public
 [Magic Wormhole](https://magic-wormhole.readthedocs.io) server (see
 [Security model](#security-model)); `share`/`invite` + `join` need no third party.
 
@@ -298,7 +298,7 @@ agentdove                              overview and next steps
 agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
 agentdove share ls | share rm <name>
 agentdove join <code> [--peer-name NAME]
-agentdove pair [--share N] [--write] [--access-for D] | pair <short-code> [--peer-name NAME]
+agentdove pair [--share NAME|DIR] [--write] [--access-for D] | pair <short-code> [--peer-name NAME]
 agentdove invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
 agentdove peers [rm <peer> | rename <peer> <new>]      agentdove ping <peer>
 agentdove request <peer> <share> [--write] --reason "…"   (ask for access)
