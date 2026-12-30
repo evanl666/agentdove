@@ -35,6 +35,17 @@ perm() { python3 -c "import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o77
 sq() { python3 -c "import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone();print(r[0] if r else '')" "$1" "$2"; }
 fsize() { python3 -c "import os,sys;print(os.path.getsize(sys.argv[1]))" "$1"; }
 section() { echo; echo "== $1"; }
+# Holds a write lock on a database for $2 seconds, as another program would;
+# returns once the lock is held (LOCKP is the holder's pid).
+hold_db_lock() {
+    rm -f "$T/locked.flag"
+    python3 -c "import sqlite3,sys,time
+c=sqlite3.connect(sys.argv[1],isolation_level=None,timeout=30); c.execute('BEGIN EXCLUSIVE')
+open(sys.argv[3],'w').close(); time.sleep(float(sys.argv[2])); c.execute('ROLLBACK')" "$1" "$2" "$T/locked.flag" &
+    LOCKP=$!
+    for _ in $(seq 1 300); do [ -e "$T/locked.flag" ] && return 0; sleep 0.1; done
+    return 1
+}
 
 AGENT_VARS=(COPILOT_CLI COPILOT_AGENT_SESSION_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT CODEX_THREAD_ID CODEX_SESSION_ID CODEX_TOOL_CALL_ID CODEX_SANDBOX
     CODEX_SANDBOX_NETWORK_DISABLED CODEX_MANAGED_BY_NPM CURSOR_AGENT GEMINI_CLI)
@@ -758,8 +769,7 @@ rm -rf "$T/a/received/$BP/fill"; drain a
 # A join that failed on the joiner's side can be retried with the same code.
 human g init --name gina >/dev/null && human g start >/dev/null
 JCODE=$(human a --json invite --share r4 | js "d['code']")
-python3 -c "import sqlite3,time;c=sqlite3.connect('$T/g/state.db',isolation_level=None,timeout=1);c.execute('BEGIN EXCLUSIVE');time.sleep(9);c.execute('ROLLBACK')" &
-LOCKP=$!; sleep 1
+hold_db_lock "$T/g/state.db" 12
 expect_fail "a join that fails on the joiner's side reports it" human g join "$JCODE"
 wait "$LOCKP"
 human a invite >/dev/null
@@ -798,8 +808,7 @@ expect_out "search covers more than 20,000 files" "d0/f7499.txt" agent b search 
 rm -rf "$T/work/r4/many"
 # A download whose record could not be saved is reported, and fixed by the next sync.
 mkdir -p "$T/work/r4/s8" && echo v1 >"$T/work/r4/s8/a.txt"
-python3 -c "import sqlite3,time;c=sqlite3.connect('$T/b/state.db',isolation_level=None,timeout=1);c.execute('BEGIN EXCLUSIVE');time.sleep(9);c.execute('ROLLBACK')" &
-LOCKP=$!; sleep 1
+hold_db_lock "$T/b/state.db" 12
 OUT=$(agent b fetch alice r4 s8 -o "$T/work/r4s8" --sync 2>&1); RC=$?
 wait "$LOCKP"
 [ "$RC" = 2 ] && grep -q "could not record the download" <<<"$OUT" && ok "an unrecorded download is reported (exit 2)" || bad "unrecorded (rc $RC): $OUT"
