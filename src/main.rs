@@ -19,7 +19,7 @@ use agentdove::{
     name = "agentdove",
     version,
     about = "Let AI agents on different machines talk and share folders, with owner-approved access.",
-    after_help = "Quick start:\n  on the machine with the files:   agentdove share ./my-folder\n  on the other machine:            agentdove join <code>\n\nThen ask your agent, e.g. \"list the files <peer> shared with me\".\nTrouble? agentdove doctor.  State lives in ~/.agentdove (AGENTDOVE_HOME)."
+    after_help = "Quick start:\n  on the machine with the files:   agentdove share ./my-folder\n  on the other machine:            agentdove join <code>\n  or with a short code:            agentdove pair  /  agentdove pair <code>\n\nThen ask your agent, e.g. \"list the files <peer> shared with me\".\nTrouble? agentdove doctor.  State lives in ~/.agentdove (AGENTDOVE_HOME)."
 )]
 struct Cli {
     /// Print raw JSON output.
@@ -117,6 +117,32 @@ enum Cmd {
         /// Make the granted access expire this long after the code is used (e.g. 7d).
         #[arg(long, requires = "share")]
         access_for: Option<String>,
+    },
+    /// Pair with a short code you can read out: run `pair` on one machine and
+    /// `pair <code>` on the other (through the Magic Wormhole server; the code
+    /// works once, for 10 minutes). For machines without that server, use
+    /// `invite` and `join`.
+    Pair {
+        /// The code shown on the other machine, e.g. 7-purple-sausage.
+        code: Option<String>,
+        /// Also grant access to this share (on the machine showing the code).
+        #[arg(long, conflicts_with = "code")]
+        share: Option<String>,
+        /// Grant write access instead of read-only.
+        #[arg(long, requires = "share")]
+        write: bool,
+        /// Make the granted access expire this long after pairing (e.g. 7d).
+        #[arg(long, requires = "share")]
+        access_for: Option<String>,
+        /// What to call the other machine here (on the machine entering the code).
+        #[arg(long = "peer-name", alias = "as", value_name = "NAME", requires = "code")]
+        as_name: Option<String>,
+        /// Do not connect agentdove to the coding agents on this machine.
+        #[arg(long)]
+        no_setup: bool,
+        /// Do not start agentdove at login.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Pair with another machine using its invite code.
     Join {
@@ -619,6 +645,283 @@ async fn hook(paths: &Paths) {
     println!("{}", wrap(text));
 }
 
+const PAIR_APP: &str = "agentdove.dev/pair/v1";
+const PAIR_SERVER: &str = "ws://relay.magic-wormhole.io:4000/v1";
+
+fn pair_config() -> magic_wormhole::AppConfig<Value> {
+    magic_wormhole::AppConfig {
+        id: magic_wormhole::AppID::new(PAIR_APP),
+        rendezvous_url: std::env::var("AGENTDOVE_PAIR_SERVER")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| PAIR_SERVER.to_string())
+            .into(),
+        app_version: json!({"agentdove": env!("CARGO_PKG_VERSION")}),
+    }
+}
+
+/// Normalizes a typed pairing code ("8 Getaway freedom" → "8-getaway-freedom")
+/// and checks every word against the code wordlist, so a typo is caught here
+/// instead of using up the code (a wrong code makes it stop working).
+fn pair_code(input: &str) -> Result<String> {
+    let code = input.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase();
+    let parts: Vec<&str> = code.split('-').collect();
+    if parts.len() < 3 || parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) || parts.iter().any(|p| p.is_empty()) {
+        bail!("that does not look like a pairing code: a number and words, e.g. 7-purple-sausage");
+    }
+    let words = magic_wormhole::Wordlist::default_wordlist(2);
+    for i in 1..parts.len() {
+        let prefix = parts[..=i].join("-");
+        if words.get_completions(&prefix).contains(&prefix) {
+            continue;
+        }
+        let w = parts[i];
+        let head = &parts[..i].join("-");
+        let close = words
+            .get_completions(&format!("{head}-{}", &w[..w.chars().next().map_or(0, char::len_utf8)]))
+            .into_iter()
+            .filter_map(|c| c.rsplit('-').next().map(str::to_string))
+            .min_by_key(|c| edit_distance(c, w))
+            .filter(|c| edit_distance(c, w) <= 2);
+        match close {
+            Some(c) => bail!("'{w}' is not one of the code words (did you mean '{c}'?); check the code and try again"),
+            None => bail!("'{w}' is not one of the code words; check the code and try again"),
+        }
+    }
+    Ok(code)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != b[j])).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// The error and its causes ("Error with the rendezvous server connection"
+/// alone hides what the server said).
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
+fn wormhole_error(e: magic_wormhole::WormholeError) -> anyhow::Error {
+    use magic_wormhole::{rendezvous::RendezvousError, WormholeError};
+    match &e {
+        // Two machines already hold the code (or held it until a wrong guess).
+        WormholeError::ServerError(RendezvousError::Server(m)) if m.contains("crowded") => anyhow::anyhow!(
+            "that code is already in use, or stopped working after a wrong guess; on the other machine, run `{} pair` again for a new code",
+            setup::cli()
+        ),
+        WormholeError::ServerError(RendezvousError::Server(m)) => anyhow::anyhow!(
+            "the pairing server refused ({}): {}. Run `{cli} pair` again, or pair with `{cli} invite` and `{cli} join`",
+            pair_config().rendezvous_url,
+            clean_text(m, 200),
+            cli = setup::cli()
+        ),
+        _ => pair_server_error(error_chain(&e)),
+    }
+}
+
+fn pair_server_error(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "could not reach the pairing server ({}): {e}. Pair with `{cli} invite` and `{cli} join` instead",
+        pair_config().rendezvous_url,
+        cli = setup::cli()
+    )
+}
+
+/// `pair` without a code: shows a short code; once the other machine entered
+/// it (a PAKE proves it knows the code), sends it a single-use invite over
+/// the encrypted wormhole.
+async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, grant_secs: Option<i64>, json_out: bool) -> Result<()> {
+    use magic_wormhole::{MailboxConnection, Wormhole, WormholeError};
+    // Fail early (e.g. no such share) before showing a code.
+    if let Some(sh) = &share {
+        let shares = ipc::call_auto(paths, &Ctl::MyShares).await?;
+        if !shares.as_array().into_iter().flatten().any(|x| x["name"].as_str() == Some(sh)) {
+            bail!("you have no share named '{sh}' (see `{} share ls`)", setup::cli());
+        }
+    }
+    // Starts the daemon if needed, before a code is shown.
+    ipc::call_auto(paths, &Ctl::Status).await?;
+    let mailbox = tokio::time::timeout(Duration::from_secs(20), MailboxConnection::create(pair_config(), 2))
+        .await
+        .map_err(|_| pair_server_error("timed out"))?
+        .map_err(wormhole_error)?;
+    let code = mailbox.code().to_string();
+    if json_out {
+        print_json(&json!({"code": code}));
+    } else {
+        println!("On the other machine, run:\n\n    {} pair {code}\n", setup::cli());
+        println!("The code works once, for the next 10 minutes. Waiting for the other machine…");
+    }
+    let mut hole = match tokio::time::timeout(Duration::from_secs(600), Wormhole::connect(mailbox)).await {
+        Err(_) => bail!("nobody used the code within 10 minutes; run `{} pair` again for a new one", setup::cli()),
+        Ok(Err(WormholeError::PakeFailed)) => bail!(
+            "the code was entered wrong on the other machine (a typo, or someone guessing), so it no longer works. Run `{} pair` again for a new code",
+            setup::cli()
+        ),
+        Ok(Err(e)) => return Err(wormhole_error(e)),
+        Ok(Ok(h)) => h,
+    };
+    // Only now: an invite exists only once the other side proved the code.
+    let invite = match ipc::call_auto(
+        paths,
+        &Ctl::Invite { share, mode, ttl_secs: 120, label: None, uses: 1, grant_secs },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = hole.send_json(&json!({"v": 1, "error": clean_text(&format!("{e:#}"), 300)})).await;
+            let _ = hole.close().await;
+            return Err(e);
+        }
+    };
+    let invite_code = invite["code"].as_str().context("no invite code")?.to_string();
+    let sent = hole.send_json(&json!({"v": 1, "invite": invite_code})).await;
+    let reply = match sent {
+        Ok(()) => tokio::time::timeout(Duration::from_secs(120), hole.receive_json::<Value>()).await.ok(),
+        Err(_) => None,
+    };
+    let _ = hole.close().await;
+    match reply {
+        Some(Ok(Ok(r))) if r["ok"] == json!(true) => {
+            let who = r["name"].as_str().filter(|n| agentdove::config::valid_peer_name(n)).unwrap_or("the other machine");
+            if json_out {
+                print_json(&json!({"paired": who, "share": invite["share"], "mode": invite["mode"]}));
+            } else {
+                println!("✓ Paired with '{who}'.");
+                if let Some(sh) = invite["share"].as_str() {
+                    println!("✓ They have {} access to your '{sh}'.", s(&invite["mode"]));
+                }
+            }
+            Ok(())
+        }
+        other => {
+            // Do not leave a live invite behind. If it cannot be removed, it
+            // was already used: the pairing itself went through.
+            let id = invite["id"].as_str().unwrap_or_default().to_string();
+            let unused = ipc::call_auto(paths, &Ctl::InviteRemove { id }).await.is_ok();
+            match other {
+                Some(Ok(Ok(r))) if unused => bail!(
+                    "the other machine could not pair: {}",
+                    clean_text(r["error"].as_str().unwrap_or("unknown error"), 300)
+                ),
+                _ if unused => bail!("the other machine did not answer, so nothing was paired; run `{} pair` again", setup::cli()),
+                _ => bail!(
+                    "the other machine used the invite but did not confirm; check `{} peers` on both machines",
+                    setup::cli()
+                ),
+            }
+        }
+    }
+}
+
+/// `pair <code>`: receives the invite through the wormhole and redeems it.
+async fn pair_accept(paths: &Paths, code: &str, as_name: Option<String>) -> Result<Value> {
+    use magic_wormhole::{Code, MailboxConnection, Wormhole, WormholeError};
+    let code: Code = pair_code(code)?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("that does not look like a pairing code (e.g. 7-purple-sausage)"))?;
+    // Checked before the code is used up.
+    if let Some(n) = &as_name {
+        if !agentdove::config::valid_peer_name(n) {
+            bail!("invalid peer name {n:?}: {}", agentdove::config::name_rule(n));
+        }
+    }
+    let status = ipc::call_auto(paths, &Ctl::Status).await?;
+    let mailbox = match tokio::time::timeout(Duration::from_secs(20), MailboxConnection::connect(pair_config(), code, false)).await {
+        Err(_) => return Err(pair_server_error("timed out")),
+        Ok(Err(WormholeError::UnclaimedNameplate(_))) => {
+            bail!("no pairing is waiting for that code (it may have expired or been used); ask for a new one")
+        }
+        Ok(Err(e)) => return Err(wormhole_error(e)),
+        Ok(Ok(m)) => m,
+    };
+    let mut hole = match tokio::time::timeout(Duration::from_secs(60), Wormhole::connect(mailbox)).await {
+        Err(_) => bail!("the other machine did not answer; ask for a new code"),
+        Ok(Err(WormholeError::PakeFailed)) => {
+            bail!("that code is not right, and it no longer works now; ask the other machine for a new one")
+        }
+        Ok(Err(e)) => return Err(wormhole_error(e)),
+        Ok(Ok(h)) => h,
+    };
+    let msg = tokio::time::timeout(Duration::from_secs(60), hole.receive_json::<Value>())
+        .await
+        .map_err(|_| anyhow::anyhow!("the other machine did not send an invite"))?
+        .map_err(wormhole_error)?
+        .map_err(|e| anyhow::anyhow!("unexpected message from the other machine: {e}"))?;
+    if let Some(e) = msg["error"].as_str() {
+        let _ = hole.close().await;
+        bail!("the other machine could not create an invite: {}", clean_text(e, 300));
+    }
+    let invite = msg["invite"].as_str().unwrap_or("").to_string();
+    let result = match agentdove::node::decode_invite(&invite) {
+        Ok(_) => ipc::call_auto(paths, &Ctl::Join { code: invite, as_name }).await,
+        Err(_) => Err(anyhow::anyhow!("the other machine sent something that is not an invite")),
+    };
+    let reply = match &result {
+        Ok(_) => json!({"ok": true, "name": status["name"]}),
+        Err(e) => json!({"ok": false, "error": clean_text(&format!("{e:#}"), 300)}),
+    };
+    let _ = hole.send_json(&reply).await;
+    let _ = hole.close().await;
+    result
+}
+
+/// What `join` and `pair` print once paired.
+async fn joined(paths: &Paths, v: &Value, no_setup: bool, no_autostart: bool, json_out: bool) -> Result<()> {
+    if json_out {
+        print_json(v);
+        return Ok(());
+    }
+    let peer = s(&v["peer"]);
+    println!("✓ Paired with '{peer}' ({}…).", short(&v["id"]));
+    if v["grant"].is_object() {
+        println!(
+            "✓ You have {} access to their folder '{}'{}.",
+            s(&v["grant"]["mode"]),
+            s(&v["grant"]["share"]),
+            until(&v["grant"]["expires_at"])
+        );
+    }
+    // Like `share`: only until agents were connected once (the
+    // installer's `setup` already did and printed it).
+    if !no_setup && !config::load_config(paths)?.agents_connected {
+        for line in connect_agents(paths, false) {
+            println!("{line}");
+        }
+    }
+    if !no_autostart {
+        if let Some(line) = ensure_autostart(paths).await {
+            println!("{line}");
+        }
+    }
+    println!("\nTry it — ask your agent:");
+    match v["grant"]["share"].as_str() {
+        Some(sh) => println!("    \"List the files {peer} shared with me in '{sh}'.\""),
+        None => println!("    \"Send {peer} a message saying hello.\""),
+    }
+    println!("or from the terminal:  {} shares {peer}", setup::cli());
+    Ok(())
+}
+
 /// The last `error: …` line the daemon wrote to its log, if any.
 fn last_daemon_error(log: &std::path::Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -918,38 +1221,21 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             require_human("join")?;
             agentdove::node::decode_invite(code.trim()).context("that is not a valid agentdove invite code")?;
             let v = call(Ctl::Join { code, as_name }).await?;
-            if json_out {
-                print_json(&v);
-                return Ok(());
-            }
-            let peer = s(&v["peer"]);
-            println!("✓ Paired with '{peer}' ({}…).", short(&v["id"]));
-            if v["grant"].is_object() {
-                println!(
-                    "✓ You have {} access to their folder '{}'{}.",
-                    s(&v["grant"]["mode"]),
-                    s(&v["grant"]["share"]),
-                    until(&v["grant"]["expires_at"])
-                );
-            }
-            // Like `share`: only until agents were connected once (the
-            // installer's `setup` already did and printed it).
-            if !no_setup && !config::load_config(&paths)?.agents_connected {
-                for line in connect_agents(&paths, false) {
-                    println!("{line}");
+            joined(&paths, &v, no_setup, no_autostart, json_out).await?;
+        }
+        Cmd::Pair { code, share, write, access_for, as_name, no_setup, no_autostart } => {
+            require_human("pair")?;
+            match code {
+                None => {
+                    let mode = share.as_ref().map(|_| if write { Mode::Write } else { Mode::Read });
+                    let grant_secs = access_for.as_deref().map(parse_duration).transpose()?;
+                    pair_offer(&paths, share, mode, grant_secs, json_out).await?;
+                }
+                Some(code) => {
+                    let v = pair_accept(&paths, &code, as_name).await?;
+                    joined(&paths, &v, no_setup, no_autostart, json_out).await?;
                 }
             }
-            if !no_autostart {
-                if let Some(line) = ensure_autostart(&paths).await {
-                    println!("{line}");
-                }
-            }
-            println!("\nTry it — ask your agent:");
-            match v["grant"]["share"].as_str() {
-                Some(sh) => println!("    \"List the files {peer} shared with me in '{sh}'.\""),
-                None => println!("    \"Send {peer} a message saying hello.\""),
-            }
-            println!("or from the terminal:  {} shares {peer}", setup::cli());
         }
         Cmd::Peers { cmd } => match cmd.unwrap_or(PeersCmd::Ls) {
             PeersCmd::Ls => {
@@ -958,7 +1244,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 if json_out {
                     print_json(&v);
                 } else if list.is_empty() {
-                    println!("No peers yet. Pair with `{0} invite` on one machine and `{0} join <code>` on the other.", setup::cli());
+                    println!(
+                        "No peers yet. Pair with `{0} pair` on one machine and `{0} pair <code>` on the other (or `{0} invite` and `{0} join <code>`).",
+                        setup::cli()
+                    );
                 } else {
                     for p in list {
                         let seen = p["last_seen"]
@@ -2788,7 +3077,20 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{newer, pair_code};
+
+    #[test]
+    fn pair_codes_are_checked_before_use() {
+        assert_eq!(pair_code(" 8-getaway-freedom ").unwrap(), "8-getaway-freedom");
+        assert_eq!(pair_code("8 Getaway  FREEDOM").unwrap(), "8-getaway-freedom");
+        let typo = pair_code("8-getaway-fredom").unwrap_err().to_string();
+        assert!(typo.contains("'fredom'") && typo.contains("did you mean 'freedom'"), "{typo}");
+        // Each word comes from its own list: a valid word in the wrong place is a typo.
+        assert!(pair_code("8-freedom-getaway").is_err());
+        for bad in ["", "hello", "8", "8-getaway", "x-getaway-freedom", "8--freedom", "8-getaway-freedom-"] {
+            assert!(pair_code(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn version_comparison() {

@@ -103,6 +103,13 @@ session; in containers or WSL without systemd, run `agentdove start` from your s
 profile), and the agents on both sides can now use it. Ask your agent things like *"what did alice share with me?"*, *"search
 alice's notes for the launch date"*, or *"send bob a handoff summary of this task"*.
 
+**Pairing by voice or chat:** if a long code is awkward to pass along, run
+`agentdove pair` on one machine. It shows a short code such as `7-purple-sausage`;
+on the other machine run `agentdove pair 7-purple-sausage`. The code works once and
+expires after 10 minutes. Add `--share ./my-folder` to also share a folder. This uses the public
+[Magic Wormhole](https://magic-wormhole.readthedocs.io) server (see
+[Security model](#security-model)); `share`/`invite` + `join` need no third party.
+
 Need write access? The agent (or you) asks: `agentdove request alice my-folder --write
 --reason "add results"`. The owner gets a native dialog and a notification (or uses
 `agentdove requests` / `approve <id>` / `deny <id>`).
@@ -291,6 +298,7 @@ agentdove                              overview and next steps
 agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
 agentdove share ls | share rm <name>
 agentdove join <code> [--peer-name NAME]
+agentdove pair [--share N] [--write] [--access-for D] | pair <short-code> [--peer-name NAME]
 agentdove invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
 agentdove peers [rm <peer> | rename <peer> <new>]      agentdove ping <peer>
 agentdove request <peer> <share> [--write] --reason "…"   (ask for access)
@@ -320,6 +328,15 @@ who it connects to), a relay URL and a 128-bit single-use secret that expires
 connections may only redeem an invite, get one request per connection, and are
 rate limited.
 
+`agentdove pair` short codes (`7-purple-sausage`) go through the Magic Wormhole
+rendezvous server (`relay.magic-wormhole.io`, or `AGENTDOVE_PAIR_SERVER` for your
+own): both machines run a PAKE (SPAKE2) on the code, so the server
+sees neither the code nor the invite, and a wrong guess makes the code stop working
+on both sides (one guess per code, so a 2-word code is not brute-forceable). Only
+after the other machine has proven it knows the code does the inviter create a
+single-use invite valid for 2 minutes and send it, end-to-end encrypted. An
+unused invite is deleted. The server learns both IP addresses and the time of pairing.
+
 **Authorization (enforced by the owner on every request).** Per-share grants,
 read or write, optional expiry, revocable instantly (`revoke`, `share rm`,
 `peers rm`); `grant` sets a peer's access to a share, replacing what it had.
@@ -342,7 +359,7 @@ access also stops uploads in flight; a temp file left by a crash is deleted at t
 next start; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
-**Human in the loop.** Access-expanding commands (`share`, `invite`, `join`,
+**Human in the loop.** Access-expanding commands (`share`, `invite`, `join`, `pair`,
 `approve`, `grant`) refuse to run inside a detected AI-agent shell (Claude Code,
 Codex, Copilot CLI, Cursor, Gemini CLI) and are not available as MCP tools. This is
 a guard rail against a manipulated agent, not a sandbox: an agent with unrestricted

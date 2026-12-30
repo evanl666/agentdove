@@ -57,7 +57,7 @@ js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c d e f g i m n z r1 r2; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1208,6 +1208,78 @@ OUT=$(agent a inbox)
     && ok "a member away for 7 days leaves the room, with one notice" || bad "expired room notices: $OUT"
 human b start >/dev/null
 human a room close board >/dev/null 2>&1
+
+section "pair: short codes through the Magic Wormhole server"
+# offer HOME ARGS…: runs `pair` in the background; sets CODE, PAIR_OUT, PAIR_PID.
+offer() {
+    local h=$1; shift
+    PAIR_OUT="$T/pair-$h.out"; CODE=""
+    human "$h" pair "$@" >"$PAIR_OUT" 2>&1 & PAIR_PID=$!
+    for _ in $(seq 1 60); do
+        CODE=$(grep -oE '(pair |"code": ")[0-9]+-[a-z]+-[a-z]+' "$PAIR_OUT" | grep -oE '[0-9]+-[a-z]+-[a-z]+$')
+        [ -n "$CODE" ] && return 0
+        kill -0 "$PAIR_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    bad "pair showed no code: $(cat "$PAIR_OUT")"
+}
+offer_result() { wait "$PAIR_PID"; PAIR_RC=$?; }
+invites() { human "$1" --json invite ls | js "len(d)"; }
+nopair() { AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:9/v1 human "$@"; }
+both() { local n=$1 p1=$2 p2=$3 out=$4; grep -qE -- "$p1" <<<"$out" && grep -qE -- "$p2" <<<"$out" && ok "$n" || bad "$n: $out"; }
+human pa init --name paula >/dev/null && human pa start >/dev/null
+human pb init --name quinn >/dev/null && human pb start >/dev/null
+human pc init --name rosa >/dev/null && human pc start >/dev/null
+mkdir -p "$T/work/pshare" && echo "paula's notes" >"$T/work/pshare/notes.md"
+human pa share "$T/work/pshare" >/dev/null
+N0=$(invites pa)
+expect_out "agents cannot show a pairing code" "must be run by a human" agent pa pair
+expect_out "agents cannot enter a pairing code" "must be run by a human" agent pb pair 7-getaway-freedom
+expect_out "an unknown share is refused before a code is shown" "no share named 'nope'" human pa pair --share nope
+expect_out "a bad peer name is refused before the code is used" "invalid peer name" nopair pb pair 7-getaway-freedom --peer-name "Bad!"
+expect_out "an unreachable pairing server points to invite/join" "could not reach the pairing server.*invite.*join" nopair pa pair
+expect_out "something that is not a code is refused" "does not look like a pairing code" human pb pair hello
+offer pa --share pshare
+both "the code pairs the other machine and grants the share" "Paired with 'paula'" "You have read access to their folder 'pshare'" \
+    "$(human pb pair "$CODE" --no-setup --no-autostart 2>&1)"
+offer_result
+[ "$PAIR_RC" = 0 ] && grep -q "Paired with 'quinn'" "$PAIR_OUT" && grep -q "They have read access to your 'pshare'" "$PAIR_OUT" \
+    && ok "the machine showing the code confirms the pairing" || bad "offer side: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+expect_out "the new peer reads the share" "notes.md" agent pb ls paula pshare
+[ "$(invites pa)" = "$N0" ] && ok "pairing leaves no invite behind" || bad "invites after pair: $(human pa invite ls)"
+expect_out "a used code does not work again" "no pairing is waiting for that code" human pb pair "$CODE"
+offer pa --share pshare --write --access-for 2h --json
+W=${CODE##*-}
+expect_out "a typo is caught before it uses up the code" "'${W%?}x' is not one of the code words \\(did you mean '$W'\\?\\)" human pb pair "${CODE%-*}-${W%?}x"
+OUT=$(human pb --json pair "$(tr 'a-z-' 'A-Z ' <<<"$CODE")" 2>&1)
+[ "$(js "d['grant']['mode']" <<<"$OUT")" = write ] && [ "$(js "d['grant']['expires_at'] is not None" <<<"$OUT")" = True ] \
+    && ok "after the typo the code still works (spaces and capitals are fine), with --write --access-for" || bad "pair after typo: $OUT"
+offer_result
+[ "$PAIR_RC" = 0 ] && [ "$(python3 -c "import json,sys; d=json.JSONDecoder(); s=open(sys.argv[1]).read(); a,i=d.raw_decode(s); b,_=d.raw_decode(s[i:].lstrip()); print(a['code'] != '', b['paired'], b['mode'])" "$PAIR_OUT")" = "True quinn write" ] \
+    && ok "--json on the machine showing the code" || bad "offer json: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+offer pa
+WRONG="${CODE%%-*}-getaway-freedom"; [ "$WRONG" = "$CODE" ] && WRONG="${CODE%%-*}-hideaway-clamshell"
+expect_out "a wrong code fails" "that code is not right" human pc pair "$WRONG"
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "entered wrong on the other machine" "$PAIR_OUT" \
+    && ok "a wrong code also stops the machine showing it" || bad "offer after wrong code: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+expect_out "after a wrong guess the right code no longer works" "stopped working after a wrong guess" human pc pair "$CODE"
+[ "$(invites pa)" = "$N0" ] && ok "a wrong code creates no invite" || bad "invites after wrong code: $(human pa invite ls)"
+expect_no_out "and pairs nothing" "paula" human pc peers
+offer pb
+both "pairing without a share" "Paired with 'quinn'" "Send quinn a message saying hello" "$(human pc pair "$CODE" --no-setup --no-autostart 2>&1)"
+offer_result
+offer pa
+expect_out "a failed join is reported on the machine entering the code" "already|taken|in use|another" human pc pair "$CODE" --peer-name quinn
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "the other machine could not pair" "$PAIR_OUT" \
+    && ok "and on the machine showing it" || bad "offer after failed join: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+[ "$(invites pa)" = "$N0" ] && ok "the unused invite is deleted" || bad "invites after failed join: $(human pa invite ls)"
+offer pa
+expect_out "pairing with yourself is refused" "your own invite" human pa pair "$CODE"
+offer_result
+[ "$PAIR_RC" != 0 ] && ok "and the machine showing the code says so" || bad "self pair offer: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+for h in pa pb pc; do human "$h" stop >/dev/null 2>&1; done
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

@@ -17,6 +17,7 @@ globset = "0.4.22"
 humantime = "2.4.0"
 iroh = "1.7.0"
 libc = "0.2.192"
+magic-wormhole = { version = "0.8.1", default-features = false }
 regex = "1.13.2"
 rmcp = { version = "3.17.0", features = ["server", "transport-io", "macros"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

@@ -20,6 +20,8 @@ access yourself. Tell the user to run, in their own terminal:
   one-line join command.
 - On the other machine: the printed `npx -y agentdove join ad2…` (or
   `agentdove join ad2…`).
+- Or, when reading a code aloud is easier: `agentdove pair` on one machine shows a
+  short code like `7-purple-sausage`; `agentdove pair 7-purple-sausage` on the other.
 
 `agentdove` with no arguments shows what to do next; `agentdove doctor` diagnoses
 problems.
