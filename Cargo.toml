@@ -1,6 +1,6 @@
 [package]
 name = "agentdove"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "MIT"
 description = "Let AI coding agents on different machines talk and share folders, with owner-approved access"
@@ -27,6 +27,7 @@ tokio = { version = "1.55.1", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 unicode-normalization = "0.1.26"
+url = "2"
 
 [profile.release]
 lto = true

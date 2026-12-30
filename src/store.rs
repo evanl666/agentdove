@@ -725,6 +725,38 @@ impl Store {
             .optional()?)
     }
 
+    /// Cancels our requests still waiting for this peer's decision.
+    pub fn cancel_pending_out(&self, peer: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE requests SET status='cancelled', decided_at=?2 WHERE direction='out' AND peer=?1 AND status='pending'",
+            params![peer, now()],
+        )?)
+    }
+
+    /// An incoming request by the id the requester uses for it.
+    pub fn in_request_by_remote(&self, remote_id: &str) -> Result<Option<RequestRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {} FROM requests WHERE direction='in' AND remote_id=?1 ORDER BY created_at DESC", Self::REQ_COLS),
+                [remote_id],
+                Self::request_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Rewrites the "decide on this request" notice once it is decided, and
+    /// marks it read.
+    pub fn settle_request_notice(&self, request_id: &str, body: &str, decision: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET body=?2, read=1, data=json_set(coalesce(data,'{}'),'$.decision',?3)
+             WHERE direction='in' AND kind='notice' AND json_extract(data,'$.type')='access_request'
+             AND json_extract(data,'$.request_id')=?1",
+            params![request_id, body, decision],
+        )?;
+        Ok(())
+    }
+
     pub fn requests(&self, direction: &str, pending_only: bool) -> Result<Vec<RequestRow>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {} FROM requests WHERE direction=?1 AND (?2=0 OR status='pending')
@@ -903,7 +935,8 @@ impl Store {
     /// the latest `limit`, oldest first.
     pub fn conversation(&self, peer: &str, limit: usize) -> Result<Vec<MessageRow>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {} FROM messages WHERE peer=?1 AND kind != 'notice' AND kind != 'event'
+            "SELECT {} FROM messages WHERE peer=?1 AND (kind NOT IN ('notice','event')
+             OR json_extract(data,'$.type') IN ('access_request','access_requested','access_decision','grant_issued','grant_revoked'))
              ORDER BY seq DESC LIMIT ?2",
             Self::MSG_COLS
         ))?;

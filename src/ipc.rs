@@ -251,6 +251,11 @@ pub async fn daemon_running(paths: &Paths) -> bool {
     UnixStream::connect(paths.socket()).await.is_ok()
 }
 
+/// The pid of the daemon holding the lock, as it wrote it there.
+pub fn lock_pid(paths: &Paths) -> Option<u32> {
+    std::fs::read_to_string(paths.lock()).ok()?.trim().parse().ok()
+}
+
 /// True while some daemon process (starting, running or shutting down) holds
 /// the lock for this agentdove home.
 pub fn lock_held(paths: &Paths) -> bool {
@@ -369,7 +374,8 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
     }
     if lock_held(paths) {
         bail!(
-            "an agentdove daemon holds {} but does not answer on {}; stop that process by hand, then retry",
+            "an agentdove daemon{} holds {} but does not answer on {}; stop that process by hand, then retry",
+            lock_pid(paths).map(|p| format!(" (pid {p})")).unwrap_or_default(),
             paths.lock().display(),
             paths.socket().display()
         );
@@ -386,8 +392,12 @@ pub async fn call_auto(paths: &Paths, ctl: &Ctl) -> Result<Value> {
 }
 
 pub fn bind(path: &Path) -> Result<UnixListener> {
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    match std::fs::symlink_metadata(path) {
+        // Something put an (empty) folder where the socket goes.
+        Ok(m) if m.is_dir() => std::fs::remove_dir(path)
+            .with_context(|| format!("{} is a folder; remove it", path.display()))?,
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(_) => {}
     }
     let l = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

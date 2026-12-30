@@ -267,10 +267,11 @@ pub enum WriteSource {
 
 /// What happened to one file of a fetch.
 pub enum Fetched {
-    Bytes(u64),
+    /// Downloaded (size, whether it replaced a file that was there).
+    Bytes(u64, bool),
     /// Downloaded, but the download record could not be saved (why), so a
     /// later sync will not dare to replace this copy.
-    Unrecorded(u64, String),
+    Unrecorded(u64, String, bool),
     Unchanged,
     /// Not downloaded: the local copy was kept (why).
     Kept(String),
@@ -314,6 +315,9 @@ pub struct Node {
     receiving: Mutex<HashMap<String, u64>>,
     /// Bytes being copied into the outbox right now (not yet on disk).
     outbox_reserved: Mutex<u64>,
+    /// Bytes of uploads in progress, per share folder: parallel uploads must
+    /// not all pass the free-space check and then fill the disk together.
+    writing: Mutex<HashMap<PathBuf, u64>>,
     /// Local files being downloaded right now (one download per file).
     fetching: Mutex<HashSet<PathBuf>>,
     /// When we last told the owner a peer's file did not fit (per peer).
@@ -352,6 +356,7 @@ impl Node {
             active: Default::default(),
             receiving: Default::default(),
             outbox_reserved: Default::default(),
+            writing: Default::default(),
             fetching: Default::default(),
             capacity_notices: Default::default(),
             delivering: Default::default(),
@@ -702,7 +707,21 @@ impl Node {
             let contact = db.add_contact(&peer_s, &hint, addr_json.as_deref())?;
             let grant = match (&inv.share, inv.mode) {
                 (Some(share), Some(mode)) if db.share(share)?.is_some() => {
-                    let g = db.add_grant(&peer_s, share, mode, inv.grant_ttl.map(|t| now() + t))?;
+                    let until = inv.grant_ttl.map(|t| now() + t);
+                    // Access they already have that is at least as strong and
+                    // lasts at least as long is kept as is (no second grant).
+                    let covered = |e: &crate::store::GrantRow| {
+                        e.mode >= mode
+                            && match (e.expires_at, until) {
+                                (None, _) => true,
+                                (Some(old), Some(new)) => old >= new,
+                                (Some(_), None) => false,
+                            }
+                    };
+                    let g = match db.effective_grant(&peer_s, share)? {
+                        Some(existing) if covered(&existing) => existing,
+                        _ => db.add_grant(&peer_s, share, mode, until)?,
+                    };
                     Some(GrantInfo {
                         share: g.share,
                         mode: g.mode,
@@ -855,8 +874,15 @@ impl Node {
                     "too many pending requests; wait for the owner to respond",
                 ));
             }
+            // Use the requester's id when possible, so both sides talk about
+            // the same request ("approve <id>" works with the id they quote).
+            let local_id = if valid_msg_id(remote_id) && db.request(remote_id)?.is_none() {
+                remote_id.to_string()
+            } else {
+                new_id()
+            };
             let req = RequestRow {
-                id: new_id(),
+                id: local_id,
                 direction: "in".into(),
                 peer: peer.into(),
                 share: share.into(),
@@ -1001,8 +1027,13 @@ impl Node {
             .await
         {
             Ok(f) => f,
-            Err(_) => {
-                write_frame(send, &PErr::new("not_found", "file disappeared").into_resp()).await?;
+            Err(e) => {
+                let err = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    PErr::new("permission_denied", "the owner's machine cannot read that file (permissions)")
+                } else {
+                    PErr::new("not_found", "file disappeared")
+                };
+                write_frame(send, &err.into_resp()).await?;
                 return Ok(());
             }
         };
@@ -1083,6 +1114,31 @@ impl Node {
                 write_frame(send, &e.into_resp()).await?;
                 return Ok(());
             }
+        };
+        // Reserve the space for this upload until it ends.
+        struct Reserved<'a>(&'a Node, PathBuf, u64);
+        impl Drop for Reserved<'_> {
+            fn drop(&mut self) {
+                let mut w = self.0.writing.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(v) = w.get_mut(&self.1) {
+                    *v = v.saturating_sub(self.2);
+                }
+            }
+        }
+        let reserved = {
+            let mut w = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+            let pending = w.get(&sh.root).copied().unwrap_or(0);
+            if has_room(&sh.root, len.saturating_add(pending)) == Some(false) {
+                None
+            } else {
+                *w.entry(sh.root.clone()).or_insert(0) += len;
+                Some(Reserved(self, sh.root.clone(), len))
+            }
+        };
+        let Some(_reserved) = reserved else {
+            self.db().audit(peer, "write", Some(share), Some(path), false, Some("no_space (uploads in progress)"));
+            write_frame(send, &PErr::new("no_space", "the owner's disk is too full for this write").into_resp()).await?;
+            return Ok(());
         };
         // Short temp name: `.<name>.<suffix>` could exceed the 255-byte limit.
         let tmp = target.with_file_name(format!(".agentdove-tmp-{}", new_id()));
@@ -1261,10 +1317,15 @@ impl Node {
     ) -> Result<Value> {
         let (req, grant) = {
             let db = self.db();
-            let req = db
-                .request(id)?
-                .filter(|r| r.direction == "in")
-                .ok_or_else(|| anyhow!("no incoming access request with id {id}"))?;
+            // The id the owner sees, or the one the requester quotes (older
+            // versions used different ids on the two sides).
+            let req = match db.request(id)?.filter(|r| r.direction == "in") {
+                Some(r) => r,
+                None => db
+                    .in_request_by_remote(id)?
+                    .ok_or_else(|| anyhow!("no incoming access request with id {id}"))?,
+            };
+            let id = req.id.as_str();
             if req.status != "pending" {
                 bail!("request {id} is already {}", req.status);
             }
@@ -1323,9 +1384,26 @@ impl Node {
                        "decision": "denied"}),
             ),
         };
+        // The "decide: approve/deny <id>" notice is settled, so nobody (an
+        // agent reading the inbox) asks for the decision again.
+        let outcome = match &grant {
+            Some(g) if g.mode < req.mode => format!("you approved {} access only", g.mode),
+            Some(_) => "you approved it".to_string(),
+            None => "you denied it".to_string(),
+        };
+        // (Built before locking the database: peer_label locks it too.)
+        let settled = format!(
+            "{} asked for {} access to your share '{}' (request {}): {outcome}.",
+            self.peer_label(&req.peer),
+            req.mode,
+            req.share,
+            req.id
+        );
+        self.db()
+            .settle_request_notice(&req.id, &settled, if grant.is_some() { "approved" } else { "denied" })?;
         self.queue_message(&req.peer, "event", body, Some(data));
         Ok(json!({
-            "request": id,
+            "request": req.id,
             "peer": self.peer_label(&req.peer),
             "share": req.share,
             "decision": if grant.is_some() { "approved" } else { "denied" },
@@ -1517,7 +1595,12 @@ impl Node {
             }
             .await;
             match res {
-                Ok(resp) => return Ok((s, r, resp)),
+                Ok(resp) => {
+                    if matches!(&resp, Resp::Err { code, .. } if code == "not_paired") {
+                        self.forget_access_from(&id.to_string(), "no longer has this machine as a peer (removed, or never paired)");
+                    }
+                    return Ok((s, r, resp));
+                }
                 Err(_) if cached && attempt == 0 => {
                     debug!("cached connection failed; retrying on a fresh one");
                     self.conns.lock().await.remove(&id);
@@ -1526,6 +1609,41 @@ impl Node {
             }
         }
         unreachable!("second attempt always returns")
+    }
+
+    /// The peer no longer knows us: the access it once gave us is gone, and
+    /// requests waiting for its decision will never get one. Said once.
+    fn forget_access_from(&self, peer: &str, why: &str) {
+        let had = {
+            let db = self.db();
+            let held: Vec<String> = db.held().unwrap_or_default().into_iter().filter(|h| h.peer == peer).map(|h| h.share).collect();
+            let pending = db.cancel_pending_out(peer).unwrap_or(0);
+            for sh in &held {
+                let _ = db.remove_held(peer, sh);
+            }
+            !held.is_empty() || pending > 0
+        };
+        if had {
+            let name = self.peer_label(peer);
+            self.local_notice(
+                peer,
+                format!("{name} {why}; the access it gave you and your requests to it are gone. Pair again to work together (they run `{} invite`).", crate::setup::cli()),
+                Some(json!({"type": "peer_removed"})),
+            );
+        }
+    }
+
+    /// Tells a peer we are removing it, so it does not keep believing it has
+    /// access (best effort: it may be offline).
+    pub async fn tell_removed(&self, id: EndpointId) {
+        let req = Req::Message {
+            id: new_id(),
+            kind: "event".into(),
+            body: format!("{} removed this machine as a peer; the access they gave you has ended.", self.name),
+            data: Some(json!({"type": "peer_removed"})),
+            sent_at: now(),
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.rpc(id, &req)).await;
     }
 
     pub async fn rpc(&self, id: EndpointId, req: &Req) -> Result<Resp> {
@@ -1700,6 +1818,14 @@ impl Node {
             let mut files = 0u64;
             let mut bytes = 0u64;
             let mut skipped = Vec::new();
+            // Which files are new here and which replaced an older copy (a
+            // sync's answer to "what changed?").
+            let (mut new, mut updated): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+            let note_file = |list: &mut Vec<String>, f: &str| {
+                if list.len() < 500 {
+                    list.push(f.to_string());
+                }
+            };
             // What the owner could not list is missing here too: say so.
             let under = |p: &str| -> String {
                 if base.is_empty() { p.to_string() } else { p.strip_prefix(&format!("{base}/")).unwrap_or(p).to_string() }
@@ -1795,18 +1921,29 @@ impl Node {
                     .fetch_file(id, &name, share, &e.path, e, &leaf, fname, overwrite, sync, max_total - bytes)
                     .await
                 {
-                    Ok(Fetched::Bytes(n)) => {
+                    Ok(Fetched::Bytes(n, replaced)) => {
                         files += 1;
                         bytes += n;
+                        note_file(if replaced { &mut updated } else { &mut new }, sub);
                     }
-                    Ok(Fetched::Unrecorded(n, why)) => {
+                    Ok(Fetched::Unrecorded(n, why, replaced)) => {
                         files += 1;
                         bytes += n;
+                        note_file(if replaced { &mut updated } else { &mut new }, sub);
                         skipped.push(format!("{sub}: {}", unrecorded(&why)));
                     }
                     Ok(Fetched::Unchanged) => unchanged += 1,
                     Ok(Fetched::Kept(why)) => skipped.push(format!("{sub}: {why}")),
-                    Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
+                    Err(err) => {
+                        // Errors that hit every remaining file (removed as a
+                        // peer, access ended, connection lost, disk full) stop
+                        // the download instead of failing file after file.
+                        if let Some((why, retry)) = self.download_cannot_continue(who, share, &err).await {
+                            let hint = if retry { " — run the same fetch again to continue" } else { "" };
+                            bail!("{why}; stopped after {files} file(s) ({bytes} bytes){hint}");
+                        }
+                        skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300)))
+                    }
                 }
             }
             // A sync keeps local files the peer no longer has, but says so.
@@ -1826,6 +1963,7 @@ impl Node {
             Ok(json!({
                 "peer": name, "share": share, "path": path, "dest": shown,
                 "files": files, "unchanged": unchanged, "bytes": bytes, "truncated_listing": truncated, "skipped": skipped,
+                "new": new, "updated": updated,
                 "not_on_peer": not_on_peer,
             }))
         } else {
@@ -1834,18 +1972,60 @@ impl Node {
             }
             let remote_name = entry.path.rsplit('/').next().unwrap_or("download").to_string();
             let (leaf, fname, shown) = file_target(&root, target, &remote_name)?;
-            let (files, unchanged, bytes, skipped) = match self
+            let (files, unchanged, bytes, skipped, replaced) = match self
                 .fetch_file(id, &name, share, &entry.path, &entry, &leaf, &fname, overwrite, sync, max_total)
                 .await?
             {
-                Fetched::Bytes(n) => (1u64, 0u64, n, vec![]),
-                Fetched::Unrecorded(n, why) => (1, 0, n, vec![format!("{fname}: {}", unrecorded(&why))]),
-                Fetched::Unchanged => (0, 1, 0, vec![]),
-                Fetched::Kept(why) => (0, 0, 0, vec![format!("{fname}: {why}")]),
+                Fetched::Bytes(n, r) => (1u64, 0u64, n, vec![], Some(r)),
+                Fetched::Unrecorded(n, why, r) => (1, 0, n, vec![format!("{fname}: {}", unrecorded(&why))], Some(r)),
+                Fetched::Unchanged => (0, 1, 0, vec![], None),
+                Fetched::Kept(why) => (0, 0, 0, vec![format!("{fname}: {why}")], None),
+            };
+            let (new, updated): (Vec<&str>, Vec<&str>) = match replaced {
+                Some(true) => (vec![], vec![fname.as_str()]),
+                Some(false) => (vec![fname.as_str()], vec![]),
+                None => (vec![], vec![]),
             };
             Ok(json!({"peer": name, "share": share, "path": path, "dest": shown,
                       "files": files, "unchanged": unchanged, "bytes": bytes,
-                      "truncated_listing": false, "skipped": skipped, "not_on_peer": []}))
+                      "truncated_listing": false, "skipped": skipped, "not_on_peer": [],
+                      "new": new, "updated": updated}))
+        }
+    }
+
+    /// Why a folder download cannot go on after this error, if it cannot,
+    /// and whether running it again later can help.
+    async fn download_cannot_continue(&self, who: &str, share: &str, err: &anyhow::Error) -> Option<(String, bool)> {
+        let text = format!("{err:#}");
+        const NO_ACCESS: [&str; 5] = ["(not_paired)", "(forbidden)", "(expired)", "(share_unavailable)", "(revoked)"];
+        if NO_ACCESS.iter().any(|c| text.contains(c)) {
+            return Some((clean_text(&text, 300), false));
+        }
+        if text.contains("your disk is full") || text.contains("not enough free disk space") {
+            return Some((clean_text(&text, 300), true));
+        }
+        // Network trouble as our own messages word it (refusals by the owner
+        // were handled above): lost, unreachable, or not answering.
+        let lost = text.contains("the connection")
+            || text.contains("is not reachable")
+            || text.contains("transfer interrupted")
+            || text.contains("timed out");
+        if !lost && !text.contains("(not_found)") {
+            return None;
+        }
+        // Ask the owner once: a refusal names the real reason (removed as a
+        // peer, access revoked, share gone); otherwise the connection is down
+        // (or just this file vanished).
+        match tokio::time::timeout(Duration::from_secs(10), self.remote_stat(who, share, "")).await {
+            Ok(Err(e)) if format!("{e:#}").contains("refused") => Some((clean_text(&format!("{e:#}"), 300), false)),
+            // The owner answers: only this file failed (it vanished, or the
+            // transfer of just this file broke off). Skip it and go on.
+            Ok(Ok(_)) => None,
+            _ if lost => {
+                let why = text.split("; run fetch again").next().unwrap_or(&text).to_string();
+                Some((clean_text(&why, 300), true))
+            }
+            _ => None,
         }
     }
 
@@ -1892,6 +2072,7 @@ impl Node {
         // Downloads get whole-second mtimes: non-zero nanoseconds mean the
         // file was written here since.
         let pre = leaf.stat_ns(fname)?;
+        let replaced_file = matches!(pre, Some((Kind::File, ..)));
         match pre {
             Some((Kind::File, size, mtime, 0)) if sync && size == entry.size && mtime == entry.mtime => {
                 let _ = self.db().record_download(&record_key, size, mtime);
@@ -2057,10 +2238,10 @@ impl Node {
             let _ = leaf.remove(&marker);
             if let Ok(Some((Kind::File, size, mtime))) = leaf.stat(fname) {
                 if let Err(e) = self.db().record_download(&record_key, size, mtime) {
-                    return Ok(Fetched::Unrecorded(size, clean_text(&format!("{e:#}"), 200)));
+                    return Ok(Fetched::Unrecorded(size, clean_text(&format!("{e:#}"), 200), replaced_file));
                 }
             }
-            return Ok(Fetched::Bytes(size));
+            return Ok(Fetched::Bytes(size, replaced_file));
         }
         bail!("file kept changing on {name} while downloading")
     }
@@ -2253,8 +2434,8 @@ impl Node {
             .map_err(|e| PErr::from(anyhow!(e)))?;
         let ok = res.is_ok();
         self.db().audit(peer, "search", Some(&share), None, ok, Some(&audit_q));
-        let (matches, truncated, files_scanned, incomplete) = res?;
-        Ok(Resp::Matches { matches, truncated, files_scanned, incomplete })
+        let (matches, truncated, files_scanned, incomplete, not_searched) = res?;
+        Ok(Resp::Matches { matches, truncated, files_scanned, incomplete, not_searched })
     }
 
     fn outbox_dir(&self, msg_id: &str) -> PathBuf {
@@ -2344,7 +2525,7 @@ impl Node {
         }
         let len = file.metadata()?.len();
         if len > MAX_ATTACHMENT_BYTES {
-            bail!("files sent to an inbox are limited to 100 MiB; share a folder for bigger files");
+            bail!("files sent to an inbox are limited to 100 MiB; for a bigger file, ask your user to put it in a folder they share with the peer (`agentdove share <folder>`), so the peer can fetch it");
         }
         if note.len() > MAX_MESSAGE_BYTES {
             bail!("note is too long");
@@ -2615,10 +2796,14 @@ impl Node {
             max_results,
         };
         match self.rpc(id, &req).await? {
-            Resp::Matches { matches, truncated, files_scanned, incomplete } => Ok(json!({
-                "peer": name, "share": share, "query": query, "matches": matches,
-                "truncated": truncated, "files_scanned": files_scanned, "incomplete": incomplete,
-            })),
+            Resp::Matches { matches, truncated, files_scanned, incomplete, not_searched } => {
+                let not_searched: Vec<String> = not_searched.iter().take(20).map(|n| clean_text(n, 300)).collect();
+                Ok(json!({
+                    "peer": name, "share": share, "query": query, "matches": matches,
+                    "truncated": truncated, "files_scanned": files_scanned, "incomplete": incomplete,
+                    "not_searched": not_searched,
+                }))
+            }
             other => Err(self.remote_err(&name, other)),
         }
     }
@@ -2719,6 +2904,18 @@ impl Node {
                         "note": "an identical request is already waiting for the owner"}));
                 }
                 db.add_request(&row("pending", None))?;
+                // A record in the conversation (already read: it is our own action).
+                let _ = db.add_message(&MessageRow {
+                    id: new_id(),
+                    direction: "in".into(),
+                    peer: id_s.clone(),
+                    kind: "notice".into(),
+                    body: format!("You asked {name} for {mode} access to '{share}' (request {local_id}); waiting for their decision."),
+                    data: Some(json!({"type": "access_requested", "request_id": local_id, "share": share, "mode": mode})),
+                    created_at: now(),
+                    read: true,
+                    delivered: true,
+                });
                 Ok(json!({"status": "pending", "request_id": local_id, "peer": name,
                     "note": "the owner must approve; you will get an inbox event when they decide"}))
             }
@@ -3196,7 +3393,17 @@ impl Node {
         // Invites are single use, so never retry; use a dedicated connection.
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inviter.clone(), ALPN))
             .await
-            .map_err(|_| anyhow!("timed out connecting to the inviter (is their agentdove running?)"))?
+            .map_err(|_| {
+                if self.connected_relay().is_none() {
+                    // Our side is the problem: do not send the user to check the other machine.
+                    anyhow!(
+                        "this machine is not connected to a relay, so it cannot reach the inviter outside your local network (behind a proxy? set HTTPS_PROXY; see `{} doctor`)",
+                        crate::setup::cli()
+                    )
+                } else {
+                    anyhow!("timed out connecting to the inviter (is their agentdove running?)")
+                }
+            })?
             .map_err(|e| net_err("the inviter", &anyhow!(e)))?;
         let resp: Result<Resp> = async {
             let (mut s, mut r) = conn.open_bi().await?;
@@ -3324,10 +3531,15 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Owner-side search: file names and text lines, within strict budgets.
-fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResult<(Vec<Match>, bool, u64, bool)> {
+/// Searches a share: (matches, truncated, files scanned, incomplete, what
+/// could not be searched). Files too large or unreadable, and folders that
+/// could not be listed, make the result incomplete and are named.
+#[allow(clippy::type_complexity)]
+fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResult<(Vec<Match>, bool, u64, bool, Vec<String>)> {
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX_FILE: u64 = 4 * 1024 * 1024;
+    const MAX_FILE: u64 = 16 * 1024 * 1024;
     const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+    const MAX_NOTED: usize = 20;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let listing = sh.list(path, true, 200_000)?;
     let mut out = Vec::new();
@@ -3337,6 +3549,18 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
     // than returned (older clients only read this one, so it covers both).
     let mut incomplete = listing.truncated;
     let mut truncated = false;
+    let mut not_searched: Vec<String> = Vec::new();
+    let mut note = |what: String, incomplete: &mut bool| {
+        *incomplete = true;
+        if not_searched.len() < MAX_NOTED {
+            not_searched.push(what);
+        }
+    };
+    // Links to folders are searched under their real name; anything else
+    // the listing left out was not searched.
+    for k in listing.skipped.iter().filter(|k| !k.reason.starts_with("a link to the folder")) {
+        note(format!("{}: {}", k.path, k.reason), &mut incomplete);
+    }
     let clip = |t: &str| -> String { t.trim().chars().take(300).collect() };
     'files: for e in &listing.entries {
         if out.len() >= max {
@@ -3350,7 +3574,11 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
         if re.is_match(&e.path) {
             out.push(Match { path: e.path.clone(), line: 0, text: clip(&e.path) });
         }
-        if e.kind != "file" || e.size > MAX_FILE {
+        if e.kind != "file" {
+            continue;
+        }
+        if e.size > MAX_FILE {
+            note(format!("{}: larger than 16 MiB (read it with read_file instead)", e.path), &mut incomplete);
             continue;
         }
         let Ok(r) = sh.resolve_file(&e.path) else { continue };
@@ -3359,11 +3587,13 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&r.abs)
         else {
+            note(format!("{}: could not be read on the owner's machine", e.path), &mut incomplete);
             continue;
         };
         let mut buf = Vec::new();
         use std::io::Read;
         if f.take(MAX_FILE).read_to_end(&mut buf).is_err() {
+            note(format!("{}: could not be read on the owner's machine", e.path), &mut incomplete);
             continue;
         }
         scanned += 1;
@@ -3382,7 +3612,7 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
             }
         }
     }
-    Ok((out, truncated || incomplete, scanned, incomplete))
+    Ok((out, truncated || incomplete, scanned, incomplete, not_searched))
 }
 
 /// Copies until EOF, aborting if no data arrives for `idle`. Read-side
@@ -3480,7 +3710,7 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "forbidden_path" => ("forbidden_path", "that path is protected and cannot be written"),
         "not_a_file" => ("not_a_file", "that path is a directory"),
         "read_only" => ("read_only", "the file is read-only on the owner's machine"),
-        "permission_denied" => ("permission_denied", "the owner's machine does not allow writing there (permissions)"),
+        "permission_denied" => ("permission_denied", "the owner's file permissions do not allow this (on their machine)"),
         "rate_limited" => ("rate_limited", "rate limited; try again later"),
         "too_large" => ("too_large", "too large"),
         "incomplete" => ("incomplete", "the transfer was incomplete"),
@@ -3544,6 +3774,13 @@ fn op_name(req: &Req) -> &'static str {
 /// on anyone else's behalf.
 fn apply_event(db: &Store, peer: &str, d: &Value) {
     let s = |k: &str| d.get(k).and_then(|v| v.as_str()).map(|v| v.to_string());
+    if s("type").as_deref() == Some("peer_removed") {
+        for h in db.held().unwrap_or_default().into_iter().filter(|h| h.peer == peer) {
+            let _ = db.remove_held(peer, &h.share);
+        }
+        let _ = db.cancel_pending_out(peer);
+        return;
+    }
     let share = match s("share") {
         Some(sh) if crate::config::valid_name(&sh) => sh,
         _ => return,
@@ -3671,7 +3908,7 @@ mod tests {
         let sh = Share::open("s", &root, &[]).unwrap();
         let re = |p: &str, ci: bool| regex::RegexBuilder::new(p).case_insensitive(ci).build().unwrap();
 
-        let (m, truncated, _, incomplete) = search_share(&sh, "", &re("launch", true), 100).unwrap();
+        let (m, truncated, _, incomplete, _) = search_share(&sh, "", &re("launch", true), 100).unwrap();
         assert!(!truncated && !incomplete);
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!((m[0].path.as_str(), m[0].line), ("docs/notes.md", 2));

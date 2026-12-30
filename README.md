@@ -49,7 +49,8 @@ These run agentdove with `npx`, so they need Node.js. Claude Code's native insta
 does not include it: install Node.js, or use the one-line installer below, which
 connects your agents without Node. In Claude Code you can also add the marketplace
 first: `/plugin marketplace add evanl666/agentdove`, then `/plugin install
-agentdove@agentdove`.
+agentdove@agentdove`; from a terminal: `claude plugin install agentdove --marketplace
+evanl666/agentdove`.
 
 ### The command line
 
@@ -58,6 +59,8 @@ Pairing machines and sharing folders are owner decisions, made in a terminal.
 
 ```sh
 curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
+# no curl (minimal Debian/Ubuntu, Alpine)?
+wget -qO- https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
 ```
 
 One line, no Rust, no sudo (macOS and Linux). It installs a single binary into
@@ -91,11 +94,13 @@ and pairs in one step:
 
 ```sh
 curl -fsSL …/install.sh | sh -s -- join ad2…      # or, if installed: agentdove join ad2…
+wget -qO- …/install.sh | sh -s -- join ad2…       # where there is no curl
 npx -y agentdove join ad2…                        # or with Node.js, nothing to install
 ```
 
-That's it. Both machines start agentdove at login, and the agents on both sides can
-now use it. Ask your agent things like *"what did alice share with me?"*, *"search
+That's it. Both machines start agentdove at login (on Linux this needs a systemd user
+session; in containers or WSL without systemd, run `agentdove start` from your shell
+profile), and the agents on both sides can now use it. Ask your agent things like *"what did alice share with me?"*, *"search
 alice's notes for the launch date"*, or *"send bob a handoff summary of this task"*.
 
 Need write access? The agent (or you) asks: `agentdove request alice my-folder --write
@@ -232,6 +237,13 @@ With agentdove installed, `agentdove setup` registers it with Claude Code, Codex
 Copilot CLI, Cursor and Gemini CLI automatically, and `agentdove setup json` prints
 the JSON above with the installed path.
 
+## Uninstall
+
+`agentdove uninstall` stops agentdove, removes the login item, disconnects your agents
+and removes the program (installed with npm/uv/pipx: it prints the command for that);
+`--purge` also deletes your identity and peers in `~/.agentdove`. Agent plugins are
+removed in the agent (it prints the commands).
+
 ## Commands
 
 ```
@@ -241,6 +253,7 @@ agentdove share ls | share rm <name>
 agentdove join <code> [--peer-name NAME]
 agentdove invite [--share N] [--write] [--uses N] [--access-for D] | invite ls | invite rm <id>
 agentdove peers [rm <peer> | rename <peer> <new>]      agentdove ping <peer>
+agentdove request <peer> <share> [--write] --reason "…"   (ask for access)
 agentdove requests | approve <id> [--read-only] [--expires 2h] | deny <id>
 agentdove grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant-id>
 agentdove shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
@@ -248,8 +261,8 @@ agentdove fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <pe
 agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
 agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove]
-agentdove autostart [on|off]   agentdove doctor   agentdove log   agentdove update
-agentdove uninstall [--purge]
+agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
+agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
 ```
 
 ## Security model
@@ -330,12 +343,17 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentdove/config.json` or
 | `AGENTDOVE_NO_AUTOSETUP` / `AGENTDOVE_NO_AUTOSTART` | do not connect agents / start at login automatically |
 | `AGENTDOVE_INSTALL_DIR`, `AGENTDOVE_VERSION` | installer: target directory, release tag |
 | `AGENTDOVE_LOG` | log filter, e.g. `agentdove=debug` |
+| `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` | HTTP(S) proxy for reaching relays (or `"proxy"` in `config.json`) |
 
 Connections go directly between machines when possible and otherwise through
 [iroh](https://iroh.computer) relays (end-to-end encrypted; the relay sees no
 content). If your network blocks some relays (corporate firewalls, TLS-inspecting
 proxies), agentdove notices and moves to one that works; `agentdove doctor` shows
-which relay you are on. For a self-hosted relay set `AGENTDOVE_RELAYS`. The free
+which relay you are on. On networks where an HTTP proxy is the only way out,
+agentdove reaches the relays through `HTTPS_PROXY` (or `ALL_PROXY`/`HTTP_PROXY`);
+because agentdove also starts at login, where your shell's variables are not set,
+add `"proxy": "http://proxy.example:8080"` to `~/.agentdove/config.json` to make it
+permanent. For a self-hosted relay set `AGENTDOVE_RELAYS`. The free
 public relays are rate limited (from tens of KB/s up to a few MB/s), so when two
 machines cannot connect directly (e.g. both behind strict firewalls), large files
 transfer slowly; messages, handoffs, search and reading files are unaffected in

@@ -205,12 +205,21 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
     match ctl {
         Ctl::Status => {
             let relay = node.connected_relay();
+            // The proxy this daemon process reaches relays through (host and
+            // source only: the URL may carry a password).
+            let proxy = crate::config::load_config(&node.paths)
+                .ok()
+                .and_then(|cfg| crate::config::proxy(&cfg).0)
+                .map(|(u, source)| {
+                    format!("{}://{}:{} (from {source})", u.scheme(), u.host_str().unwrap_or(""), u.port_or_known_default().unwrap_or(0))
+                });
             let db = node.db();
             Ok(json!({
                 "name": node.name,
                 "id": node.id().to_string(),
                 "relay": relay.as_ref().map(|u| u.to_string()),
                 "online": relay.is_some(),
+                "proxy": proxy,
                 "shares": db.shares()?.len(),
                 "peers": db.contacts()?.len(),
                 "pending_requests": db.requests("in", true)?.len(),
@@ -651,6 +660,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::Revoke { id } => node.revoke(&id),
         Ctl::PeerRemove { peer } => {
             let (id, name) = node.resolve_peer(&peer)?;
+            node.tell_removed(id).await;
             node.db().remove_contact(&id.to_string())?;
             node.disconnect(id).await;
             node.db()

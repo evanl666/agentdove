@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentdove"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -61,6 +61,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "url",
 ]
 
 [[package]]

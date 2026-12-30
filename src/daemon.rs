@@ -29,6 +29,11 @@ async fn acquire_lock(paths: &Paths) -> Result<DaemonLock> {
         }
         // SAFETY: valid fd owned by `f`.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Our pid, so a daemon that cannot be reached can be named.
+            use std::io::Write;
+            let mut f = f;
+            let _ = f.set_len(0);
+            let _ = write!(f, "{}", std::process::id());
             return Ok(DaemonLock(f));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -68,6 +73,15 @@ pub async fn run(paths: Paths) -> Result<()> {
     if std::env::var_os("AGENTDOVE_RELAY_ONLY").is_some() {
         // Test aid: force traffic through the relay, as between two NATed machines.
         builder = builder.clear_ip_transports();
+    }
+    // Networks whose only way out is an HTTP(S) proxy: reach relays through it.
+    let (proxy, proxy_warnings) = config::proxy(&cfg);
+    for w in &proxy_warnings {
+        warn!("{w}");
+    }
+    if let Some((url, source)) = &proxy {
+        info!("reaching relays through the proxy from {source}");
+        builder = builder.proxy_url(url.clone());
     }
     let endpoint = builder.bind().await.context("starting network endpoint")?;
     let node = Arc::new(Node::new(paths.clone(), cfg.name.clone(), endpoint.clone(), store));
@@ -196,6 +210,19 @@ fn sweep_temps(store: &Store) {
     for p in store.take_temps().unwrap_or_default() {
         let p = std::path::Path::new(&p);
         let ours = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".agentdove-tmp-"));
+        // The path was recorded with its folder's real (canonical) path: if a
+        // folder on the way has since been moved or replaced by a link, the
+        // name may now point at someone else's file. Leave it alone.
+        let same_folder = p
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|real| Some(real.as_path()) == p.parent());
+        if !same_folder {
+            if ours {
+                warn!("not removing {}: its folder was moved or replaced since the crash", p.display());
+            }
+            continue;
+        }
         if ours && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
             match std::fs::remove_file(p) {
                 Ok(()) => info!("removed {} left by an interrupted transfer", p.display()),

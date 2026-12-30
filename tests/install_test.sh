@@ -62,9 +62,9 @@ run_install() {
 OUT=$(run_install 2>&1)
 [ -x "$H/.local/bin/agentdove" ] && ok "installed to ~/.local/bin without sudo" || bad "not installed: $OUT"
 grep -q "Installed agentdove" <<<"$OUT" && ok "installer reports version" || bad "installer output: $OUT"
-[ "$(grep -c 'added by the agentdove installer' "$H/.zshrc" 2>/dev/null)" = 1 ] && ok "PATH added to ~/.zshrc" || bad "PATH not added"
+[ "$(grep -c 'added by the agentdove installer' "$H/.zshenv" 2>/dev/null)" = 1 ] && ok "PATH added to ~/.zshenv" || bad "PATH not added"
 run_install >/dev/null 2>&1
-[ "$(grep -c 'added by the agentdove installer' "$H/.zshrc")" = 1 ] && ok "re-install does not duplicate PATH line" || bad "PATH line duplicated"
+[ "$(grep -c 'added by the agentdove installer' "$H/.zshenv")" = 1 ] && ok "re-install does not duplicate PATH line" || bad "PATH line duplicated"
 for a in "claude:Claude Code:$H/.claude.json" "codex:Codex:$H/.codex/config.toml" "copilot:GitHub Copilot CLI:$H/.copilot/mcp-config.json"; do
     bin=${a%%:*}; rest=${a#*:}; name=${rest%%:*}; file=${rest#*:}
     if command -v "$bin" >/dev/null; then
@@ -75,12 +75,14 @@ for a in "claude:Claude Code:$H/.claude.json" "codex:Codex:$H/.codex/config.toml
 done
 STATUS=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" doctor 2>&1)
 grep -q "can use agentdove" <<<"$STATUS" && ok "doctor sees the connected agents" || bad "doctor: $STATUS"
+cp "$H/.local/bin/agentdove" "$T/agentdove-installed"
 OUT=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" uninstall 2>&1)
 grep -q "Disconnected" <<<"$OUT" && ! grep -q '"agentdove"' "$H/.copilot/mcp-config.json" 2>/dev/null && ok "uninstall disconnects agents" || bad "uninstall: $OUT"
+[ ! -e "$H/.local/bin/agentdove" ] && grep -q "Removed .*/\.local/bin/agentdove" <<<"$OUT" && ok "uninstall removes the installed program" || bad "uninstall left the program: $OUT"
 
 # --- 1b. agents that already have agentdove another way ---------------------
 P="$T/plughome"; mkdir -p "$P/.codex" "$P/.copilot" "$P/.local/bin" "$P/proj"
-cp "$H/.local/bin/agentdove" "$P/.local/bin/agentdove"
+cp "$T/agentdove-installed" "$P/.local/bin/agentdove"
 PR() { (cd "$P/proj" && env "${UNSET[@]}" HOME="$P" CODEX_HOME="$P/.codex" COPILOT_HOME="$P/.copilot" AGENTDOVE_NO_AUTOSTART=1 PATH="$P/.local/bin:$PATH" "$@"); }
 if command -v claude >/dev/null; then
     PR claude mcp add agentdove -- npx -y agentdove mcp >/dev/null 2>&1 # local scope, this project only

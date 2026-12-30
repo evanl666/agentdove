@@ -15,6 +15,7 @@ T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-netsim}
 IMG=agentdove-netsim
 CA=agentdove-netsim-a
 CB=agentdove-netsim-b
+CP=agentdove-netsim-proxy
 PASS=0; FAIL=0
 ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
@@ -27,7 +28,7 @@ Bagent() { docker exec -e CLAUDECODE=1 "$CB" agentdove "$@"; }
 inA() { docker exec "$CA" sh -c "$1"; }
 inB() { docker exec "$CB" sh -c "$1"; }
 cleanup() {
-    docker rm -f "$CA" "$CB" >/dev/null 2>&1
+    docker rm -f "$CA" "$CB" "$CP" >/dev/null 2>&1
     docker network rm agentdove-neta agentdove-netb >/dev/null 2>&1
     true
 }
@@ -170,6 +171,28 @@ B fetch alice project tcp.bin -o /work/tcp.bin >/dev/null 2>&1
     && ok "transfer without UDP intact" || bad "transfer without UDP"
 inB 'iptables -F'
 B stop >/dev/null; B start >/dev/null; wait_online B
+
+echo; echo "== only an HTTP proxy is allowed out (corporate network)"
+docker run -d --name "$CP" --network agentdove-netb alpine sh -c \
+    'apk add -q tinyproxy >/dev/null && sed -i "s/^Allow /#Allow /; s/^#\?Port .*/Port 8888/" /etc/tinyproxy/tinyproxy.conf && tinyproxy -d' >/dev/null
+IPP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CP")
+for _ in $(seq 1 60); do inB "python3 -c \"import socket;socket.create_connection(('$IPP',8888),2)\"" 2>/dev/null && break; sleep 1; done
+B stop >/dev/null
+inB "iptables -A OUTPUT -o lo -j ACCEPT && iptables -A OUTPUT -d $IPP -j ACCEPT && iptables -A OUTPUT -j DROP"
+inB "python3 -c \"import socket;socket.create_connection(('1.1.1.1',443),3)\"" >/dev/null 2>&1 && bad "traffic gets past the firewall" || ok "only the proxy is reachable"
+docker exec -e HTTPS_PROXY="http://$IPP:8888" "$CB" agentdove start >/dev/null
+wait_online B && ok "online through the proxy (HTTPS_PROXY)" || bad "not online through the proxy"
+expect_out "doctor shows the proxy" "through proxy" B doctor
+expect_out "reading works through the proxy" "Launch date" B cat alice project notes.md
+# Started without the variable (as at login): the proxy in config.json is used.
+B stop >/dev/null
+inB "sed -i 's|^{|{\"proxy\": \"http://$IPP:8888\",|' /root/.agentdove/config.json"
+B start >/dev/null
+wait_online B && expect_out "the proxy in config.json is used" "Launch date" B cat alice project notes.md || bad "config.json proxy not used"
+B stop >/dev/null
+inB "iptables -F && sed -i 's|\"proxy\": \"http://$IPP:8888\",||' /root/.agentdove/config.json"
+docker rm -f "$CP" >/dev/null
+B start >/dev/null; wait_online B
 
 echo; echo "== the network drops in the middle of a download"
 inA 'head -c 8388608 /dev/urandom > /data/movie.bin'

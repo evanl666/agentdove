@@ -234,7 +234,7 @@ enum Cmd {
     },
     /// List a peer's shares visible to you.
     Shares { peer: String },
-    /// List files in a peer's share.
+    /// List files in a peer's share (exit status 2 when some entries could not be listed).
     Ls {
         /// Peer name (see `agentdove peers`).
         peer: String,
@@ -529,6 +529,7 @@ fn main() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    let json_out = cli.json;
     let result = (|| -> Result<()> {
         let paths = Paths::resolve()?;
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -539,7 +540,12 @@ fn main() {
         r
     })();
     if let Err(e) = result {
-        eprintln!("error: {}", clean_text(&format!("{e:#}"), 4000));
+        let msg = clean_text(&format!("{e:#}"), 4000);
+        eprintln!("error: {msg}");
+        // Scripts reading --json output get the error as JSON too.
+        if json_out {
+            println!("{}", json!({"error": msg}));
+        }
         std::process::exit(1);
     }
 }
@@ -594,7 +600,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if !ipc::daemon_running(&paths).await && !ipc::wait_socket(&paths, Duration::from_secs(5)).await {
                 if ipc::lock_held(&paths) {
                     bail!(
-                        "an agentdove daemon holds {} but does not answer on {}; stop that process by hand",
+                        "an agentdove daemon{} holds {} but does not answer on {}; stop that process by hand",
+                        ipc::lock_pid(&paths).map(|p| format!(" (pid {p}: kill {p})")).unwrap_or_default(),
                         paths.lock().display(),
                         paths.socket().display()
                     );
@@ -1083,7 +1090,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("No messages with {} yet.", clean_text(&peer, 64));
             } else {
                 for m in list {
-                    let who = if m["direction"] == json!("out") { format!("you → {}", s(&m["to"])) } else { format!("{} → you", s(&m["from"])) };
+                    let who = if m["kind"] == json!("notice") {
+                        "note".to_string()
+                    } else if m["direction"] == json!("out") {
+                        format!("you → {}", s(&m["to"]))
+                    } else {
+                        format!("{} → you", s(&m["from"]))
+                    };
                     let pending = if let Some(f) = m["failed"].as_str() {
                         format!(" [not delivered: {}]", clean_text(f, 200))
                     } else if m["direction"] == json!("out") && m["delivered"] != json!(true) {
@@ -1127,10 +1140,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 let incomplete = v["incomplete"] == json!(true);
                 if matches.is_empty() {
                     if incomplete {
-                        println!(
-                            "No matches in the {} files searched, but not every file was searched (the folder is large or the search ran out of time); narrow it with --path.",
-                            v["files_scanned"]
-                        );
+                        let why = if v["not_searched"].as_array().is_some_and(|a| !a.is_empty()) {
+                            "see below"
+                        } else {
+                            "the folder is large or the search ran out of time; narrow it with --path"
+                        };
+                        println!("No matches in the {} files searched, but not every file was searched ({why}).", v["files_scanned"]);
                     } else {
                         println!("No matches ({} files searched).", v["files_scanned"]);
                     }
@@ -1146,6 +1161,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     println!("... (not every file was searched; narrow it with --path)");
                 } else if !incomplete && v["truncated"] == json!(true) {
                     println!("... (more results not shown; narrow the query or --path)");
+                }
+                let skipped = v["not_searched"].as_array().cloned().unwrap_or_default();
+                if !skipped.is_empty() {
+                    println!("Not searched:");
+                    for n in skipped {
+                        println!("    {}", s(&n));
+                    }
                 }
             }
         }
@@ -1258,6 +1280,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     }
                 }
             }
+            // Like fetch: exit 2 when entries were left out.
+            if v["skipped"].as_array().is_some_and(|a| !a.is_empty()) {
+                std::process::exit(2);
+            }
         }
         Cmd::Cat { peer, share, path } => {
             use std::io::IsTerminal;
@@ -1333,6 +1359,17 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         _ => String::new(),
                     }
                 );
+                // What a sync changed, by name.
+                if sync {
+                    for (label, key) in [("updated", "updated"), ("new", "new")] {
+                        let list = v[key].as_array().cloned().unwrap_or_default();
+                        if !list.is_empty() {
+                            let names: Vec<String> = list.iter().take(20).map(s).collect();
+                            let more = if list.len() > 20 { format!(" … and {} more", list.len() - 20) } else { String::new() };
+                            println!("    {label}: {}{more}", names.join(", "));
+                        }
+                    }
+                }
                 for e in v["skipped"].as_array().cloned().unwrap_or_default() {
                     println!("    skipped: {}", s(&e));
                 }
@@ -1466,7 +1503,8 @@ fn print_invite(v: &Value) {
     println!("On the other machine, run:\n\n    agentdove join {code}\n");
     println!("No agentdove there yet? This installs it and joins in one step:\n");
     println!("    curl -fsSL {} | sh -s -- join {code}\n", install_url());
-    println!("(or, with Node.js:  npx -y agentdove join {code})\n");
+    println!("(no curl, e.g. minimal Linux:  wget -qO- {} | sh -s -- join {code}", install_url());
+    println!(" or, with Node.js:  npx -y agentdove join {code})\n");
     let uses = v["uses"].as_u64().unwrap_or(1);
     let access = match v["access_seconds"].as_i64() {
         Some(secs) => format!(" Access ends {} after it is used.", span(secs)),
@@ -1913,8 +1951,9 @@ async fn doctor(paths: &Paths) -> Result<()> {
     };
     match setup::which("agentdove").filter(|p| !setup::is_ephemeral(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))) {
         None if setup::is_ephemeral(&exe) => println!(
-            "- running through npx/uvx; use `{}` in a terminal (or install it: see `agentdove` on GitHub)",
-            setup::cli()
+            "- running through npx/uvx; use `{}` in a terminal, or install it: curl -fsSL {} | sh",
+            setup::cli(),
+            install_url()
         ),
         Some(p) if ours(&p) => ok("`agentdove` is on your PATH".into()),
         Some(p) => println!("! another agentdove is first on your PATH: {}", p.display()),
@@ -1956,9 +1995,27 @@ async fn doctor(paths: &Paths) -> Result<()> {
     }
     if let Some(v) = &status {
         if v["online"] == json!(true) {
-            ok(format!("connected to relay {}", s(&v["relay"])));
+            let via = v["proxy"].as_str().map(|p| format!(" through proxy {p}")).unwrap_or_default();
+            ok(format!("connected to relay {}{via}", s(&v["relay"])));
         } else {
             warn("not connected to a relay: machines outside your network cannot reach you. Check that outbound HTTPS and UDP are allowed (VPN/proxy/firewall).".into(), &mut problems);
+            let cfg = config::load_config(paths).unwrap_or_default();
+            let shell_proxy = config::proxy(&cfg).0;
+            match (&shell_proxy, v["proxy"].as_str()) {
+                (_, Some(p)) => println!("    agentdove goes through proxy {p}; check that it allows HTTPS (CONNECT) to the relay"),
+                (Some((u, source)), None) => println!(
+                    "    your shell sets {source}, but the running agentdove was started without it (e.g. at login): add \"proxy\": \"{}://{}:{}\" to {}, then `{cli} stop && {cli} start`",
+                    u.scheme(),
+                    u.host_str().unwrap_or(""),
+                    u.port_or_known_default().unwrap_or(0),
+                    paths.home.join("config.json").display(),
+                    cli = setup::cli()
+                ),
+                (None, None) => println!(
+                    "    behind a proxy? set HTTPS_PROXY, or add \"proxy\": \"http://proxy:8080\" to {}",
+                    paths.home.join("config.json").display()
+                ),
+            }
         }
     }
     if autostart::is_enabled(paths) {
@@ -1970,6 +2027,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
         println!("! does not start at login, so peers cannot reach you after a restart ({} autostart on)", setup::cli());
     }
     let mut any_agent = false;
+    let mut unconnected = Vec::new();
     for agent in setup::ALL {
         if agent.installed() && setup::plugin(agent, paths).is_some() && setup::usable_plugin(agent, paths).is_none() {
             println!(
@@ -2001,12 +2059,21 @@ async fn doctor(paths: &Paths) -> Result<()> {
             }
             setup::State::NotConfigured => {
                 any_agent = true;
-                warn(format!("{} is installed but not connected: {} setup {}", agent.display(), setup::cli(), agent.id()), &mut problems);
+                unconnected.push((agent, "is installed but not connected"));
             }
             setup::State::Outdated => {
                 any_agent = true;
-                warn(format!("{} points at another agentdove install: {} setup {}", agent.display(), setup::cli(), agent.id()), &mut problems);
+                unconnected.push((agent, "points at another agentdove install"));
             }
+        }
+    }
+    // One command connects them all (e.g. after `npm install -g agentdove`).
+    match unconnected.as_slice() {
+        [] => {}
+        [(agent, why)] => warn(format!("{} {why}: {} setup {}", agent.display(), setup::cli(), agent.id()), &mut problems),
+        many => {
+            let names: Vec<String> = many.iter().map(|(a, _)| a.display().to_string()).collect();
+            warn(format!("{} are not connected to agentdove yet: {} setup (connects them all)", names.join(", "), setup::cli()), &mut problems);
         }
     }
     if !any_agent {
@@ -2085,14 +2152,42 @@ where
 
 const RELEASES_API: &str = "https://api.github.com/repos/evanl666/agentdove/releases/latest";
 
+/// Downloads a URL with curl, or wget where there is no curl (Alpine,
+/// BusyBox). Err says which tool is missing or why the download failed.
+fn download(url: &str, timeout_secs: u32, header: Option<&str>, quiet: bool) -> Result<Vec<u8>> {
+    let stderr = || if quiet { std::process::Stdio::null() } else { std::process::Stdio::inherit() };
+    let t = timeout_secs.to_string();
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["-fsSL", "-m", &t]);
+    if let Some(h) = header {
+        curl.args(["-H", h]);
+    }
+    let out = match curl.arg(url).stderr(stderr()).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut wget = std::process::Command::new("wget");
+            wget.args(["-q", "-O", "-", "-T", &t]);
+            if let Some(h) = header {
+                wget.arg(format!("--header={h}"));
+            }
+            match wget.arg(url).stderr(stderr()).output() {
+                Ok(o) => o,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("neither curl nor wget is installed"),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        bail!("could not download {url}");
+    }
+    Ok(out.stdout)
+}
+
 /// Latest published version (without the leading "v"), best effort.
 fn latest_release() -> Option<String> {
-    let out = std::process::Command::new("curl")
-        .args(["-fsSL", "-m", "6", "-H", "Accept: application/vnd.github+json", RELEASES_API])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let body = download(RELEASES_API, 6, Some("Accept: application/vnd.github+json"), true).ok()?;
+    let v: Value = serde_json::from_slice(&body).ok()?;
     let tag = v["tag_name"].as_str()?.trim_start_matches('v').to_string();
     (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then_some(tag)
 }
@@ -2124,14 +2219,7 @@ async fn update(paths: &Paths) -> Result<()> {
     }
     let dir = exe.parent().context("locating the install directory")?;
     let url = install_url();
-    let script = std::process::Command::new("curl")
-        .args(["-fsSL", "-m", "120", &url])
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .context("downloading the installer (is curl installed?)")?;
-    if !script.status.success() || script.stdout.is_empty() {
-        bail!("could not download the installer from {url}");
-    }
+    let script = download(&url, 120, None, false).context("downloading the installer")?;
     let mut child = std::process::Command::new("sh")
         .arg("-s")
         .env("AGENTDOVE_INSTALL_DIR", dir)
@@ -2145,7 +2233,7 @@ async fn update(paths: &Paths) -> Result<()> {
     {
         use std::io::Write;
         let mut stdin = child.stdin.take().context("installer stdin")?;
-        stdin.write_all(&script.stdout)?;
+        stdin.write_all(&script)?;
     }
     let out = child.wait_with_output()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -2257,21 +2345,35 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     } else {
         println!("Your identity and peers are kept in {} (delete with --purge).", paths.home.display());
     }
+    // The program itself: a copy we installed (installer, or the copy kept
+    // for agents when run through npx/uvx) is removed; package managers
+    // remove their own.
     let exe = setup::running_exe()?;
-    if setup::is_ephemeral(&exe) {
-        if let Ok(copy) = setup::exe() {
-            if copy.exists() {
-                println!("To remove the program itself: rm {}", copy.display());
-            }
-        }
+    let ours = |p: &std::path::Path| {
+        p.file_name().is_some_and(|n| n == "agentdove") && !p.components().any(|c| c.as_os_str() == "target")
+    };
+    let target = if setup::is_ephemeral(&exe) {
+        setup::exe().ok().filter(|c| c.exists())
+    } else if setup::channel(&exe) == setup::Channel::Standalone {
+        Some(exe.clone())
     } else {
         println!("To remove the program itself: {}", setup::uninstall_command(&exe));
+        None
+    };
+    if let Some(p) = target.filter(|p| ours(p)) {
+        match std::fs::remove_file(&p) {
+            Ok(()) => println!("✓ Removed {}", p.display()),
+            Err(e) => println!("! Could not remove {}: {e}; remove it with: rm {}", p.display(), p.display()),
+        }
     }
     if let Some(home) = dirs::home_dir() {
-        for rc in [".zshrc", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish/config.fish"] {
+        for rc in [".zshenv", ".zshrc", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".config/fish/config.fish"] {
             let p = home.join(rc);
             if std::fs::read_to_string(&p).is_ok_and(|t| t.contains("added by the agentdove installer")) {
-                println!("The installer also added a PATH line to {} (marked \"added by the agentdove installer\"); remove it if you like.", p.display());
+                println!(
+                    "The installer added a PATH line to {} (marked \"added by the agentdove installer\"); it was kept because other tools may install there too. Remove it if you like.",
+                    p.display()
+                );
             }
         }
     }

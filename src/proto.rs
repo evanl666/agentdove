@@ -212,6 +212,9 @@ pub enum Resp {
         /// Not every file was searched (share too large, time or size limit).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         incomplete: bool,
+        /// What could not be searched, and why (at most 20).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_searched: Vec<String>,
     },
     AlreadyGranted {
         grant: GrantInfo,

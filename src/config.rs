@@ -72,7 +72,7 @@ impl Paths {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Config {
     pub name: String,
     /// Custom relay servers (e.g. a self-hosted iroh-relay). Empty = n0 defaults.
@@ -82,6 +82,41 @@ pub struct Config {
     /// Set once agentdove has been connected to the local coding agents.
     #[serde(default)]
     pub agents_connected: bool,
+    /// HTTP(S) proxy for reaching relays, e.g. "http://proxy.corp:8080", for
+    /// networks where that is the only way out. HTTPS_PROXY / ALL_PROXY /
+    /// HTTP_PROXY in the environment take precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+/// The proxy to reach relays through and where it was configured, plus
+/// warnings about proxies that were skipped (only HTTP(S) CONNECT proxies
+/// work; e.g. a SOCKS ALL_PROXY is ignored rather than breaking the daemon).
+pub fn proxy(cfg: &Config) -> (Option<(url::Url, String)>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let candidates = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).map(|v| (v, k.to_string())))
+        .chain(cfg.proxy.clone().map(|p| (p, "config.json".to_string())));
+    for (raw, source) in candidates {
+        let raw = raw.trim();
+        let parsed = url::Url::parse(raw)
+            .ok()
+            .filter(|u| u.has_host())
+            .or_else(|| url::Url::parse(&format!("http://{raw}")).ok().filter(|u| u.has_host()));
+        match parsed {
+            Some(u) if matches!(u.scheme(), "http" | "https") => return (Some((u, source)), warnings),
+            // Never echo the value: it may carry a password.
+            Some(u) => warnings.push(format!(
+                "ignoring the {}:// proxy from {source}: agentdove needs an HTTP(S) proxy such as http://proxy:8080 (SOCKS is not supported)",
+                u.scheme()
+            )),
+            None => warnings.push(format!(
+                "ignoring the proxy from {source}: not a URL like http://proxy:8080"
+            )),
+        }
+    }
+    (None, warnings)
 }
 
 impl Config {
@@ -111,8 +146,7 @@ pub fn load_config(paths: &Paths) -> Result<Config> {
     }
     let cfg = Config {
         name: default_name(),
-        relays: Vec::new(),
-        agents_connected: false,
+        ..Default::default()
     };
     save_config(paths, &cfg)?;
     Ok(cfg)

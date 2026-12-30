@@ -71,7 +71,9 @@ add_to_path() {
         return 0
     fi
     case "${SHELL:-}" in
-        */zsh) rc="$HOME/.zshrc" ;;
+        # .zshenv is read by every zsh (also scripts, `zsh -lc`, ssh commands);
+        # older installs used .zshrc.
+        */zsh) rc="$HOME/.zshenv" ;;
         */bash)
             if [ "$(uname -s)" != Darwin ]; then
                 rc="$HOME/.bashrc"
@@ -95,8 +97,12 @@ add_to_path() {
     if [ -f "$rc" ] && grep -F "$dir" "$rc" >/dev/null 2>&1; then
         return 0
     fi
-    mkdir -p "$(dirname "$rc")"
-    printf '\n# added by the agentdove installer\n%s\n' "$line" >>"$rc"
+    # A read-only profile (e.g. managed by Nix home-manager) must not stop
+    # the install: say what to add instead.
+    if ! { mkdir -p "$(dirname "$rc")" && printf '\n# added by the agentdove installer\n%s\n' "$line" >>"$rc"; } 2>/dev/null; then
+        say "! Could not write $rc; add this line to your shell profile:  $line"
+        return 0
+    fi
     say "✓ Added $dir to your PATH in $rc (open a new terminal to use \`agentdove\`)"
 }
 

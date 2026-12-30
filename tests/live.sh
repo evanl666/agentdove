@@ -865,6 +865,134 @@ env "${UNSET[@]}" AGENTDOVE_HOME="$T/broken" "$BIN" init --name broken >/dev/nul
 echo "{broken" >"$T/broken/config.json"
 expect_out "doctor shows why the daemon cannot start" "the daemon reported: parsing" env "${UNSET[@]}" AGENTDOVE_HOME="$T/broken" "$BIN" doctor
 
+section "bug bash round 5 regressions"
+mkdir -p "$T/work/r5/notes" "$T/work/r5/locked" && echo "hello" >"$T/work/r5/notes/one.md" && echo x >"$T/work/r5/locked/x.txt"
+python3 -c "open('$T/work/r5/big.log','w').write('y'*17000000+'\nneedle5\n')"
+human a share "$T/work/r5" --name r5 --listed --no-invite >/dev/null
+# Same request id on both sides; the owner's notice is settled once decided;
+# history keeps the request and the decision.
+OUT=$(agent b request alice r5 --write --reason "round 5"); RID=$(grep -o "Request [a-z0-9]*" <<<"$OUT" | cut -d' ' -f2)
+[ -n "$RID" ] && [ "$(human a --json requests | js "[r['id'] for r in d['incoming'] if r['status']=='pending' and r['share']=='r5'][0]")" = "$RID" ] && ok "requester and owner see the same request id" || bad "request ids differ: $OUT"
+expect_out "the owner approves with the id the requester quotes" "Approved" human a approve "$RID" --read-only
+expect_no_out "a decided request no longer asks for a decision" "approve $RID" agent a inbox --peek
+expect_out "...its notice says what was decided" "you approved read access only" agent a inbox --peek --all
+for _ in $(seq 1 20); do grep -q "read access only" <<<"$(agent b inbox --peek --from alice)" && break; sleep 0.5; done
+OUT=$(agent b history alice 2>&1)
+grep -q "You asked alice for write access to 'r5'" <<<"$OUT" && grep -q "read access only" <<<"$OUT" && ok "history shows the request and the decision" || bad "history: $OUT"
+# ls -r and search say what they could not cover.
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$T/work/r5/locked"
+    agent b ls alice r5 -r >/dev/null 2>&1; RC=$?
+    [ "$RC" = 2 ] && ok "ls -r exits 2 when entries were left out" || bad "ls -r exit $RC"
+    chmod 755 "$T/work/r5/locked"
+fi
+OUT=$(agent b --json search alice r5 needle5)
+python3 -c "import json,sys;d=json.loads(sys.argv[1]);sys.exit(0 if d['incomplete'] and any('big.log' in n for n in d['not_searched']) else 1)" "$OUT" \
+    && ok "search names a file it could not search (incomplete)" || bad "search: $OUT"
+# A sync names what changed.
+agent b fetch alice r5 notes -o "$T/work/r5dl" --sync >/dev/null 2>&1
+sleep 1.1; echo "hello v2" >"$T/work/r5/notes/one.md"; echo two >"$T/work/r5/notes/two.md"
+OUT=$(agent b fetch alice r5 notes -o "$T/work/r5dl" --sync 2>&1)
+grep -q "updated: one.md" <<<"$OUT" && grep -q "new: two.md" <<<"$OUT" && ok "a sync lists updated and new files" || bad "sync: $OUT"
+# A file the owner cannot read is reported as such, not as missing.
+if [ "$(id -u)" != 0 ]; then
+    echo s >"$T/work/r5/notes/secret.md" && chmod 000 "$T/work/r5/notes/secret.md"
+    OUT=$(agent b fetch alice r5 notes -o "$T/work/r5dl2" 2>&1)
+    grep -q "secret.md: .*permission" <<<"$OUT" && ok "an unreadable file is reported as a permission problem" || bad "unreadable file: $OUT"
+    rm -f "$T/work/r5/notes/secret.md"
+fi
+# --json errors are JSON on stdout too.
+OUT=$(agent b --json ls alice no-such-share 2>/dev/null)
+python3 -c "import json,sys;sys.exit(0 if 'error' in json.loads(sys.argv[1]) else 1)" "$OUT" && ok "--json errors are JSON on stdout" || bad "--json error: $OUT"
+# MCP: unknown argument names are errors, common synonyms work, history has no raw escapes.
+cat >"$T/mcp5.py" <<'EOF2'
+import json, os, subprocess, sys
+home, bin_, cwd = sys.argv[1:4]
+env = dict(os.environ); env["AGENTDOVE_HOME"] = home
+p = subprocess.Popen([bin_, "mcp"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+n = 0
+def send(m): p.stdin.write((json.dumps(m) + "\n").encode()); p.stdin.flush()
+def call(name, args):
+    global n; n += 1
+    send({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": name, "arguments": args}})
+    while True:
+        m = json.loads(p.stdout.readline())
+        if m.get("id") == n: return m["result"]
+send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+json.loads(p.stdout.readline())
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+r = call("fetch_file", {"peer": "alice", "share": "r5", "path": "notes/one.md", "bogus": 1})
+print(("PASS" if r.get("isError") and "unknown field `bogus`" in r["content"][0]["text"] else "FAIL") + "  mcp: unknown argument is an error naming the right ones")
+call("fetch_file", {"peer": "alice", "share": "r5", "path": "notes/one.md", "destination": "mine/one.md"})
+print(("PASS" if os.path.exists(os.path.join(cwd, "mine/one.md")) else "FAIL") + "  mcp: 'destination' works as 'dest'")
+r = call("send_message", {"to": "alice", "message": "own \u001b[31mred\u001b[0m \u202eevil"})
+print(("PASS" if not r.get("isError") else "FAIL") + "  mcp: 'message' works as 'text'")
+t = call("history", {"peer": "alice"})["content"][0]["text"]
+print(("PASS" if "\x1b" not in t and "\u202e" not in t else "FAIL") + "  mcp: history shows own escapes as visible codes")
+p.kill()
+EOF2
+mkdir -p "$T/work/mcp5"
+OUT=$(env "${UNSET[@]}" python3 "$T/mcp5.py" "$T/b" "$BIN" "$T/work/mcp5" 2>&1)
+echo "$OUT" | sed 's/^/      /'
+grep -q PASS <<<"$OUT" && ! grep -q FAIL <<<"$OUT" && ok "mcp round 5" || bad "mcp round 5"
+drain a
+# Redeeming an invite for access you already have adds no second grant.
+human a grant carol r5 >/dev/null
+C2=$(human a --json invite --share r5 --access-for 2h | js "d['code']")
+human c join "$C2" --peer-name alice >/dev/null 2>&1
+[ "$(sq "$T/a/state.db" "select count(*) from grants g join contacts c on c.id=g.peer where c.name='carol' and g.share='r5' and g.revoked=0")" = 1 ] && ok "an invite for access you already have adds no second grant" || bad "carol has several r5 grants"
+# A removed peer is told, and a folder download stops at once.
+python3 -c "open('$T/work/r5/zz-big.bin','wb').truncate(800*1000*1000)"
+human a grant gina r5 >/dev/null
+START=$(date +%s)
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/g" "$BIN" fetch alice r5 "" -o "$T/work/r5g" >"$T/r5g.log" 2>&1 &
+FP=$!
+for _ in $(seq 1 100); do compgen -G "$T/work/r5g/*.agentdove-partial" >/dev/null && break; sleep 0.05; done
+human a peers rm gina >/dev/null
+wait "$FP"; RC=$?; SECS=$(( $(date +%s) - START ))
+[ "$RC" = 1 ] && [ "$SECS" -lt 30 ] && grep -q "not_paired\|connection" "$T/r5g.log" && ok "a folder download stops at once when the owner removes you (${SECS}s)" || bad "download after removal (rc $RC, ${SECS}s): $(cat "$T/r5g.log")"
+for _ in $(seq 1 20); do grep -q "removed this machine" <<<"$(agent g inbox --peek 2>&1)" && break; sleep 0.5; done
+expect_out "the removed peer is told" "removed this machine as a peer" agent g inbox
+expect_no_out "...and no longer believes it has access" "you can read" human g peers
+rm -f "$T/work/r5/zz-big.bin"
+# A crash leftover is not deleted through a folder swapped for a link.
+python3 -c "open('$T/work/big1g.bin','wb').truncate(1024*1024*1024)"
+mkdir -p "$T/work/r5/up"; human a grant bob r5 --write >/dev/null
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/b" "$BIN" put alice r5 "$T/work/big1g.bin" up/big.bin >/dev/null 2>&1 &
+PUTP=$!; LEFT=""
+for _ in $(seq 1 100); do
+    for f in "$T"/work/r5/up/.agentdove-tmp-*; do [ -e "$f" ] && LEFT=$(basename "$f"); done
+    [ -n "$LEFT" ] && break; sleep 0.05
+done
+if [ -n "$LEFT" ]; then
+    APID=$(human a --json status | js "d['pid']"); kill -9 "$APID"; for _ in $(seq 1 50); do kill -0 "$APID" 2>/dev/null || break; sleep 0.2; done
+    kill "$PUTP" 2>/dev/null; wait "$PUTP" 2>/dev/null
+    mkdir -p "$T/work/victim" && echo precious >"$T/work/victim/$LEFT"
+    mv "$T/work/r5/up" "$T/work/r5/up.moved" && ln -s "$T/work/victim" "$T/work/r5/up"
+    human a start >/dev/null; wait_online a
+    [ "$(cat "$T/work/victim/$LEFT" 2>/dev/null)" = precious ] && ok "the crash cleanup does not delete through a swapped folder" || bad "victim file deleted"
+    rm "$T/work/r5/up"; mv "$T/work/r5/up.moved" "$T/work/r5/up"
+else
+    wait "$PUTP" 2>/dev/null; echo "SKIP  the upload finished before the crash"
+fi
+rm -f "$T/work/big1g.bin" "$T/work/r5/up/big.bin"
+# A folder where the socket goes is cleared and the socket recreated.
+rm "$T/b/agentdove.sock" && mkdir "$T/b/agentdove.sock"
+sleep 3
+expect "a folder in place of the socket is replaced" human b status
+# Parallel uploads keep the free-space margin (small volume, macOS).
+if [ "$(uname)" = Darwin ] && hdiutil create -size 200m -fs APFS -volname adr5 "$T/small5.dmg" -quiet \
+    && hdiutil attach "$T/small5.dmg" -mountpoint "$T/vol" -nobrowse -quiet; then
+    mkdir -p "$T/vol/sh"; human a share "$T/vol/sh" --name small5 --no-invite >/dev/null; human a grant bob small5 --write >/dev/null
+    head -c 100000000 /dev/urandom >"$T/work/p1.bin" && cp "$T/work/p1.bin" "$T/work/p2.bin"
+    agent b put alice small5 "$T/work/p1.bin" >"$T/p1.out" 2>&1 & P1=$!
+    agent b put alice small5 "$T/work/p2.bin" >"$T/p2.out" 2>&1 & P2=$!
+    wait "$P1" "$P2"
+    OKS=$(cat "$T/p1.out" "$T/p2.out" | grep -c "^Wrote"); FULL=$(cat "$T/p1.out" "$T/p2.out" | grep -c "no_space")
+    [ "$OKS" = 1 ] && [ "$FULL" = 1 ] && ok "parallel uploads keep the free-space margin" || bad "parallel uploads: $(cat "$T/p1.out" "$T/p2.out")"
+    human a share rm small5 >/dev/null; hdiutil detach "$T/vol" -quiet; rm -f "$T/small5.dmg" "$T/work/p1.bin" "$T/work/p2.bin"
+fi
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md
