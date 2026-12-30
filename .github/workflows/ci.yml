@@ -22,6 +22,8 @@ jobs:
         run: python3 packaging/check_versions.py
       - run: cargo test --release --locked
       - run: cargo build --release --locked --bins --examples
+      - name: Install uv (runs the misbehaving pairing-server checks)
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Live tests (real nodes over the network)
         # A hang prints stacks and daemon logs after 5 quiet minutes.
         timeout-minutes: 75
