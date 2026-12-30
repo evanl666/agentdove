@@ -141,6 +141,27 @@ e.g. `/agentdove:handoff` in Claude Code): `handoff` (write a handoff document a
 send it after you confirm), `ask` (ask a peer's agent and wait for the answer) and
 `catch-up` (summarize the conversation with a peer and what is still open).
 
+## New messages show up on their own
+
+You don't have to tell your agent to check its inbox. When a peer sends something,
+it shows up in your agent's session the next time you send a prompt (and when a
+session starts), clearly marked as untrusted content from another machine.
+`agentdove setup` adds a small hook for this to Claude Code, Codex, Copilot CLI
+and Gemini CLI (the agentdove plugins for Claude Code and Copilot CLI ship it too).
+Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
+`agentdove setup --no-hooks` turns this off (`--hooks` turns it back on).
+
+**Claude Code, even while idle (research preview):** start Claude Code with
+agentdove as a [channel](https://code.claude.com/docs/en/channels) and messages
+arrive the moment they are sent, without waiting for your next prompt:
+
+```sh
+claude --dangerously-load-development-channels server:agentdove                 # connected with `agentdove setup`
+claude --dangerously-load-development-channels plugin:agentdove@agentdove       # the agentdove plugin
+```
+
+Claude tells you what arrived and asks before acting on it or answering.
+
 ## Collaboration patterns
 
 * **Hand off work** — "summarize what you learned (context, decisions, open
@@ -260,7 +281,7 @@ agentdove shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer
 agentdove fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
 agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
-agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove]
+agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
 ```
@@ -313,7 +334,8 @@ checked before anything is written.
 
 **Protecting the agent.** Everything from a peer (messages, file contents, file and
 share names, the reason in an access request) is shown to agents inside an
-`UNTRUSTED-<random>` block that the content cannot close; peer error messages and
+`UNTRUSTED-<random>` block that the content cannot close, including messages the
+hooks and the Claude Code channel show on their own; peer error messages and
 QUIC connection-close reasons are replaced by fixed local text. Files an agent downloads or uploads via MCP must be
 inside its working directory, enforced at use time without following symlinks, so
 agentdove cannot be used to escape the agent's own sandbox. Peer-supplied text is
@@ -341,6 +363,7 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentdove/config.json` or
 | `AGENTDOVE_NO_DIALOG` / `AGENTDOVE_NO_NOTIFY` | disable the approval dialog / notifications |
 | `AGENTDOVE_DIALOG_TIMEOUT` | seconds the approval dialog stays open (default 600; a reminder follows) |
 | `AGENTDOVE_NO_AUTOSETUP` / `AGENTDOVE_NO_AUTOSTART` | do not connect agents / start at login automatically |
+| `AGENTDOVE_NO_HOOK` | do not show new messages in agent sessions (also `"hooks": false` in `config.json`, set by `agentdove setup --no-hooks`) |
 | `AGENTDOVE_INSTALL_DIR`, `AGENTDOVE_VERSION` | installer: target directory, release tag |
 | `AGENTDOVE_LOG` | log filter, e.g. `agentdove=debug` |
 | `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` | HTTP(S) proxy for reaching relays (or `"proxy"` in `config.json`) |

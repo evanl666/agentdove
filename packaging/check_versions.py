@@ -32,6 +32,12 @@ for path in ["plugins/agentdove/.mcp.json", "plugins/agentdove/mcp.json", "gemin
     pinned = [a.split("@", 1)[1] for a in args if a.startswith("agentdove@")]
     found[f"{path} (npx agentdove@…)"] = pinned[0] if pinned else "unpinned"
 
+# Agent hooks fall back to `npx -y agentdove@<version> hook`.
+for path in ["plugins/agentdove/hooks/hooks.json", "plugins/agentdove/com.github.copilot/hooks/hooks.json", "hooks/hooks.json"]:
+    text = open(os.path.join(root, path), encoding="utf-8").read()
+    pins = sorted(set(re.findall(r"agentdove@([0-9][0-9A-Za-z.\-]*)", text)))
+    found[f"{path} (npx agentdove@… hook)"] = pins[0] if len(pins) == 1 else f"pins: {pins}"
+
 bad = {k: v for k, v in found.items() if v != want}
 for k, v in bad.items():
     print(f"version mismatch: {k} has {v}, expected {want}", file=sys.stderr)

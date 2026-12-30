@@ -127,6 +127,10 @@ pub enum Ctl {
         #[serde(default)]
         from: Option<String>,
     },
+    /// Marks these received messages read (e.g. once shown to an agent).
+    MarkRead {
+        ids: Vec<String>,
+    },
     RequestAccess {
         peer: String,
         share: String,

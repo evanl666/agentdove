@@ -49,6 +49,11 @@ enum Cmd {
     /// Run the MCP server on stdio (used by Claude Code, Codex, Copilot, ...).
     #[command(hide = true)]
     Mcp,
+    /// Agent lifecycle hook (session start, prompt submit, after a tool):
+    /// shows new messages from peers in the running agent session. Reads the
+    /// hook's JSON on stdin and answers in that agent's format.
+    #[command(hide = true)]
+    Hook,
     /// Connect agentdove to your coding agents (all detected ones by default).
     Setup {
         /// claude, codex, copilot, cursor, gemini, or json (print config).
@@ -59,6 +64,17 @@ enum Cmd {
         /// Show what would be done without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Don't show new peer messages in agent sessions automatically
+        /// (removes agentdove's hooks; `--hooks` turns them back on).
+        #[arg(long, conflicts_with = "hooks")]
+        no_hooks: bool,
+        /// Show new peer messages in agent sessions automatically (default).
+        #[arg(long)]
+        hooks: bool,
+        /// Only add or update hooks of agents that are already connected
+        /// (run by `update`).
+        #[arg(long, hide = true, conflicts_with_all = ["remove", "dry_run", "agents"])]
+        refresh_hooks: bool,
     },
     /// Start agentdove at login so peers can reach you: on | off | status.
     Autostart { action: Option<String> },
@@ -480,6 +496,61 @@ fn until(t: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// `agentdove hook`: run by agent hooks (Claude Code, Codex, Gemini CLI,
+/// Copilot CLI). Never fails the agent: any problem means no output.
+async fn hook(paths: &Paths) {
+    use std::io::{IsTerminal, Read};
+    if env_flag("AGENTDOVE_NO_HOOK") || config::load_config(paths).is_ok_and(|c| c.hooks == Some(false)) {
+        return;
+    }
+    let mut input = String::new();
+    if !std::io::stdin().is_terminal() {
+        let _ = std::io::stdin().take(1024 * 1024).read_to_string(&mut input);
+    }
+    let event: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    // Claude Code, Codex and Gemini CLI name the event (snake_case input) and
+    // take hookSpecificOutput; Copilot CLI sends camelCase input without the
+    // event's name and takes a top-level additionalContext on sessionStart
+    // (has `source`) and userPromptSubmitted (has `prompt`).
+    let wrap: Box<dyn Fn(String) -> Value> = match event["hook_event_name"].as_str() {
+        Some(name @ ("SessionStart" | "UserPromptSubmit" | "BeforeAgent" | "PostToolUse" | "AfterTool")) => {
+            let name = name.to_string();
+            Box::new(move |text| json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}))
+        }
+        Some(_) => return,
+        None if event.get("sessionId").is_some() && (event.get("prompt").is_some() || event.get("source").is_some()) => {
+            Box::new(|text| json!({"additionalContext": text}))
+        }
+        None => return,
+    };
+    if !ipc::daemon_running(paths).await {
+        return;
+    }
+    // Hooks can run at the same time (a plugin's and a user-level one, or
+    // several sessions).
+    let _lock = mcp::hook_lock(paths);
+    let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None };
+    let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &peek)).await else { return };
+    let Some((text, fits)) = mcp::hook_context(&v) else { return };
+    if fits {
+        // Exactly the items shown: something else (an agent's inbox tool) may
+        // have read some meanwhile.
+        let ids: Vec<String> = v.as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let n = ids.len();
+        match tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &Ctl::MarkRead { ids })).await {
+            // A daemon from before MarkRead: the same (oldest) items.
+            Ok(Err(e)) if format!("{e:#}").contains("unknown variant") => {
+                let take = Ctl::Inbox { include_read: false, limit: n, mark_read: true, from: None };
+                let _ = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &take)).await;
+            }
+            // Otherwise never mark anything else: the daemon may still finish
+            // this request, and at worst the messages are shown again.
+            _ => {}
+        }
+    }
+    println!("{}", wrap(text));
+}
+
 /// The last `error: …` line the daemon wrote to its log, if any.
 fn last_daemon_error(log: &std::path::Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -637,7 +708,21 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             }
         }
         Cmd::Mcp => mcp::run(paths).await?,
-        Cmd::Setup { agents, remove, dry_run } => cmd_setup(&paths, agents, remove, dry_run, json_out)?,
+        Cmd::Hook => hook(&paths).await,
+        Cmd::Setup { refresh_hooks: true, .. } => {
+            for agent in setup::ALL {
+                let line = match setup::state(agent, &paths) {
+                    setup::State::Configured => hook_line(agent, &paths),
+                    setup::State::Plugin { .. } => plugin_hook_line(agent, &paths),
+                    _ => None,
+                };
+                line.inspect(|l| println!("{l}"));
+            }
+        }
+        Cmd::Setup { agents, remove, dry_run, no_hooks, hooks, .. } => {
+            let hooks = if no_hooks { Some(false) } else if hooks { Some(true) } else { None };
+            cmd_setup(&paths, agents, remove, dry_run, hooks, json_out)?
+        }
         Cmd::Autostart { action } => cmd_autostart(&paths, action.as_deref()).await?,
         Cmd::Doctor => doctor(&paths).await?,
         Cmd::Uninstall { purge } => uninstall(&paths, purge).await?,
@@ -1553,6 +1638,42 @@ async fn autostart_on(paths: &Paths) -> Result<()> {
     result
 }
 
+/// Adds (or, with hooks turned off, removes) the hook that shows new peer
+/// messages in an agent agentdove is connected to directly. A line to show
+/// when something changed or failed.
+fn hook_line(agent: setup::Agent, paths: &Paths) -> Option<String> {
+    if config::load_config(paths).is_ok_and(|c| c.hooks == Some(false)) {
+        return match setup::remove_hooks(agent, paths) {
+            Ok(true) => Some(format!("  - {} no longer shows new peer messages automatically", agent.display())),
+            Ok(false) => None,
+            Err(e) => Some(format!("! Could not remove agentdove's hook from {}: {}", agent.display(), clean_text(&format!("{e:#}"), 300))),
+        };
+    }
+    match setup::install_hooks(agent, paths) {
+        Ok(false) => None,
+        Ok(true) if agent == setup::Agent::Codex => Some(
+            "  + New peer messages will show up in new Codex sessions once you trust agentdove's hook: type /hooks in Codex".to_string(),
+        ),
+        Ok(true) => Some(format!("  + New peer messages will show up in new {} sessions automatically", agent.display())),
+        Err(e) => Some(format!(
+            "! Could not add the new-message hook to {}: {}",
+            agent.display(),
+            clean_text(&format!("{e:#}"), 300)
+        )),
+    }
+}
+
+/// For an agent using its agentdove plugin: the plugin's hooks replace ours,
+/// where the agent runs them.
+fn plugin_hook_line(agent: setup::Agent, paths: &Paths) -> Option<String> {
+    if setup::plugin_has_hooks(agent) {
+        let _ = setup::remove_hooks(agent, paths);
+        None
+    } else {
+        hook_line(agent, paths)
+    }
+}
+
 /// Connects agentdove to every installed coding agent (idempotent).
 fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     if env_flag("AGENTDOVE_NO_AUTOSETUP") && !force {
@@ -1566,21 +1687,27 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
             setup::State::Configured => {
                 found = true;
                 lines.push(format!("✓ {} can use agentdove", agent.display()));
+                lines.extend(hook_line(agent, paths));
             }
             setup::State::Plugin { duplicate: false } => {
                 found = true;
                 lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()));
+                lines.extend(plugin_hook_line(agent, paths));
             }
             setup::State::NotConfigured | setup::State::Outdated | setup::State::Plugin { duplicate: true } => {
                 found = true;
                 match setup::register(agent, paths) {
-                    Ok(setup::Connected::Direct) => lines.push(format!(
-                        "✓ Connected {} (restart any open {} session to load it)",
-                        agent.display(),
-                        agent.display()
-                    )),
+                    Ok(setup::Connected::Direct) => {
+                        lines.push(format!(
+                            "✓ Connected {} (restart any open {} session to load it)",
+                            agent.display(),
+                            agent.display()
+                        ));
+                        lines.extend(hook_line(agent, paths));
+                    }
                     Ok(setup::Connected::Plugin { .. }) => {
-                        lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()))
+                        lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()));
+                        lines.extend(plugin_hook_line(agent, paths));
                     }
                     Err(e) => lines.push(format!(
                         "! Could not connect {}: {}",
@@ -1605,7 +1732,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     lines
 }
 
-fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, json_out: bool) -> Result<()> {
+fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, hooks: Option<bool>, json_out: bool) -> Result<()> {
     if agents.iter().any(|a| a == "json" || a == "other") {
         if remove {
             bail!("`setup json` prints a config for other MCP clients; remove that entry from their config yourself");
@@ -1629,6 +1756,15 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
         println!("For another MCP client: {} setup json", setup::cli());
         return Ok(());
     }
+    if remove && hooks.is_some() {
+        bail!("--remove already removes agentdove's hooks; use --hooks/--no-hooks without --remove");
+    }
+    if let (Some(on), false) = (hooks, dry_run) {
+        let mut cfg = config::load_config(paths)?;
+        cfg.hooks = if on { None } else { Some(false) };
+        config::save_config(paths, &cfg)?;
+    }
+    let hooks_on = hooks.unwrap_or_else(|| config::load_config(paths).map(|c| c.hooks != Some(false)).unwrap_or(true));
     let mut failed = 0;
     for agent in list {
         if dry_run {
@@ -1640,10 +1776,20 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
                             agent.display(),
                             if duplicate { " (its direct registration would be removed)" } else { "" }
                         );
+                        if let (false, true, Some(path)) = (
+                            setup::plugin_has_hooks(agent),
+                            hooks_on && setup::hooks_state(agent, paths) != setup::Hooks::Installed,
+                            setup::hook_path(agent),
+                        ) {
+                            println!("{}: add a hook that shows new peer messages to {}", agent.display(), path.display());
+                        }
                         continue;
                     }
                     setup::State::Configured => {
                         println!("{}: already connected", agent.display());
+                        if let (true, Some(path)) = (hooks_on && setup::hooks_state(agent, paths) != setup::Hooks::Installed, setup::hook_path(agent)) {
+                            println!("{}: add a hook that shows new peer messages to {}", agent.display(), path.display());
+                        }
                         continue;
                     }
                     _ => {}
@@ -1659,6 +1805,15 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
                     args.iter().map(|a| setup::shell_quote(a)).collect::<Vec<_>>().join(" ")
                 ),
                 (false, None) => println!("{}: add to its mcp config file:\n{}", agent.display(), setup::json_preview(paths)?),
+            }
+            if let Some(path) = setup::hook_path(agent).filter(|_| hooks_on || remove) {
+                println!(
+                    "{}: {} the hook that shows new peer messages {} {}",
+                    agent.display(),
+                    if remove { "remove" } else { "add" },
+                    if remove { "from" } else { "to" },
+                    path.display()
+                );
             }
             continue;
         }
@@ -1685,25 +1840,33 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, js
             match setup::state(agent, paths) {
                 setup::State::Configured => {
                     println!("✓ {} is already connected", agent.display());
+                    hook_line(agent, paths).inspect(|l| println!("{l}"));
                     continue;
                 }
                 setup::State::Plugin { duplicate: false } => {
                     println!("✓ {} can use agentdove through its agentdove plugin (nothing to add)", agent.display());
+                    plugin_hook_line(agent, paths).inspect(|l| println!("{l}"));
                     continue;
                 }
                 _ => {}
             }
             match setup::register(agent, paths) {
-                Ok(setup::Connected::Direct) => println!(
-                    "✓ Connected {} (restart any open {} session to load it)",
-                    agent.display(),
-                    agent.display()
-                ),
-                Ok(setup::Connected::Plugin { removed }) => println!(
-                    "✓ {} can use agentdove through its agentdove plugin ({})",
-                    agent.display(),
-                    if removed { "removed the direct registration it no longer needs" } else { "nothing to add" }
-                ),
+                Ok(setup::Connected::Direct) => {
+                    println!(
+                        "✓ Connected {} (restart any open {} session to load it)",
+                        agent.display(),
+                        agent.display()
+                    );
+                    hook_line(agent, paths).inspect(|l| println!("{l}"));
+                }
+                Ok(setup::Connected::Plugin { removed }) => {
+                    println!(
+                        "✓ {} can use agentdove through its agentdove plugin ({})",
+                        agent.display(),
+                        if removed { "removed the direct registration it no longer needs" } else { "nothing to add" }
+                    );
+                    plugin_hook_line(agent, paths).inspect(|l| println!("{l}"));
+                }
                 Err(e) => {
                     failed += 1;
                     println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600))
@@ -2028,6 +2191,7 @@ async fn doctor(paths: &Paths) -> Result<()> {
     }
     let mut any_agent = false;
     let mut unconnected = Vec::new();
+    let hooks_on = config::load_config(paths).map(|c| c.hooks != Some(false)).unwrap_or(true);
     for agent in setup::ALL {
         if agent.installed() && setup::plugin(agent, paths).is_some() && setup::usable_plugin(agent, paths).is_none() {
             println!(
@@ -2040,10 +2204,29 @@ async fn doctor(paths: &Paths) -> Result<()> {
             setup::State::Configured => {
                 any_agent = true;
                 ok(format!("{} can use agentdove", agent.display()));
+                if hooks_on && matches!(setup::hooks_state(agent, paths), setup::Hooks::Missing | setup::Hooks::Outdated) {
+                    println!(
+                        "! {} does not show new peer messages on its own; add agentdove's hook: {} setup {}",
+                        agent.display(),
+                        setup::cli(),
+                        agent.id()
+                    );
+                }
             }
             setup::State::Plugin { duplicate: false } => {
                 any_agent = true;
                 ok(format!("{} can use agentdove (through its agentdove plugin)", agent.display()));
+                if hooks_on
+                    && !setup::plugin_has_hooks(agent)
+                    && matches!(setup::hooks_state(agent, paths), setup::Hooks::Missing | setup::Hooks::Outdated)
+                {
+                    println!(
+                        "! {} does not show new peer messages on its own; add agentdove's hook: {} setup {}",
+                        agent.display(),
+                        setup::cli(),
+                        agent.id()
+                    );
+                }
             }
             setup::State::Plugin { duplicate: true } => {
                 any_agent = true;
@@ -2255,13 +2438,22 @@ async fn update(paths: &Paths) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .status();
     }
+    // New releases may add hooks to agents that are already connected.
+    if let Ok(out) = std::process::Command::new(&exe)
+        .args(["setup", "--refresh-hooks"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
     println!("✓ Updated. Restart open agent sessions to use the new version.");
     Ok(())
 }
 
 /// Files and folders agentdove creates in its home.
 fn is_ours(name: &str) -> bool {
-    matches!(name, "secret.key" | "config.json" | "agentdove.sock" | "daemon.lock" | "backups" | "received" | "outbox")
+    matches!(name, "secret.key" | "config.json" | "agentdove.sock" | "daemon.lock" | "hook.lock" | "backups" | "received" | "outbox")
         || ["state.db", "daemon.log"].iter().any(|p| name == *p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}.")))
 }
 
@@ -2306,12 +2498,15 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
             continue;
         }
         // Only our own registration: another AGENTDOVE_HOME may be in use.
-        if setup::registered_here(agent, paths) {
-            match setup::unregister(agent, paths) {
-                Ok(true) => println!("✓ Disconnected {}", agent.display()),
-                Ok(false) => {}
-                Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
-            }
+        let result = if setup::registered_here(agent, paths) {
+            setup::unregister(agent, paths)
+        } else {
+            setup::remove_hooks(agent, paths)
+        };
+        match result {
+            Ok(true) => println!("✓ Disconnected {}", agent.display()),
+            Ok(false) => {}
+            Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
         }
         if let Some(id) = setup::plugin(agent, paths) {
             println!(

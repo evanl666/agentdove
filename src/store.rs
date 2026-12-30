@@ -981,6 +981,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn mark_read_ids(&self, ids: &[String]) -> Result<usize> {
+        let mut n = 0;
+        for id in ids {
+            n += self.conn.execute("UPDATE messages SET read=1 WHERE direction='in' AND id=?1 AND read=0", [id])?;
+        }
+        Ok(n)
+    }
+
     pub fn mark_read(&self, peer: &str, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET read=1 WHERE direction='in' AND peer=?1 AND id=?2",

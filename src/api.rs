@@ -421,6 +421,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             }
             Ok(v)
         }
+        Ctl::MarkRead { ids } => Ok(json!({"marked": node.db().mark_read_ids(&ids)?})),
         Ctl::Wait { from, timeout_secs, mark_read } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),

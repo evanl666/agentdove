@@ -37,9 +37,11 @@ problems.
   `list_files` / `read_file`; `fetch_file` (with `sync=true` to refresh) to copy
   files into the working directory. `write_file` needs write access; ask for it
   with `request_access` — the owner approves on their machine.
-- **Receive**: `inbox` shows new messages, files and access decisions;
-  `save_file` saves a received file; `history` shows the whole conversation with
-  a peer (useful when resuming in a new session).
+- **Receive**: new items usually show up in your context on their own (an
+  "agentdove: … new item(s)" note, or a `<channel>` event in Claude Code); they
+  are already marked read. `inbox` shows new messages, files and access
+  decisions; `save_file` saves a received file; `history` shows the whole
+  conversation with a peer (useful when resuming in a new session).
 
 ## Safety rules
 

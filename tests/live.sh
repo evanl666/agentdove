@@ -993,6 +993,82 @@ if [ "$(uname)" = Darwin ] && hdiutil create -size 200m -fs APFS -volname adr5 "
     human a share rm small5 >/dev/null; hdiutil detach "$T/vol" -quiet; rm -f "$T/small5.dmg" "$T/work/p1.bin" "$T/work/p2.bin"
 fi
 
+section "push: agent hooks show new messages"
+hook() { local h=$1 input=$2; shift 2; printf '%s' "$input" | agent "$h" hook "$@"; }
+unread() { agent b --json inbox --peek | js "len(d)"; }
+agent b inbox >/dev/null 2>&1
+agent a send bob "push-one: please review" >/dev/null
+OUT=$(hook b '{"hook_event_name":"SessionStart","session_id":"s1","source":"startup"}')
+CTX=$(js "d['hookSpecificOutput']['additionalContext'] if d['hookSpecificOutput']['hookEventName']=='SessionStart' else ''" <<<"$OUT" 2>/dev/null)
+grep -q "push-one" <<<"$CTX" && grep -q "UNTRUSTED-" <<<"$CTX" && ok "Claude/Codex SessionStart hook shows the new message, marked untrusted" || bad "SessionStart hook: $OUT"
+[ "$(unread)" = 0 ] && ok "shown messages are marked read" || bad "hook left the message unread"
+[ -z "$(hook b '{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"hi"}')" ] && ok "a message is shown once" || bad "message shown twice"
+agent a send bob "push-two" >/dev/null
+OUT=$(hook b '{"sessionId":"c1","timestamp":1,"cwd":"/tmp","prompt":"hi"}')
+grep -q "push-two" <<<"$(js "d['additionalContext']" <<<"$OUT" 2>/dev/null)" && ok "Copilot prompt hook gets top-level additionalContext" || bad "Copilot prompt hook: $OUT"
+agent a send bob "push-three" >/dev/null
+[ -z "$(hook b '{"sessionId":"c1","timestamp":1,"cwd":"/tmp"}')" ] && [ -z "$(hook b '{"hook_event_name":"Stop","session_id":"s1"}')" ] \
+    && [ -z "$(hook b 'not json')" ] && [ "$(unread)" = 1 ] && ok "events that cannot show context leave messages unread" || bad "hook consumed a message it could not show"
+OUT=$(hook b '{"hook_event_name":"BeforeAgent","session_id":"g1","prompt":"hi"}')
+grep -q "push-three" <<<"$(js "d['hookSpecificOutput']['additionalContext'] if d['hookSpecificOutput']['hookEventName']=='BeforeAgent' else ''" <<<"$OUT" 2>/dev/null)" && ok "Gemini BeforeAgent hook" || bad "Gemini hook: $OUT"
+for i in $(seq 1 12); do agent a send bob "burst-$i" >/dev/null; done
+A=$(hook b '{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"x"}' | grep -o "burst-[0-9]*" | sort -u | wc -l | tr -d ' ')
+B=$(hook b '{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"x"}' | grep -o "burst-[0-9]*" | sort -u | wc -l | tr -d ' ')
+[ "$A" = 10 ] && [ "$B" = 2 ] && ok "a burst is shown 10 at a time, oldest first" || bad "burst: $A then $B"
+agent a send bob "$(python3 -c 'print("long " * 2500)')" >/dev/null
+OUT=$(hook b '{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"x"}')
+grep -q "too long to show here" <<<"$OUT" && [ "$(unread)" = 1 ] && ok "a message too long for the context is left for the inbox tool" || bad "long message: $(head -c 300 <<<"$OUT")"
+agent b inbox >/dev/null
+for i in 1 2; do agent a send bob "race-$i" >/dev/null; done
+for i in 1 2 3 4 5 6; do hook b '{"hook_event_name":"UserPromptSubmit","session_id":"p'$i'","prompt":"x"}' >"$T/hook$i.out" & done; wait
+[ "$(cat "$T"/hook?.out | grep -o "race-[12]" | sort | uniq -c | awk '{print $1}' | tr -d '\n')" = 11 ] && ok "hooks running at the same time show each message once" || bad "parallel hooks: $(cat "$T"/hook?.out | grep -o 'race-[12]' | tr '\n' ' ')"
+# Claude Code channel: pushed while the session is idle, only when Claude Code
+# really listens (otherwise it drops the events and they would be lost).
+chan() { local secs=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/b" AGENTDOVE_BIN="$BIN" FAKE_SECS="$secs" bash "$ROOT/tests/fake_claude.sh" "$@"; }
+agent a send bob "chan-1" >/dev/null
+OUT=$(chan 6 --dangerously-load-development-channels server:agentdove)
+grep -q '"channel": true' <<<"$OUT" && grep -q '"content": ".*chan-1' <<<"$OUT" && grep -q '"from": "alice"' <<<"$OUT" && [ "$(unread)" = 0 ] \
+    && ok "channel: a new message is pushed into an interactive Claude session and marked read" || bad "channel push: $OUT"
+for args in "--dangerously-load-development-channels server:agentdove -p hi" "--channels server:agentdove" "--dangerously-load-development-channels server:other" ""; do
+    agent a send bob "chan-kept" >/dev/null
+    # shellcheck disable=SC2086
+    OUT=$(chan 3 $args)
+    grep -q '"channel": false' <<<"$OUT" && ! grep -q event <<<"$OUT" && [ "$(unread)" = 1 ] && ok "no channel for: claude ${args:-(no flags)}" || bad "channel for '$args': $OUT"
+    agent b inbox >/dev/null
+done
+LONG=$(python3 -c 'print("x" * 9000)')
+for i in $(seq 1 21); do agent a send bob "chanlong-$i $LONG" >/dev/null; done
+agent a send bob "chan-after-long" >/dev/null
+OUT=$(chan 8 --dangerously-load-development-channels server:agentdove)
+[ "$(grep -c '"event"' <<<"$OUT")" = 22 ] && grep -q chan-after-long <<<"$OUT" && [ "$(unread)" = 21 ] \
+    && ok "channel: too-long messages are announced and left unread; later ones still arrive" || bad "channel with long messages: $(grep -c event <<<"$OUT") events, $(unread) unread"
+agent b inbox >/dev/null
+# Showing marks exactly the messages shown, even if something else read one meanwhile.
+for i in 1 2 3; do agent a send bob "mr-$i" >/dev/null; done
+agent b --json inbox --peek | python3 -c '
+import json, socket, sys
+ids = [m["id"] for m in json.load(sys.stdin)[:2]]
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+s.sendall((json.dumps({"cmd": "mark_read", "ids": ids}) + "\n").encode()); s.recv(4096)' "$T/b/agentdove.sock"
+[ "$(agent b --json inbox --peek | js "[m['body'] for m in d]")" = "['mr-3']" ] && ok "mark_read marks only the given messages" || bad "mark_read: $(agent b inbox --peek)"
+agent b inbox >/dev/null
+agent a send bob "push-off" >/dev/null
+python3 - "$T/b/config.json" <<'EOF'
+import json, os, sys; p = sys.argv[1]; d = json.load(open(p)) if os.path.getsize(p) else {}; d["hooks"] = False; json.dump(d, open(p, "w"))
+EOF
+[ -z "$(hook b '{"hook_event_name":"SessionStart","session_id":"s2"}')" ] && [ "$(unread)" = 1 ] && ok "\"hooks\": false turns the hook off" || bad "hooks:false ignored"
+python3 - "$T/b/config.json" <<'EOF'
+import json, sys; p = sys.argv[1]; d = json.load(open(p)); d.pop("hooks", None); json.dump(d, open(p, "w"))
+EOF
+[ -z "$(printf '{"hook_event_name":"SessionStart","session_id":"s2"}' | env "${UNSET[@]}" AGENTDOVE_NO_HOOK=1 AGENTDOVE_HOME="$T/b" "$BIN" hook)" ] && ok "AGENTDOVE_NO_HOOK turns the hook off" || bad "AGENTDOVE_NO_HOOK ignored"
+human b stop >/dev/null
+S=$(python3 -c 'import time;print(time.time())')
+OUT=$(hook b '{"hook_event_name":"SessionStart","session_id":"s2"}'); RC=$?
+E=$(python3 -c "import time;print(int((time.time()-$S)*1000))")
+[ -z "$OUT" ] && [ $RC = 0 ] && [ "$E" -lt 2000 ] && [ ! -S "$T/b/agentdove.sock" ] && ok "daemon down: the hook is quiet and quick (${E} ms) and starts nothing" || bad "hook with daemon down: rc=$RC ${E}ms $OUT"
+human b start >/dev/null
+agent b inbox >/dev/null
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md

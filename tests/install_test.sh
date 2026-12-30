@@ -51,7 +51,7 @@ LOCAL="http://127.0.0.1:$PORT"
 FROM_DOCKER="http://host.docker.internal:$PORT"
 
 # --- 1. macOS, throwaway HOME ------------------------------------------------
-REAL=("$HOME/.claude.json" "$HOME/.codex/config.toml" "$HOME/.copilot/mcp-config.json")
+REAL=("$HOME/.claude.json" "$HOME/.codex/config.toml" "$HOME/.copilot/mcp-config.json" "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json" "$HOME/.copilot/hooks/agentdove.json")
 before=""; for f in "${REAL[@]}"; do [ -f "$f" ] && before+="$(sha "$f")"; done
 H="$T/home"; mkdir -p "$H"
 run_install() {
@@ -73,12 +73,20 @@ for a in "claude:Claude Code:$H/.claude.json" "codex:Codex:$H/.codex/config.toml
         echo "SKIP  $name not installed here"
     fi
 done
+HOOKS=("claude:$H/.claude/settings.json" "codex:$H/.codex/hooks.json" "copilot:$H/.copilot/hooks/agentdove.json")
+for a in "${HOOKS[@]}"; do
+    bin=${a%%:*}; file=${a#*:}
+    command -v "$bin" >/dev/null || continue
+    grep -Eq "agentdove'? hook 2>/dev/null" "$file" 2>/dev/null && ok "installer added the new-message hook for $bin" || bad "no hook for $bin: $(cat "$file" 2>&1 | head -c 300)"
+done
 STATUS=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" doctor 2>&1)
 grep -q "can use agentdove" <<<"$STATUS" && ok "doctor sees the connected agents" || bad "doctor: $STATUS"
 cp "$H/.local/bin/agentdove" "$T/agentdove-installed"
 OUT=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" uninstall 2>&1)
 grep -q "Disconnected" <<<"$OUT" && ! grep -q '"agentdove"' "$H/.copilot/mcp-config.json" 2>/dev/null && ok "uninstall disconnects agents" || bad "uninstall: $OUT"
 [ ! -e "$H/.local/bin/agentdove" ] && grep -q "Removed .*/\.local/bin/agentdove" <<<"$OUT" && ok "uninstall removes the installed program" || bad "uninstall left the program: $OUT"
+LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev/null && LEFT+=" ${a%%:*}"; done
+[ -z "$LEFT" ] && ok "uninstall removes the hooks" || bad "hooks left after uninstall:$LEFT"
 
 # --- 1b. agents that already have agentdove another way ---------------------
 P="$T/plughome"; mkdir -p "$P/.codex" "$P/.copilot" "$P/.local/bin" "$P/proj"
@@ -99,6 +107,8 @@ EOF2
     OUT=$(PR agentdove setup codex 2>&1)
     grep -q "already connected" <<<"$OUT" && grep -q approve "$P/.codex/config.toml" && ok "re-running setup keeps settings added to the registration" || bad "setup dropped user settings: $OUT"
     PR agentdove setup --remove codex >/dev/null 2>&1
+    PR agentdove setup --refresh-hooks >/dev/null 2>&1 # run by `agentdove update`
+    ! grep -q agentdove <<<"$(PR codex mcp list 2>&1)" && ok "update's hook refresh does not reconnect a disconnected agent" || bad "refresh-hooks reconnected Codex"
     PR codex mcp add agentdove -- npx -y agentdove mcp >/dev/null 2>&1
     grep -q "Codex can use agentdove" <<<"$(PR agentdove doctor 2>&1)" && ok "an npx registration counts as connected" || bad "npx registration flagged"
     PR codex mcp remove agentdove >/dev/null 2>&1
@@ -120,6 +130,11 @@ if [ ${#AGENTS[@]} -gt 0 ]; then
     OUT=$(PR agentdove setup 2>&1); RC=$?
     ALL=1; for n in "${AGENTS[@]}"; do grep -q "✓ $n can use agentdove through its agentdove plugin" <<<"$OUT" || ALL=""; done
     [ $RC = 0 ] && [ -n "$ALL" ] && ! grep -q "Connected" <<<"$OUT" && ok "setup leaves agents with the plugin alone" || bad "setup with plugins: $OUT"
+    if command -v codex >/dev/null; then
+        # Codex skips hooks of plugins with an Agent Plugins manifest.
+        grep -Eq "agentdove'? hook" "$P/.codex/hooks.json" 2>/dev/null && ok "Codex with the plugin still gets the new-message hook" || bad "no Codex hook next to the plugin: $OUT"
+    fi
+    ! grep -Eq "agentdove'? hook" "$P/.claude/settings.json" "$P/.copilot/hooks/agentdove.json" 2>/dev/null && ok "plugins with their own hooks get no second one" || bad "duplicate hook next to a plugin"
     ! command -v claude >/dev/null || grep -q "No MCP server" <<<"$(PR claude mcp get agentdove 2>&1)" && ok "no duplicate agentdove next to the plugin" || bad "duplicate registration next to the plugin"
     OUT=$(PR agentdove doctor 2>&1)
     [ "$(grep -c "through its agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "doctor recognizes plugin installs" || bad "doctor with plugins: $OUT"

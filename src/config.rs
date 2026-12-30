@@ -87,6 +87,9 @@ pub struct Config {
     /// HTTP_PROXY in the environment take precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// false: agent hooks do not show new messages (`setup --no-hooks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bool>,
 }
 
 /// The proxy to reach relays through and where it was configured, plus

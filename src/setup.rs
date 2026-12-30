@@ -506,7 +506,7 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
     }
     if usable_plugin(agent, paths).is_some() {
         // Only our own registration: another AGENTDOVE_HOME may be in use.
-        let removed = registered_here(agent, paths) && unregister(agent, paths)?;
+        let removed = registered_here(agent, paths) && unregister_mcp(agent, paths)?;
         return Ok(Connected::Plugin { removed });
     }
     ensure_exe()?;
@@ -519,7 +519,7 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
                 }
             }
             let had = registration(agent, paths).is_some();
-            unregister(agent, paths)?;
+            unregister_mcp(agent, paths)?;
             let out = run_quiet(&bin, &args, paths)?;
             if !out.status.success() {
                 let msg = format!(
@@ -553,7 +553,15 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
     }
 }
 
+/// Disconnects agentdove from an agent: its MCP registration and message
+/// hooks. Whether anything was removed.
 pub fn unregister(agent: Agent, paths: &Paths) -> Result<bool> {
+    let hooks = remove_hooks(agent, paths);
+    let mcp = unregister_mcp(agent, paths)?;
+    Ok(hooks? || mcp)
+}
+
+fn unregister_mcp(agent: Agent, paths: &Paths) -> Result<bool> {
     match agent.cli() {
         Some(bin) => {
             if which(bin).is_none() {
@@ -618,6 +626,218 @@ fn copilot_user_config() -> Option<PathBuf> {
         None => dirs::home_dir()?.join(".copilot"),
     };
     Some(dir.join("mcp-config.json"))
+}
+
+/// A user config folder that an environment variable can move.
+fn config_dir(var: &str, default: &str) -> Option<PathBuf> {
+    match std::env::var_os(var).filter(|v| !v.is_empty()) {
+        Some(d) => Some(PathBuf::from(d)),
+        None => Some(dirs::home_dir()?.join(default)),
+    }
+}
+
+/// Where an agent reads user-level hooks, and the events that show new
+/// messages: when a session starts and on every prompt.
+fn hook_file(agent: Agent) -> Option<(PathBuf, [&'static str; 2])> {
+    match agent {
+        Agent::Claude => Some((config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"), ["SessionStart", "UserPromptSubmit"])),
+        Agent::Codex => Some((config_dir("CODEX_HOME", ".codex")?.join("hooks.json"), ["SessionStart", "UserPromptSubmit"])),
+        Agent::Copilot => Some((
+            config_dir("COPILOT_HOME", ".copilot")?.join("hooks").join("agentdove.json"),
+            ["sessionStart", "userPromptSubmitted"],
+        )),
+        Agent::Gemini => Some((agent.json_config()?, ["SessionStart", "BeforeAgent"])),
+        // Cursor's hooks cannot add context to the conversation.
+        Agent::Cursor => None,
+    }
+}
+
+/// The hook command for this agentdove home. It never fails, so a missing
+/// binary cannot block the agent.
+fn hook_command(paths: &Paths) -> Result<String> {
+    let env = custom_home(paths).map(|h| format!("AGENTDOVE_HOME={} ", shell_quote(&h))).unwrap_or_default();
+    Ok(format!("{env}{} hook 2>/dev/null; exit 0", shell_quote(&exe()?.to_string_lossy())))
+}
+
+fn hook_handler(agent: Agent, cmd: &str) -> Value {
+    match agent {
+        Agent::Copilot => json!({"type": "command", "bash": cmd, "timeoutSec": 15}),
+        Agent::Gemini => json!({"name": "agentdove", "type": "command", "command": cmd, "timeout": 15000}),
+        _ => json!({"type": "command", "command": cmd, "timeout": 15}),
+    }
+}
+
+fn handler_command(h: &Value) -> &str {
+    h.get("command").or_else(|| h.get("bash")).and_then(|c| c.as_str()).unwrap_or("")
+}
+
+/// An agentdove hook of this agentdove home.
+fn is_our_hook(h: &Value, paths: &Paths) -> bool {
+    let cmd = handler_command(h);
+    cmd.contains("agentdove") && cmd.contains(" hook 2>/dev/null") && belongs(cmd, paths)
+}
+
+/// Calls `f` with every hook handler list of `event` (Copilot lists handlers
+/// directly; the others group them under matchers).
+fn hook_lists(v: &mut Value, agent: Agent, event: &str, f: &mut dyn FnMut(&mut Vec<Value>)) {
+    let Some(groups) = v.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(|g| g.as_array_mut()) else {
+        return;
+    };
+    if agent == Agent::Copilot {
+        f(groups);
+    } else {
+        for g in groups.iter_mut() {
+            if let Some(list) = g.get_mut("hooks").and_then(|l| l.as_array_mut()) {
+                f(list);
+            }
+        }
+    }
+}
+
+fn read_hooks(path: &Path) -> Result<Value> {
+    let v = match std::fs::read_to_string(path) {
+        Ok(s) if s.trim_start_matches('\u{feff}').trim().is_empty() => json!({}),
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map_err(|e| anyhow::anyhow!("{} is not plain JSON ({e}), so agentdove did not edit it", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+    };
+    if !v.is_object() {
+        bail!("{} does not contain a JSON object", path.display());
+    }
+    match v.get("hooks") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(h)) => {
+            if let Some((event, _)) = h.iter().find(|(_, groups)| !groups.is_array()) {
+                bail!("\"hooks\".\"{event}\" in {} is not a list", path.display());
+            }
+        }
+        Some(_) => bail!("\"hooks\" in {} is not an object", path.display()),
+    }
+    Ok(v)
+}
+
+/// Removes this home's agentdove hooks from `v`; whether any were there.
+fn strip_hooks(v: &mut Value, agent: Agent, paths: &Paths) -> bool {
+    let events: Vec<String> = v.get("hooks").and_then(|h| h.as_object()).map(|h| h.keys().cloned().collect()).unwrap_or_default();
+    let mut removed = false;
+    for event in &events {
+        hook_lists(v, agent, event, &mut |list| {
+            let before = list.len();
+            list.retain(|h| !is_our_hook(h, paths));
+            removed |= list.len() != before;
+        });
+        let hooks = v["hooks"].as_object_mut().expect("checked");
+        if let Some(groups) = hooks.get_mut(event).and_then(|g| g.as_array_mut()) {
+            if agent != Agent::Copilot {
+                groups.retain(|g| g.get("hooks").and_then(|l| l.as_array()).is_none_or(|l| !l.is_empty()));
+            }
+            if groups.is_empty() {
+                hooks.remove(event);
+            }
+        }
+    }
+    if removed && v.get("hooks").and_then(|h| h.as_object()).is_some_and(|h| h.is_empty()) {
+        v.as_object_mut().expect("checked").remove("hooks");
+    }
+    removed
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hooks {
+    /// The agent cannot show hook output to the model.
+    Unsupported,
+    Missing,
+    Installed,
+    /// Installed for another agentdove binary.
+    Outdated,
+}
+
+/// Whether the agent runs the hooks its agentdove plugin ships. Codex
+/// (0.173) skips hooks of plugins with an Agent Plugins manifest, so it gets
+/// the user-level hook even with the plugin.
+pub fn plugin_has_hooks(agent: Agent) -> bool {
+    !matches!(agent, Agent::Codex)
+}
+
+/// The file `install_hooks` edits for an agent, if it supports hooks.
+pub fn hook_path(agent: Agent) -> Option<PathBuf> {
+    hook_file(agent).map(|(p, _)| p)
+}
+
+/// Whether the agent runs this home's message hook.
+pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
+    let Some((path, events)) = hook_file(agent) else {
+        return Hooks::Unsupported;
+    };
+    let (Ok(mut v), Ok(cmd)) = (read_hooks(&path), hook_command(paths)) else {
+        return Hooks::Missing;
+    };
+    let (mut ours, mut current) = (0, 0);
+    for event in events {
+        hook_lists(&mut v, agent, event, &mut |list| {
+            for h in list.iter().filter(|h| is_our_hook(h, paths)) {
+                ours += 1;
+                current += (handler_command(h) == cmd) as usize;
+            }
+        });
+    }
+    match (ours, current) {
+        (0, _) => Hooks::Missing,
+        (o, c) if o == events.len() && c == o => Hooks::Installed,
+        _ => Hooks::Outdated,
+    }
+}
+
+/// Adds (or updates) the hook that shows new peer messages to the agent.
+/// Returns whether the agent's hooks file changed.
+pub fn install_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
+    let Some((path, events)) = hook_file(agent) else {
+        return Ok(false);
+    };
+    if hooks_state(agent, paths) == Hooks::Installed {
+        return Ok(false);
+    }
+    let cmd = hook_command(paths)?;
+    let mut v = read_hooks(&path)?;
+    strip_hooks(&mut v, agent, paths);
+    if agent == Agent::Copilot {
+        v["version"] = json!(1);
+    }
+    if v.get("hooks").is_none_or(|h| h.is_null()) {
+        v["hooks"] = json!({});
+    }
+    for event in events {
+        let entry = if agent == Agent::Copilot { hook_handler(agent, &cmd) } else { json!({"hooks": [hook_handler(agent, &cmd)]}) };
+        match v["hooks"].get_mut(event).and_then(|g| g.as_array_mut()) {
+            Some(groups) => groups.push(entry),
+            None => v["hooks"][event] = json!([entry]),
+        }
+    }
+    write_json(&path, &v)?;
+    Ok(true)
+}
+
+/// Removes this home's message hooks; whether there were any.
+pub fn remove_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
+    let Some((path, _)) = hook_file(agent) else {
+        return Ok(false);
+    };
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut v = read_hooks(&path)?;
+    if !strip_hooks(&mut v, agent, paths) {
+        return Ok(false);
+    }
+    // A hooks file of ours with nothing left in it.
+    if agent == Agent::Copilot && v.get("hooks").is_none() {
+        std::fs::remove_file(&path)?;
+        let _ = std::fs::remove_file(path.with_extension("json.agentdove-backup"));
+        return Ok(true);
+    }
+    write_json(&path, &v)?;
+    Ok(true)
 }
 
 /// [`plugin`] when it can actually start: its server runs through `npx`, so
@@ -716,7 +936,40 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::runs_via_runner;
+    use super::{Agent, runs_via_runner, strip_hooks};
+    use crate::config::Paths;
+    use serde_json::json;
+
+    #[test]
+    fn strip_hooks_removes_only_this_homes_hook() {
+        // Default agentdove home only (`belongs` reads AGENTDOVE_HOME).
+        if std::env::var_os("AGENTDOVE_HOME").is_some() {
+            return;
+        }
+        let paths = Paths { home: "/nonexistent/.agentdove".into() };
+        let ours = "'/u/.local/bin/agentdove' hook 2>/dev/null; exit 0";
+        let other_home = "AGENTDOVE_HOME='/x' '/u/.local/bin/agentdove' hook 2>/dev/null; exit 0";
+        let mut v = json!({"model": "m", "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": ours}]}],
+            "UserPromptSubmit": [
+                {"matcher": "", "hooks": [{"type": "command", "command": "echo mine"}, {"type": "command", "command": ours}]},
+                {"hooks": [{"type": "command", "command": other_home}]}
+            ]
+        }});
+        assert!(strip_hooks(&mut v, Agent::Claude, &paths));
+        assert_eq!(
+            v,
+            json!({"model": "m", "hooks": {"UserPromptSubmit": [
+                {"matcher": "", "hooks": [{"type": "command", "command": "echo mine"}]},
+                {"hooks": [{"type": "command", "command": other_home}]}
+            ]}})
+        );
+        assert!(!strip_hooks(&mut v, Agent::Claude, &paths));
+        // Copilot lists handlers directly; nothing left drops "hooks".
+        let mut c = json!({"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": ours}]}});
+        assert!(strip_hooks(&mut c, Agent::Copilot, &paths));
+        assert_eq!(c, json!({"version": 1}));
+    }
 
     #[test]
     fn package_runner_registrations() {
