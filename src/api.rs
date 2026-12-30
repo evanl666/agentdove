@@ -634,6 +634,17 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!({"name": name, "excludes": excludes, "listed": listed}))
         }
         Ctl::Invites => Ok(json!(node.db().invites()?)),
+        Ctl::InviteClose { id } => {
+            let (live, peers) = node.db().close_invite(&id)?;
+            let peers: Vec<Value> = peers
+                .iter()
+                .map(|p| {
+                    let name = node.db().contact_by_id(p).ok().flatten().map(|c| c.name);
+                    json!({"id": p, "name": name})
+                })
+                .collect();
+            Ok(json!({"unused": live, "redeemed_by": peers}))
+        }
         Ctl::InviteRemove { id } => {
             if node.db().remove_invite(&id)? == 0 {
                 bail!("no outstanding invite with id {id:?}: it was already used up, expired, or never existed (see `{} invite ls`)", crate::setup::cli());

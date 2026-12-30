@@ -334,8 +334,9 @@ rendezvous server (`wss://relay.magic-wormhole.io/v1`, over TLS on port 443; set
 sees neither the code nor the invite, and a wrong guess makes the code stop working
 on both sides (one guess per code, so a 2-word code is not brute-forceable). Only
 after the other machine has proven it knows the code does the inviter create a
-single-use invite valid for 2 minutes and send it, end-to-end encrypted. An
-unused invite is deleted. The server learns both IP addresses and the time of pairing.
+single-use invite valid for 2 minutes and send it, end-to-end encrypted. The
+invite is deleted as soon as pairing ends, also when it fails or is cancelled, and the
+machine showing the code reports who actually used it. The server learns both IP addresses and the time of pairing.
 
 **Authorization (enforced by the owner on every request).** Per-share grants,
 read or write, optional expiry, revocable instantly (`revoke`, `share rm`,

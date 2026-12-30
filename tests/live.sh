@@ -15,7 +15,7 @@ T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-live}
 export AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 AGENTDOVE_NO_AUTOSETUP=1 AGENTDOVE_NO_AUTOSTART=1
 PASS=0
 FAIL=0
-EVIL_PID=""
+EVIL_PID=""; EVIL_PORTS=""
 
 ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
@@ -56,7 +56,14 @@ human() { local h=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/$h" "$BIN" "$@
 js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
+stop_evil_mailboxes() {
+    for p in $EVIL_PORTS; do
+        for pid in $(lsof -t -iTCP:"$p" -sTCP:LISTEN 2>/dev/null); do kill "$pid" 2>/dev/null; done
+    done
+    EVIL_PORTS=""
+}
 cleanup() {
+    stop_evil_mailboxes
     for h in a b c d e f g i m n z r1 r2 pa pb pc pd; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
@@ -1301,6 +1308,42 @@ offer pa
 offer_result
 [ "$PAIR_RC" != 0 ] && grep -q "never used the invite, so nothing was paired" "$PAIR_OUT" && [ "$(invites pa)" = "$N0" ] \
     && ok "a joiner claiming success without using the invite is not believed, and the invite is deleted" || bad "lying joiner: rc=$PAIR_RC $(cat "$PAIR_OUT") $(cat "$T/adv-lie.log")"
+offer pa
+"$ADV" pair-joiner "$CODE" redeem-lie "$(human pa --json peers | js "[p['id'] for p in d if p['name'] == 'quinn'][0]")" >"$T/adv-redeem.log" 2>&1
+offer_result
+[ "$PAIR_RC" = 0 ] && grep -q "Paired with 'mallet'" "$PAIR_OUT" && ! grep -q quinn "$PAIR_OUT" \
+    && ok "the machine that really used the invite is shown, whatever the joiner claims" || bad "redeem-lie: rc=$PAIR_RC $(cat "$PAIR_OUT") $(cat "$T/adv-redeem.log")"
+if command -v uv >/dev/null 2>&1; then
+    EVIL_PORTS="4791 4792 4793"
+    for m in nameplate:4791 noclosed:4792 xphase:4793; do
+        MODE=${m%%:*} PORT=${m##*:} uv run -q --with magic-wormhole-mailbox-server python "$ROOT/tests/evil_mailbox.py" >"$T/evil-${m%%:*}.log" 2>&1 &
+    done
+    for _ in $(seq 1 120); do
+        python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793)]" 2>/dev/null && break
+        sleep 1
+    done
+    export AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4791/v1
+    OUT=$(human pa pair 2>&1)
+    grep -q "malformed code, so it was not shown" <<<"$OUT" && ! grep -q "curl" <<<"$OUT" \
+        && ok "a code with text injected by the server is never shown" || bad "evil nameplate: $OUT"
+    export AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4792/v1
+    offer pa
+    S=$SECONDS; OUT=$(human pb pair "$CODE" --no-setup --no-autostart 2>&1)
+    [ $((SECONDS - S)) -lt 30 ] && grep -q "Paired with 'paula'" <<<"$OUT" \
+        && ok "a server that never confirms closing does not hide a finished pairing" || bad "noclosed joiner ($((SECONDS - S))s): $OUT"
+    offer_result
+    [ "$PAIR_RC" = 0 ] && grep -q "Paired with 'quinn'" "$PAIR_OUT" && ok "on both sides" || bad "noclosed inviter: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+    export AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4793/v1
+    offer pa
+    human pb pair "$CODE" --no-setup --no-autostart >/dev/null 2>&1
+    offer_result
+    ! grep -q panicked "$PAIR_OUT" && { [ "$PAIR_RC" = 0 ] || grep -q "connection through the pairing server failed, so nothing was paired" "$PAIR_OUT"; } \
+        && [ "$(invites pa)" = "$N0" ] && ok "a message magic-wormhole cannot handle does not crash pair or leave an invite" || bad "xphase: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+    unset AGENTDOVE_PAIR_SERVER
+    stop_evil_mailboxes
+else
+    echo "SKIP  misbehaving pairing server checks (need uv)"
+fi
 wait "$SILENT_PID"; RC=$?; kill "$ADV_SILENT" 2>/dev/null
 [ "$RC" != 0 ] && grep -q "did not answer, so nothing was paired" "$T/pair-silent.out" && [ "$(invites pc)" = 0 ] \
     && grep -q "PASS  pair: an invite arrives" "$T/adv-silent.log" \

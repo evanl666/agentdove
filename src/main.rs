@@ -706,6 +706,42 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+#[derive(Debug)]
+enum Guard {
+    TimedOut,
+    Panicked,
+}
+
+impl std::fmt::Display for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Guard::TimedOut => "timed out",
+            Guard::Panicked => "unexpected message from the server",
+        })
+    }
+}
+
+/// Runs one Magic Wormhole step with a time limit. magic-wormhole has
+/// `todo!()`s and `expect`s that a server or peer can reach, so a panic in it
+/// becomes an error here, and is not printed.
+async fn guarded<T>(secs: u64, step: impl std::future::Future<Output = T>) -> Result<T, Guard> {
+    use futures_util::FutureExt;
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !info.location().is_some_and(|l| l.file().contains("magic-wormhole")) {
+                prev(info);
+            }
+        }));
+    });
+    match tokio::time::timeout(Duration::from_secs(secs), std::panic::AssertUnwindSafe(step).catch_unwind()).await {
+        Err(_) => Err(Guard::TimedOut),
+        Ok(Err(_)) => Err(Guard::Panicked),
+        Ok(Ok(v)) => Ok(v),
+    }
+}
+
 /// The error and its causes ("Error with the rendezvous server connection"
 /// alone hides what the server said).
 fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
@@ -762,9 +798,9 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
     }
     // Starts the daemon if needed, before a code is shown.
     ipc::call_auto(paths, &Ctl::Status).await?;
-    let mailbox = tokio::time::timeout(Duration::from_secs(20), MailboxConnection::create(pair_config(), 2))
+    let mailbox = guarded(20, MailboxConnection::create(pair_config(), 2))
         .await
-        .map_err(|_| pair_server_error("timed out"))?
+        .map_err(pair_server_error)?
         .map_err(wormhole_error)?;
     let code = mailbox.code().to_string();
     // The number part comes from the server: never print anything else as
@@ -778,8 +814,9 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
         println!("On the other machine, run:\n\n    {} pair {code}\n", setup::cli());
         println!("The code works once, for the next 10 minutes. Waiting for the other machine…");
     }
-    let mut hole = match tokio::time::timeout(Duration::from_secs(600), Wormhole::connect(mailbox)).await {
-        Err(_) => bail!("nobody used the code within 10 minutes; run `{} pair` again for a new one", setup::cli()),
+    let mut hole = match guarded(600, Wormhole::connect(mailbox)).await {
+        Err(Guard::TimedOut) => bail!("nobody used the code within 10 minutes; run `{} pair` again for a new one", setup::cli()),
+        Err(e) => return Err(pair_server_error(e)),
         Ok(Err(WormholeError::PakeFailed)) => bail!(
             "the code was entered wrong on the other machine (a typo, or someone guessing), so it no longer works. Run `{} pair` again for a new code",
             setup::cli()
@@ -790,61 +827,61 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
     // Only now: an invite exists only once the other side proved the code.
     let invite = match ipc::call_auto(
         paths,
-        // Outlives the wait for the answer below, so a still-live invite
-        // means it was not used.
-        &Ctl::Invite { share, mode, ttl_secs: 180, label: None, uses: 1, grant_secs },
+        &Ctl::Invite { share, mode, ttl_secs: 120, label: None, uses: 1, grant_secs },
     )
     .await
     {
         Ok(v) => v,
         Err(e) => {
-            let _ = hole.send_json(&json!({"v": 1, "error": clean_text(&format!("{e:#}"), 300)})).await;
-            let _ = hole.close().await;
+            let msg = json!({"v": 1, "error": clean_text(&format!("{e:#}"), 300)});
+            let _ = guarded(10, hole.send_json(&msg)).await;
+            let _ = guarded(5, hole.close()).await;
             return Err(e);
         }
     };
-    let invite_code = invite["code"].as_str().context("no invite code")?.to_string();
-    let sent = hole.send_json(&json!({"v": 1, "invite": invite_code})).await;
-    let reply = match sent {
-        Ok(()) => tokio::time::timeout(Duration::from_secs(120), hole.receive_json::<Value>()).await.ok(),
-        Err(_) => None,
-    };
-    let _ = hole.close().await;
-    // What the other side says is only a hint: whether the invite was used,
-    // and under which name the peer was saved, come from our own records.
     let id = invite["id"].as_str().unwrap_or_default().to_string();
-    let unused = ipc::call_auto(paths, &Ctl::InviteRemove { id }).await.is_ok();
-    let peer = match reply.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.as_ref().ok()) {
-        Some(r) if !unused => {
-            let peers = ipc::call_auto(paths, &Ctl::Peers).await.unwrap_or_default();
-            let their_id = r["id"].as_str().unwrap_or_default();
-            peers.as_array().into_iter().flatten().find(|p| !their_id.is_empty() && p["id"].as_str() == Some(their_id)).cloned()
+    let invite_code = invite["code"].as_str().unwrap_or_default().to_string();
+    // From here on the invite is deleted however this ends (Ctrl-C included).
+    let broken = "the connection through the pairing server failed";
+    let exchange = async {
+        match guarded(10, hole.send_json(&json!({"v": 1, "invite": invite_code}))).await {
+            Ok(Ok(())) => {}
+            _ => return Err(broken),
         }
-        _ => None,
+        match guarded(120, hole.receive_json::<Value>()).await {
+            Ok(Ok(Ok(v))) => Ok(v),
+            Err(Guard::TimedOut) => Err("the other machine did not answer"),
+            _ => Err(broken),
+        }
     };
-    match (unused, peer, reply) {
-        (false, Some(p), _) => {
-            let who = s(&p["name"]);
-            if json_out {
-                print_json(&json!({"paired": who, "id": p["id"], "share": invite["share"], "mode": invite["mode"]}));
-            } else {
-                println!("✓ Paired with '{who}'.");
-                if let Some(sh) = invite["share"].as_str() {
-                    println!("✓ They have {} access to your '{sh}'.", s(&invite["mode"]));
-                }
+    let reply = tokio::select! {
+        r = exchange => r,
+        _ = tokio::signal::ctrl_c() => Err("cancelled"),
+    };
+    let _ = guarded(5, hole.close()).await;
+    // Whether the invite was used, and by whom, comes from our own records:
+    // what the other side says is only used to explain a failure.
+    let closed = ipc::call_auto(paths, &Ctl::InviteClose { id }).await?;
+    let redeemed = closed["redeemed_by"].as_array().cloned().unwrap_or_default();
+    if let Some(p) = redeemed.first() {
+        let who = p["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("{}…", short(&p["id"])));
+        if json_out {
+            print_json(&json!({"paired": who, "id": p["id"], "share": invite["share"], "mode": invite["mode"]}));
+        } else {
+            println!("✓ Paired with '{who}'.");
+            if let Some(sh) = invite["share"].as_str() {
+                println!("✓ They have {} access to your '{sh}'.", s(&invite["mode"]));
             }
-            Ok(())
         }
-        (false, None, _) => bail!(
-            "the other machine used the invite but did not confirm who it is; check `{} peers` on both machines",
-            setup::cli()
-        ),
-        (true, _, Some(Ok(Ok(r)))) if r["ok"] != json!(true) => bail!(
+        return Ok(());
+    }
+    match reply {
+        Ok(r) if r["ok"] == json!(false) => bail!(
             "the other machine could not pair: {}",
             clean_text(r["error"].as_str().unwrap_or("unknown error"), 300)
         ),
-        (true, _, Some(Ok(Ok(_)))) => bail!("the other machine said it paired, but it never used the invite, so nothing was paired"),
-        (true, _, _) => bail!("the other machine did not answer, so nothing was paired; run `{} pair` again", setup::cli()),
+        Ok(_) => bail!("the other machine said it paired, but it never used the invite, so nothing was paired"),
+        Err(why) => bail!("{why}, so nothing was paired; run `{} pair` again", setup::cli()),
     }
 }
 
@@ -861,29 +898,31 @@ async fn pair_accept(paths: &Paths, code: &str, as_name: Option<String>) -> Resu
         }
     }
     let status = ipc::call_auto(paths, &Ctl::Status).await?;
-    let mailbox = match tokio::time::timeout(Duration::from_secs(20), MailboxConnection::connect(pair_config(), code, false)).await {
-        Err(_) => return Err(pair_server_error("timed out")),
+    let mailbox = match guarded(20, MailboxConnection::connect(pair_config(), code, false)).await {
+        Err(e) => return Err(pair_server_error(e)),
         Ok(Err(WormholeError::UnclaimedNameplate(_))) => {
             bail!("no pairing is waiting for that code (it may have expired or been used); ask for a new one")
         }
         Ok(Err(e)) => return Err(wormhole_error(e)),
         Ok(Ok(m)) => m,
     };
-    let mut hole = match tokio::time::timeout(Duration::from_secs(60), Wormhole::connect(mailbox)).await {
-        Err(_) => bail!("the other machine did not answer; ask for a new code"),
+    let mut hole = match guarded(60, Wormhole::connect(mailbox)).await {
+        Err(Guard::TimedOut) => bail!("the other machine did not answer; ask for a new code"),
+        Err(e) => return Err(pair_server_error(e)),
         Ok(Err(WormholeError::PakeFailed)) => {
             bail!("that code is not right, and it no longer works now; ask the other machine for a new one")
         }
         Ok(Err(e)) => return Err(wormhole_error(e)),
         Ok(Ok(h)) => h,
     };
-    let msg = tokio::time::timeout(Duration::from_secs(60), hole.receive_json::<Value>())
-        .await
-        .map_err(|_| anyhow::anyhow!("the other machine did not send an invite"))?
-        .map_err(wormhole_error)?
-        .map_err(|e| anyhow::anyhow!("unexpected message from the other machine: {e}"))?;
+    let msg = match guarded(60, hole.receive_json::<Value>()).await {
+        Err(e) => bail!("the other machine did not send an invite ({e})"),
+        Ok(r) => r
+            .map_err(wormhole_error)?
+            .map_err(|e| anyhow::anyhow!("unexpected message from the other machine: {e}"))?,
+    };
     if let Some(e) = msg["error"].as_str() {
-        let _ = hole.close().await;
+        let _ = guarded(5, hole.close()).await;
         bail!("the other machine could not create an invite: {}", clean_text(e, 300));
     }
     let invite = msg["invite"].as_str().unwrap_or("").to_string();
@@ -895,8 +934,9 @@ async fn pair_accept(paths: &Paths, code: &str, as_name: Option<String>) -> Resu
         Ok(_) => json!({"ok": true, "id": status["id"]}),
         Err(e) => json!({"ok": false, "error": clean_text(&format!("{e:#}"), 300)}),
     };
-    let _ = hole.send_json(&reply).await;
-    let _ = hole.close().await;
+    // The pairing itself is done: a slow or stuck server must not hide that.
+    let _ = guarded(10, hole.send_json(&reply)).await;
+    let _ = guarded(5, hole.close()).await;
     result
 }
 

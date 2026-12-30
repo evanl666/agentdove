@@ -700,6 +700,15 @@ impl Store {
         Ok(live as usize)
     }
 
+    /// Ends an invite: deletes it and returns whether it was still usable,
+    /// and the peers that redeemed it.
+    pub fn close_invite(&self, id: &str) -> Result<(bool, Vec<String>)> {
+        let live = self.remove_invite(id)? > 0;
+        let mut st = self.conn.prepare("SELECT peer FROM invite_uses WHERE token_hash LIKE ?1 || '%' ORDER BY at")?;
+        let peers = st.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((live, peers))
+    }
+
     pub fn update_share(&self, name: &str, excludes: &[String], listed: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE shares SET excludes=?2, listed=?3 WHERE name=?1",

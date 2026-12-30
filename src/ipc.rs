@@ -196,6 +196,10 @@ pub enum Ctl {
     InviteRemove {
         id: String,
     },
+    /// Deletes an invite and reports who redeemed it (for `pair`).
+    InviteClose {
+        id: String,
+    },
     Invite {
         share: Option<String>,
         mode: Option<Mode>,

@@ -57,6 +57,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "dirs",
+ "futures-util",
  "getrandom 0.4.4",
  "globset",
  "humantime",
