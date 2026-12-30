@@ -1322,7 +1322,7 @@ mkdir -p "$T/work/phalf"
 offer pa --share "$T/work/phalf"
 "$ADV" pair-joiner "$CODE" redeem-fail x >/dev/null 2>&1
 offer_result
-human pa share ls | grep -q phalf && human pa grants | grep -q "phalf" \
+grep -q phalf <<<"$(human pa share ls)" && [ "$(human pa --json grants | js "[g['peer'] for g in d['issued'] if g['share'] == 'phalf']")" = "['halfway-2']" ] \
     && ok "a folder shared for a pairing that half worked stays shared for the peer that got it" || bad "phalf: $(cat "$PAIR_OUT") $(human pa share ls) $(human pa grants)"
 offer pa --share pshare
 ADV_KEY_FILE="$T/pb/secret.key" "$ADV" pair-joiner "$CODE" redeem-fail x >/dev/null 2>&1
@@ -1333,12 +1333,12 @@ mkdir -p "$T/work/pfolder" "$T/work/pcancel" && echo "folder notes" >"$T/work/pf
 offer pa --share "$T/work/pfolder"
 human pb pair "$CODE" --no-setup --no-autostart >/dev/null 2>&1
 offer_result
-[ "$PAIR_RC" = 0 ] && grep -q "Sharing .*pfolder as 'pfolder'" "$PAIR_OUT" && agent pb ls paula pfolder 2>&1 | grep -q f.md \
+[ "$PAIR_RC" = 0 ] && grep -q "Sharing .*pfolder as 'pfolder'" "$PAIR_OUT" && grep -q f.md <<<"$(agent pb ls paula pfolder 2>&1)" \
     && ok "pair --share <folder> shares the folder and pairs" || bad "pair --share folder: rc=$PAIR_RC $(cat "$PAIR_OUT")"
 offer pa --share "$T/work/pcancel"
 kill -INT "$(pgrep -f "agentdove pair --share $T/work/pcancel" | tail -1)" 2>/dev/null
 offer_result
-[ "$PAIR_RC" != 0 ] && grep -q "cancelled" "$PAIR_OUT" && ! human pa share ls | grep -q pcancel \
+[ "$PAIR_RC" != 0 ] && grep -q "cancelled" "$PAIR_OUT" && ! grep -q pcancel <<<"$(human pa share ls)" \
     && ok "Ctrl-C while waiting: cancelled, and the folder shared for it is not left shared" || bad "pair cancel: rc=$PAIR_RC $(cat "$PAIR_OUT") $(human pa share ls)"
 if command -v uv >/dev/null 2>&1; then
     EVIL_PORTS="4791 4792 4793 4794"
