@@ -54,7 +54,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// A transfer that makes no progress for this long is aborted.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MESSAGE_TTL_SECS: i64 = 7 * 24 * 3600;
-/// Writes and backups must leave at least this much disk space free.
+/// Writes and backups must leave this much disk space free (at most 5% of a
+/// small volume; see `has_room`).
 const MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Concurrent connections from unpaired machines (they may only redeem invites).
 const MAX_STRANGER_CONNS: usize = 32;
@@ -69,6 +70,23 @@ pub fn free_space(path: &Path) -> Option<u64> {
         return None;
     }
     Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Whether `need` more bytes fit on the volume holding `path` while leaving
+/// a margin free: 1 GiB, or 5% of the volume when that is smaller (so small
+/// volumes stay usable). None if the volume cannot be queried.
+pub fn has_room(path: &Path, need: u64) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid NUL-terminated path and st is a valid out pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let free = st.f_bavail as u64 * st.f_frsize as u64;
+    let total = st.f_blocks as u64 * st.f_frsize as u64;
+    let margin = MIN_FREE_BYTES.min(total / 20);
+    Some(free >= need.saturating_add(margin))
 }
 
 /// Error returned to a remote peer. Never contains local filesystem paths.
@@ -250,6 +268,9 @@ pub enum WriteSource {
 /// What happened to one file of a fetch.
 pub enum Fetched {
     Bytes(u64),
+    /// Downloaded, but the download record could not be saved (why), so a
+    /// later sync will not dare to replace this copy.
+    Unrecorded(u64, String),
     Unchanged,
     /// Not downloaded: the local copy was kept (why).
     Kept(String),
@@ -291,6 +312,8 @@ pub struct Node {
     active: Mutex<HashMap<EndpointId, Vec<Connection>>>,
     /// Bytes of pushed files currently being received, per peer.
     receiving: Mutex<HashMap<String, u64>>,
+    /// Bytes being copied into the outbox right now (not yet on disk).
+    outbox_reserved: Mutex<u64>,
     /// Local files being downloaded right now (one download per file).
     fetching: Mutex<HashSet<PathBuf>>,
     /// When we last told the owner a peer's file did not fit (per peer).
@@ -328,6 +351,7 @@ impl Node {
             stranger_conns: Arc::new(Semaphore::new(MAX_STRANGER_CONNS)),
             active: Default::default(),
             receiving: Default::default(),
+            outbox_reserved: Default::default(),
             fetching: Default::default(),
             capacity_notices: Default::default(),
             delivering: Default::default(),
@@ -565,8 +589,8 @@ impl Node {
                 let res = sh.list(&path, recursive, limit.clamp(1, MAX_LIST_ENTRIES));
                 self.db()
                     .audit(peer_s, "list", Some(&share), Some(&path), res.is_ok(), None);
-                let (entries, truncated) = res?;
-                Ok(Resp::Entries { entries, truncated })
+                let listing = res?;
+                Ok(Resp::Entries { entries: listing.entries, truncated: listing.truncated, skipped: listing.skipped })
             }
             Req::Stat { share, path } => {
                 let sh = self.check_access(peer_s, &share, Mode::Read)?;
@@ -592,6 +616,12 @@ impl Node {
                     format!("you have no access to share '{share}'; use request_access to ask its owner"),
                 ));
             }
+            (Some(_), None) if self.db().had_expired_grant(peer, share)? => {
+                return Err(PErr::new(
+                    "expired",
+                    format!("your access to share '{share}' has ended; use request_access to ask its owner again"),
+                ));
+            }
             _ => return Err(PErr::new("not_found", format!("no such share '{share}'"))),
         };
         let grant = grant.expect("checked above");
@@ -603,7 +633,17 @@ impl Node {
                 ),
             ));
         }
-        Ok(Share::open(&row.name, Path::new(&row.path), &row.excludes)?.forbid(&self.paths.home))
+        let sh = Share::open(&row.name, Path::new(&row.path), &row.excludes)?;
+        // The stored path is canonical (resolved when shared). If it now
+        // resolves elsewhere, the folder was replaced (e.g. by a link to the
+        // home directory): never follow it.
+        if sh.root != Path::new(&row.path) {
+            return Err(PErr::new(
+                "share_unavailable",
+                "the shared folder was moved or replaced on the owner's machine; the owner needs to share it again",
+            ));
+        }
+        Ok(sh.forbid(&self.paths.home))
     }
 
     fn on_redeem(
@@ -624,7 +664,7 @@ impl Node {
             fails.retain(|_, (_, since)| now() - *since < 600);
         }
         let inv = self.db().redeem_invite(token, &peer_s)?;
-        let Some(inv) = inv else {
+        let Some((inv, again)) = inv else {
             let mut fails = self.invite_failures.lock().unwrap_or_else(|p| p.into_inner());
             let e = fails.entry(peer).or_insert((0, now()));
             e.0 += 1;
@@ -637,6 +677,21 @@ impl Node {
             ));
         };
         let remote_name = clean_text(name, 64);
+        if again {
+            // The joiner's side failed to save the pairing and it retries:
+            // answer again with the access it has now (nothing new granted).
+            let db = self.db();
+            let grant = match &inv.share {
+                Some(share) => db.effective_grant(&peer_s, share)?.map(|g| GrantInfo {
+                    share: share.clone(),
+                    mode: g.mode,
+                    expires_at: g.expires_at,
+                }),
+                None => None,
+            };
+            db.audit(&peer_s, "join", inv.share.as_deref(), None, true, Some("invite answered again (retry)"));
+            return Ok(Resp::Invited { name: self.name.clone(), grant });
+        }
         let hint = inv.label.clone().unwrap_or_else(|| remote_name.clone());
         let (contact, grant) = {
             let db = self.db();
@@ -710,6 +765,11 @@ impl Node {
             return Err(PErr::new("too_large", "message data too large"));
         }
         let db = self.db();
+        // A retry of a message we already have is acknowledged even when
+        // the inbox is full (it adds nothing).
+        if db.has_message("in", peer, &id)? {
+            return Ok(Resp::Ok);
+        }
         if db.unread_from(peer)? >= MAX_UNREAD_PER_PEER {
             return Err(PErr::new(
                 "rate_limited",
@@ -1010,7 +1070,7 @@ impl Node {
                         format!("writes are limited to {MAX_WRITE_BYTES} bytes"),
                     ));
                 }
-                if free_space(&sh.root).is_some_and(|free| free < len.saturating_add(MIN_FREE_BYTES)) {
+                if has_room(&sh.root, len) == Some(false) {
                     return Err(PErr::new("no_space", "the owner's disk is too full for this write"));
                 }
                 Ok((sh.prepare_write(path)?, sh))
@@ -1026,6 +1086,8 @@ impl Node {
         };
         // Short temp name: `.<name>.<suffix>` could exceed the 255-byte limit.
         let tmp = target.with_file_name(format!(".agentdove-tmp-{}", new_id()));
+        // Recorded so a crash cannot leave it in the user's folder for good.
+        let _ = self.db().add_temp(&tmp.to_string_lossy());
         // An overwritten file keeps its permissions (a private file stays private).
         let mode = std::fs::symlink_metadata(&target)
             .ok()
@@ -1043,6 +1105,7 @@ impl Node {
         let mut f = match opened {
             Ok(f) => f,
             Err(e) => {
+                self.db().remove_temp(&tmp.to_string_lossy());
                 let err = if e.kind() == std::io::ErrorKind::PermissionDenied {
                     PErr::new("permission_denied", "the owner's machine does not allow writing there")
                 } else {
@@ -1054,16 +1117,17 @@ impl Node {
             }
         };
         // Every way out (peer hung up, refusal, error, cancelled task) deletes
-        // the temp file unless it was renamed into place.
-        struct TempFile(Option<PathBuf>);
-        impl Drop for TempFile {
+        // the temp file unless it was renamed into place, then forgets it.
+        struct TempFile<'a>(&'a Node, Option<PathBuf>, String);
+        impl Drop for TempFile<'_> {
             fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
+                if let Some(p) = self.1.take() {
                     let _ = std::fs::remove_file(p);
                 }
+                self.0.db().remove_temp(&self.2);
             }
         }
-        let mut guard = TempFile(Some(tmp.clone()));
+        let mut guard = TempFile(self, Some(tmp.clone()), tmp.to_string_lossy().into_owned());
         write_frame(send, &Resp::Ready).await?;
         let result: Result<()> = async {
             // Bound how long a peer may hold the upload open: no stalls longer
@@ -1097,8 +1161,12 @@ impl Node {
                 false,
                 Some(&format!("{e:#}")),
             );
-            write_frame(send, &PErr::new("incomplete", "upload was incomplete").into_resp())
-                .await?;
+            let err = if is_enospc(&e) {
+                PErr::new("no_space", "the owner's disk ran out of space during the upload")
+            } else {
+                PErr::new("incomplete", "upload was incomplete")
+            };
+            write_frame(send, &err.into_resp()).await?;
             return Ok(());
         }
         // Access may have been revoked, the peer removed or the share
@@ -1133,7 +1201,7 @@ impl Node {
             write_frame(send, &err.into_resp()).await?;
             return Ok(());
         }
-        guard.0 = None;
+        guard.1 = None;
         self.db().audit(
             peer,
             "write",
@@ -1156,7 +1224,7 @@ impl Node {
         if !meta.is_file() || meta.len() > MAX_BACKUP_BYTES {
             return None;
         }
-        if free_space(&self.paths.home).is_none_or(|free| free < meta.len().saturating_add(MIN_FREE_BYTES)) {
+        if has_room(&self.paths.home, meta.len()) != Some(true) {
             return None;
         }
         let stamp = self.paths.backups().join(&sh.name).join(format!("{}-{}", now(), new_id()));
@@ -1210,7 +1278,12 @@ impl Node {
                     bail!("the requesting peer was removed");
                 }
                 let mode = mode.unwrap_or(req.mode).min(req.mode);
-                let g = db.add_grant(&req.peer, &req.share, mode, expires_at)?;
+                // Access they already hold (e.g. read until a date) is not
+                // replaced by an equal or weaker grant without an end.
+                let g = match db.effective_grant(&req.peer, &req.share)? {
+                    Some(existing) if existing.mode >= mode && expires_at.is_none() => existing,
+                    _ => db.add_grant(&req.peer, &req.share, mode, expires_at)?,
+                };
                 db.set_request_status(id, "approved")?;
                 db.audit(&req.peer, "approve", Some(&req.share), None, true, Some(mode.as_str()));
                 (req, Some(g))
@@ -1222,12 +1295,22 @@ impl Node {
         };
         let (body, data) = match &grant {
             Some(g) => (
-                format!(
-                    "Approved your request: you now have {} access to share '{}'{}.",
-                    g.mode,
-                    g.share,
-                    expiry_text(g.expires_at)
-                ),
+                if g.mode < req.mode {
+                    format!(
+                        "Approved your request with {} access only (you asked for {}) to share '{}'{}.",
+                        g.mode,
+                        req.mode,
+                        g.share,
+                        expiry_text(g.expires_at)
+                    )
+                } else {
+                    format!(
+                        "Approved your request: you now have {} access to share '{}'{}.",
+                        g.mode,
+                        g.share,
+                        expiry_text(g.expires_at)
+                    )
+                },
                 json!({"type": "access_decision", "request_id": req.remote_id, "share": g.share,
                        "decision": "approved", "mode": g.mode, "expires_at": g.expires_at}),
             ),
@@ -1259,14 +1342,24 @@ impl Node {
     ) -> Result<Value> {
         let (id, name) = self.resolve_peer(peer)?;
         let id_s = id.to_string();
-        let g = {
+        let (g, replaced) = {
             let db = self.db();
             if db.share(share)?.is_none() {
                 bail!("no share named '{share}'");
             }
+            // A grant sets the peer's access to this share: what it had before
+            // (e.g. permanent access, when this one expires) ends now.
+            let replaced: Vec<crate::store::GrantRow> = db
+                .active_grants(Some(&id_s))?
+                .into_iter()
+                .filter(|g| g.share == share)
+                .collect();
+            for old in &replaced {
+                db.revoke_grant(&old.id)?;
+            }
             let g = db.add_grant(&id_s, share, mode, expires_at)?;
             db.audit(&id_s, "grant", Some(share), None, true, Some(mode.as_str()));
-            g
+            (g, replaced)
         };
         self.queue_message(
             &id_s,
@@ -1279,7 +1372,11 @@ impl Node {
             ),
             Some(json!({"type": "grant_issued", "share": share, "mode": mode, "expires_at": expires_at})),
         );
-        Ok(json!({"grant": g, "peer": name}))
+        let replaced: Vec<Value> = replaced
+            .iter()
+            .map(|r| json!({"id": r.id, "mode": r.mode, "expires_at": r.expires_at}))
+            .collect();
+        Ok(json!({"grant": g, "peer": name, "replaced": replaced}))
     }
 
     pub fn revoke(self: &Arc<Self>, grant_id: &str) -> Result<Value> {
@@ -1304,7 +1401,33 @@ impl Node {
             format!("Revoked your {} access to share '{}'.", g.mode, g.share),
             Some(data),
         );
-        Ok(json!({"revoked": grant_id, "peer": self.peer_label(&g.peer), "share": g.share}))
+        Ok(json!({"revoked": grant_id, "peer": self.peer_label(&g.peer), "share": g.share, "mode": g.mode,
+                  "remaining": remaining.map(|r| r.mode)}))
+    }
+
+    /// Stops sharing a folder: all access to it ends, and the peers who had
+    /// some are told (like `revoke`).
+    pub fn remove_share(self: &Arc<Self>, name: &str) -> Result<Value> {
+        let holders: HashSet<String> = self
+            .db()
+            .active_grants(None)?
+            .into_iter()
+            .filter(|g| g.share == name)
+            .map(|g| g.peer)
+            .collect();
+        if !self.db().remove_share(name)? {
+            bail!("no share named '{name}'");
+        }
+        self.db().audit("local", "share_remove", Some(name), None, true, None);
+        for peer in &holders {
+            self.queue_message(
+                peer,
+                "event",
+                format!("Stopped sharing '{name}'; your access to it ended."),
+                Some(json!({"type": "grant_revoked", "share": name})),
+            );
+        }
+        Ok(json!({"removed": name, "notified": holders.len()}))
     }
 
     // =====================================================================
@@ -1465,7 +1588,7 @@ impl Node {
         path: &str,
         recursive: bool,
         limit: usize,
-    ) -> Result<(Vec<Entry>, bool)> {
+    ) -> Result<(Vec<Entry>, bool, Vec<crate::proto::Skip>)> {
         let (id, name) = self.resolve_peer(who)?;
         let req = Req::List {
             share: share.into(),
@@ -1474,7 +1597,7 @@ impl Node {
             limit,
         };
         match self.rpc(id, &req).await? {
-            Resp::Entries { entries, truncated } => Ok((entries, truncated)),
+            Resp::Entries { entries, truncated, skipped } => Ok((entries, truncated, skipped)),
             other => Err(self.remote_err(&name, other)),
         }
     }
@@ -1545,7 +1668,7 @@ impl Node {
             .with_context(|| format!("opening {}", target.root.display()))?;
         let shown = target.display();
         if entry.kind == "dir" {
-            let (entries, truncated) = self
+            let (entries, truncated, left_out) = self
                 .remote_list(who, share, path, true, MAX_LIST_ENTRIES)
                 .await?;
             let base = crate::sandbox::normalize_rel(path)
@@ -1577,8 +1700,16 @@ impl Node {
             let mut files = 0u64;
             let mut bytes = 0u64;
             let mut skipped = Vec::new();
+            // What the owner could not list is missing here too: say so.
+            let under = |p: &str| -> String {
+                if base.is_empty() { p.to_string() } else { p.strip_prefix(&format!("{base}/")).unwrap_or(p).to_string() }
+            };
+            for s in &left_out {
+                skipped.push(format!("{}: {}", clean_text(&under(&s.path), 300), clean_text(&s.reason, 200)));
+            }
+            let not_followed: HashSet<&str> = left_out.iter().map(|s| s.path.as_str()).collect();
             // Empty directories come along too.
-            for e in entries.iter().filter(|e| e.kind == "dir") {
+            for e in entries.iter().filter(|e| e.kind == "dir" && !not_followed.contains(e.path.as_str())) {
                 let sub = if base.is_empty() { Some(e.path.as_str()) } else { e.path.strip_prefix(&format!("{base}/")) };
                 if let Some(comps) = sub.and_then(|s| local_write_rel(s).ok()) {
                     let _ = dest.walk(&comps, true);
@@ -1603,7 +1734,8 @@ impl Node {
                 let comps = match local_write_rel(sub) {
                     Ok(c) => c,
                     Err(err) => {
-                        skipped.push(clean_text(&err.to_string(), 300));
+                        let shown = clean_text(&crate::sandbox::shown_name(sub), 300);
+                        skipped.push(format!("{shown}: {}", clean_text(&err.to_string(), 200)));
                         continue;
                     }
                 };
@@ -1667,6 +1799,11 @@ impl Node {
                         files += 1;
                         bytes += n;
                     }
+                    Ok(Fetched::Unrecorded(n, why)) => {
+                        files += 1;
+                        bytes += n;
+                        skipped.push(format!("{sub}: {}", unrecorded(&why)));
+                    }
                     Ok(Fetched::Unchanged) => unchanged += 1,
                     Ok(Fetched::Kept(why)) => skipped.push(format!("{sub}: {why}")),
                     Err(err) => skipped.push(format!("{sub}: {}", clean_text(&format!("{err:#}"), 300))),
@@ -1702,6 +1839,7 @@ impl Node {
                 .await?
             {
                 Fetched::Bytes(n) => (1u64, 0u64, n, vec![]),
+                Fetched::Unrecorded(n, why) => (1, 0, n, vec![format!("{fname}: {}", unrecorded(&why))]),
                 Fetched::Unchanged => (0, 1, 0, vec![]),
                 Fetched::Kept(why) => (0, 0, 0, vec![format!("{fname}: {why}")]),
             };
@@ -1772,7 +1910,7 @@ impl Node {
                 ));
             }
             Some((Kind::File, ..)) if !overwrite => {
-                bail!("already exists (pass overwrite to replace it)")
+                bail!("already exists here (use sync to refresh it, or overwrite to replace it)")
             }
             Some((Kind::File, ..)) | None => {}
             Some(_) => bail!("destination exists and is not a regular file"),
@@ -1785,13 +1923,20 @@ impl Node {
             let tag = &blake3::hash(fname.as_bytes()).to_hex()[..16];
             (format!(".agentdove-{tag}.partial"), format!(".agentdove-{tag}.partial.json"))
         };
-        let want = json!({"size": entry.size, "mtime": entry.mtime, "share": share, "path": rpath, "peer": id.to_string()})
-            .to_string();
+        let want_v = json!({"size": entry.size, "mtime": entry.mtime, "share": share, "path": rpath, "peer": id.to_string()});
+        let want = want_v.to_string();
         for attempt in 0..2 {
             // Resume only from a partial file we created ourselves (matching
             // marker, a single link, not a symlink); otherwise start fresh.
+            // Compared as JSON: versions differ in key order.
             let mut resumed = None;
-            if attempt == 0 && leaf.read_small(&marker, 4096).ok().as_deref() == Some(want.as_bytes()) {
+            let marker_ok = || {
+                leaf.read_small(&marker, 4096)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| v == want_v)
+            };
+            if attempt == 0 && marker_ok() {
                 if let Ok(f) = leaf.open_file(&partial, libc::O_WRONLY | libc::O_APPEND, 0) {
                     let m = f.metadata()?;
                     if m.nlink() == 1 && m.len() <= entry.size {
@@ -1911,7 +2056,9 @@ impl Node {
             }
             let _ = leaf.remove(&marker);
             if let Ok(Some((Kind::File, size, mtime))) = leaf.stat(fname) {
-                let _ = self.db().record_download(&record_key, size, mtime);
+                if let Err(e) = self.db().record_download(&record_key, size, mtime) {
+                    return Ok(Fetched::Unrecorded(size, clean_text(&format!("{e:#}"), 200)));
+                }
             }
             return Ok(Fetched::Bytes(size));
         }
@@ -1938,6 +2085,13 @@ impl Node {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
+        // A retry of a file we already have (our answer got lost) is
+        // acknowledged before any capacity check: refusing it would leave
+        // the sender retrying a file that already arrived.
+        if valid_msg_id(id) && self.db().has_message("in", peer, id)? {
+            write_frame(send, &Resp::Written { size: len }).await?;
+            return Ok(());
+        }
         let checked: PResult<String> = (|| {
             if !valid_msg_id(id) {
                 return Err(PErr::new("bad_request", "invalid message id"));
@@ -1950,15 +2104,18 @@ impl Node {
                 return Err(PErr::new("invalid_path", "a file name must not contain '/'"));
             }
             if len > MAX_ATTACHMENT_BYTES {
-                return Err(PErr::new("too_large", "files sent to an inbox are limited to 100 MiB; share a folder instead"));
+                return Err(PErr::new(
+                    "too_large",
+                    "files sent to an inbox are limited to 100 MiB; for bigger files the owner shares a folder and the peer fetches them",
+                ));
             }
             if note.len() > MAX_MESSAGE_BYTES {
-                return Err(PErr::new("too_large", "note too long"));
+                return Err(PErr::new("too_large", format!("the note is longer than {MAX_MESSAGE_BYTES} bytes")));
             }
             if self.db().unread_from(peer)? >= MAX_UNREAD_PER_PEER {
                 return Err(PErr::new("rate_limited", "the recipient's inbox is full"));
             }
-            if free_space(&self.paths.home).is_some_and(|free| free < len.saturating_add(MIN_FREE_BYTES)) {
+            if has_room(&self.paths.home, len) == Some(false) {
                 return Err(PErr::new("no_space", "the recipient's disk is too full"));
             }
             // Reserve last, so every early return above leaves nothing reserved.
@@ -2033,7 +2190,12 @@ impl Node {
         if let Err(e) = result {
             let _ = std::fs::remove_dir_all(&dir);
             self.db().audit(peer, "send_file", None, Some(&fname), false, Some(&format!("{e:#}")));
-            write_frame(send, &PErr::new("incomplete", "upload was incomplete").into_resp()).await?;
+            let err = if is_enospc(&e) {
+                PErr::new("no_space", "the recipient's disk ran out of space")
+            } else {
+                PErr::new("incomplete", "upload was incomplete")
+            };
+            write_frame(send, &err.into_resp()).await?;
             return Ok(());
         }
         std::fs::rename(&tmp, &target)?;
@@ -2091,8 +2253,8 @@ impl Node {
             .map_err(|e| PErr::from(anyhow!(e)))?;
         let ok = res.is_ok();
         self.db().audit(peer, "search", Some(&share), None, ok, Some(&audit_q));
-        let (matches, truncated, files_scanned) = res?;
-        Ok(Resp::Matches { matches, truncated, files_scanned })
+        let (matches, truncated, files_scanned, incomplete) = res?;
+        Ok(Resp::Matches { matches, truncated, files_scanned, incomplete })
     }
 
     fn outbox_dir(&self, msg_id: &str) -> PathBuf {
@@ -2134,9 +2296,16 @@ impl Node {
             }
         }
         let f = tokio::fs::File::from_std(file);
-        let n = tokio::io::copy(&mut f.take(len), &mut s)
-            .await
-            .map_err(|e| PushErr::Retry(net_err(peer_name, &anyhow!(e))))?;
+        let n = match tokio::io::copy(&mut f.take(len), &mut s).await {
+            Ok(n) => n,
+            Err(e) => {
+                // The recipient may have stopped the upload and said why.
+                if let Some(resp @ Resp::Err { .. }) = answer_after_failure(&mut r).await {
+                    return Err(PushErr::Retry(self.remote_err(peer_name, resp)));
+                }
+                return Err(PushErr::Retry(net_err(peer_name, &anyhow!(e))));
+            }
+        };
         if n != len {
             return Err(PushErr::Refused(anyhow!("the file changed size while sending")));
         }
@@ -2147,6 +2316,11 @@ impl Node {
             .map_err(|e| PushErr::Retry(net_err(peer_name, &e)))?;
         match resp {
             Resp::Written { size } => Ok(size),
+            // Passing trouble on the recipient's side (disk filled up, the
+            // transfer broke): send again later.
+            Resp::Err { ref code, .. } if matches!(code.as_str(), "rate_limited" | "no_space" | "busy" | "incomplete") => {
+                Err(PushErr::Retry(self.remote_err(peer_name, resp)))
+            }
             other => Err(PushErr::Refused(self.remote_err(peer_name, other))),
         }
     }
@@ -2206,9 +2380,23 @@ impl Node {
             }
             Err(PushErr::Refused(e)) => Err(e),
             Err(PushErr::Retry(e)) => {
-                if dir_size(&self.paths.home.join("outbox")) + len > MAX_OUTBOX_BYTES {
-                    bail!("{peer_name} is not reachable and the outbox is full ({e:#})");
+                // Check and reserve together, so parallel sends cannot all
+                // pass the limit before any of them has written its copy.
+                {
+                    let mut r = self.outbox_reserved.lock().unwrap_or_else(|p| p.into_inner());
+                    if dir_size(&self.paths.home.join("outbox")) + *r + len > MAX_OUTBOX_BYTES {
+                        bail!("{peer_name} is not reachable and the outbox is full ({e:#})");
+                    }
+                    *r += len;
                 }
+                struct Unreserve<'a>(&'a Node, u64);
+                impl Drop for Unreserve<'_> {
+                    fn drop(&mut self) {
+                        let mut r = self.0.outbox_reserved.lock().unwrap_or_else(|p| p.into_inner());
+                        *r = r.saturating_sub(self.1);
+                    }
+                }
+                let unreserve = Unreserve(self, len);
                 let dir = self.outbox_dir(&msg_id);
                 std::fs::create_dir_all(&dir)?;
                 file.seek(std::io::SeekFrom::Start(0))?;
@@ -2223,6 +2411,8 @@ impl Node {
                     bail!("the file changed size while queueing it");
                 }
                 self.db().add_message(&row(false, len))?;
+                // The copy is on disk now and counted by dir_size.
+                drop(unreserve);
                 self.outbox_kick.notify_one();
                 if behind {
                     // Interrupted while waiting (Ctrl-C): withdraw the queued file.
@@ -2358,11 +2548,27 @@ impl Node {
             .with_context(|| format!("opening {}", target.root.display()))?;
         let (leaf, name, shown) = file_target(&root, target, &comps[0])?;
         match leaf.kind(&name)? {
-            Some((Kind::File, _)) if !overwrite => bail!("{shown} already exists (pass overwrite to replace it)"),
+            Some((Kind::File, _)) if !overwrite => {
+                bail!("{shown} already exists (choose another destination, or pass overwrite to replace it)")
+            }
             Some((Kind::File, _)) | None => {}
             Some(_) => bail!("{shown} exists and is not a regular file"),
         }
         let tmp = format!(".agentdove-tmp-{}", new_id());
+        // Recorded so a crash cannot leave it behind for good.
+        let tmp_key = leaf.real_path().ok().map(|d| d.join(&tmp).to_string_lossy().into_owned());
+        if let Some(k) = &tmp_key {
+            let _ = self.db().add_temp(k);
+        }
+        struct Forget<'a>(&'a Node, Option<String>);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                if let Some(k) = &self.1 {
+                    self.0.db().remove_temp(k);
+                }
+            }
+        }
+        let _forget = Forget(self, tmp_key);
         let mut out = leaf.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
         let n = std::io::copy(&mut src, &mut out);
         let n = match n {
@@ -2409,9 +2615,9 @@ impl Node {
             max_results,
         };
         match self.rpc(id, &req).await? {
-            Resp::Matches { matches, truncated, files_scanned } => Ok(json!({
+            Resp::Matches { matches, truncated, files_scanned, incomplete } => Ok(json!({
                 "peer": name, "share": share, "query": query, "matches": matches,
-                "truncated": truncated, "files_scanned": files_scanned,
+                "truncated": truncated, "files_scanned": files_scanned, "incomplete": incomplete,
             })),
             other => Err(self.remote_err(&name, other)),
         }
@@ -2442,15 +2648,23 @@ impl Node {
             let _ = s.finish();
             return Err(self.remote_err(&name, resp));
         }
-        let lost = |e: std::io::Error| net_err(&name, &anyhow!(e));
-        match source {
-            WriteSource::Bytes(b) => s.write_all(&b).await.map_err(|e| lost(e.into()))?,
+        let sent: std::io::Result<u64> = match source {
+            WriteSource::Bytes(b) => s.write_all(&b).await.map(|_| len).map_err(|e| e.into()),
             WriteSource::File(f) => {
                 let f = tokio::fs::File::from_std(f);
-                let n = tokio::io::copy(&mut f.take(len), &mut s).await.map_err(lost)?;
-                if n != len {
-                    bail!("the file changed size while uploading");
+                tokio::io::copy(&mut f.take(len), &mut s).await
+            }
+        };
+        match sent {
+            Ok(n) if n != len => bail!("the file changed size while uploading"),
+            Ok(_) => {}
+            Err(e) => {
+                // The owner may have stopped the upload and said why (e.g.
+                // its disk filled up): show that, not a network error.
+                if let Some(resp @ Resp::Err { .. }) = answer_after_failure(&mut r).await {
+                    return Err(self.remote_err(&name, resp));
                 }
+                return Err(net_err(&name, &anyhow!(e)));
             }
         }
         s.finish().map_err(|e| net_err(&name, &anyhow!(e)))?;
@@ -2942,8 +3156,8 @@ impl Node {
             bail!("--for names a single peer; it cannot be combined with --uses");
         }
         if let Some(l) = &label {
-            if !crate::config::valid_name(l) {
-                bail!("invalid peer name {l:?} (use lowercase letters, digits, - and _)");
+            if !crate::config::valid_peer_name(l) {
+                bail!("invalid peer name {l:?}: {}", crate::config::name_rule(l));
             }
         }
         if !(60..=30 * 86400).contains(&ttl_secs) {
@@ -2970,8 +3184,8 @@ impl Node {
             bail!("this is your own invite code");
         }
         if let Some(n) = &as_name {
-            if !crate::config::valid_name(n) {
-                bail!("invalid peer name {n:?} (use lowercase letters, digits, - and _)");
+            if !crate::config::valid_peer_name(n) {
+                bail!("invalid peer name {n:?}: {}", crate::config::name_rule(n));
             }
             if let Some(c) = self.db().contact_by_name(n)? {
                 if c.id != id.to_string() {
@@ -3075,6 +3289,24 @@ pub fn valid_msg_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Whether an error was caused by a full disk.
+fn is_enospc(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(libc::ENOSPC))
+}
+
+/// After an upload broke off, the answer the other side sent first, if any.
+async fn answer_after_failure(r: &mut RecvStream) -> Option<Resp> {
+    tokio::time::timeout(Duration::from_secs(5), read_frame::<_, Resp>(r)).await.ok()?.ok()
+}
+
+/// The warning for a download whose record could not be saved.
+fn unrecorded(why: &str) -> String {
+    format!(
+        "downloaded, but agentdove could not record the download ({why}); until a later sync records it, a sync keeps this copy instead of updating it (run the sync again)"
+    )
+}
+
 fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -3092,20 +3324,27 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Owner-side search: file names and text lines, within strict budgets.
-fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResult<(Vec<Match>, bool, u64)> {
+fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResult<(Vec<Match>, bool, u64, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
     const MAX_FILE: u64 = 4 * 1024 * 1024;
     const MAX_TOTAL: u64 = 256 * 1024 * 1024;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let (entries, listing_truncated) = sh.list(path, true, 20_000)?;
+    let listing = sh.list(path, true, 200_000)?;
     let mut out = Vec::new();
     let mut scanned = 0u64;
     let mut bytes = 0u64;
-    let mut truncated = listing_truncated;
+    // `incomplete`: not every file was searched; `truncated`: more matches
+    // than returned (older clients only read this one, so it covers both).
+    let mut incomplete = listing.truncated;
+    let mut truncated = false;
     let clip = |t: &str| -> String { t.trim().chars().take(300).collect() };
-    'files: for e in &entries {
-        if out.len() >= max || std::time::Instant::now() > deadline || bytes > MAX_TOTAL {
+    'files: for e in &listing.entries {
+        if out.len() >= max {
             truncated = true;
+            break;
+        }
+        if std::time::Instant::now() > deadline || bytes > MAX_TOTAL {
+            incomplete = true;
             break;
         }
         if re.is_match(&e.path) {
@@ -3143,7 +3382,7 @@ fn search_share(sh: &Share, path: &str, re: &regex::Regex, max: usize) -> PResul
             }
         }
     }
-    Ok((out, truncated, scanned))
+    Ok((out, truncated || incomplete, scanned, incomplete))
 }
 
 /// Copies until EOF, aborting if no data arrives for `idle`. Read-side
@@ -3248,9 +3487,10 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "busy" => ("busy", "the peer is busy; try again"),
         "not_paired" => ("not_paired", "the peer does not know you (never paired, or you were removed)"),
         "invalid_invite" => ("invalid_invite", "invite code is invalid, expired or already used"),
-        "share_unavailable" => ("share_unavailable", "the shared folder is currently unavailable on the peer"),
+        "share_unavailable" => ("share_unavailable", "the shared folder is currently unavailable on the peer (moved, replaced, or on a disconnected drive)"),
         "no_space" => ("no_space", "the peer's disk is too full"),
         "revoked" => ("revoked", "access was revoked during the transfer"),
+        "expired" => ("expired", "your access to this share has ended; ask the owner again with request_access"),
         "bad_request" => ("bad_request", "the peer rejected the request as malformed"),
         "internal" => ("internal", "the peer hit an internal error"),
         "io_error" => ("io_error", "the peer hit a file system error"),
@@ -3431,15 +3671,15 @@ mod tests {
         let sh = Share::open("s", &root, &[]).unwrap();
         let re = |p: &str, ci: bool| regex::RegexBuilder::new(p).case_insensitive(ci).build().unwrap();
 
-        let (m, truncated, _) = search_share(&sh, "", &re("launch", true), 100).unwrap();
-        assert!(!truncated);
+        let (m, truncated, _, incomplete) = search_share(&sh, "", &re("launch", true), 100).unwrap();
+        assert!(!truncated && !incomplete);
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!((m[0].path.as_str(), m[0].line), ("docs/notes.md", 2));
-        let (m, _, _) = search_share(&sh, "", &re("launch", false), 100).unwrap();
+        let (m, ..) = search_share(&sh, "", &re("launch", false), 100).unwrap();
         assert!(m.is_empty(), "case-sensitive");
-        let (m, _, _) = search_share(&sh, "", &re("notes", true), 100).unwrap();
+        let (m, ..) = search_share(&sh, "", &re("notes", true), 100).unwrap();
         assert_eq!(m[0].line, 0, "file-name match");
-        let (m, _, _) = search_share(&sh, "", &re(r"Oct \d+", true), 100).unwrap();
+        let (m, ..) = search_share(&sh, "", &re(r"Oct \d+", true), 100).unwrap();
         assert_eq!(m.len(), 1);
         assert!(search_share(&sh, "../", &re("x", true), 10).is_err());
         // Pathological patterns stay linear-time in the regex crate.

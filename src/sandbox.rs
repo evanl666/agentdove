@@ -16,7 +16,42 @@ use std::{
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::proto::Entry;
+use crate::proto::{Entry, Skip};
+
+/// Deepest path (in components) a peer may name.
+pub const MAX_DEPTH: usize = 64;
+/// Most left-out entries one listing reports.
+const MAX_SKIPS: usize = 200;
+
+/// A listing, and the entries it had to leave out (so a download can say
+/// what it is missing instead of silently omitting it).
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub truncated: bool,
+    pub skipped: Vec<Skip>,
+}
+
+/// Why an entry could not be read (fixed text: OS messages may name paths).
+fn unreadable(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::EACCES) | Some(libc::EPERM) => "could not be read on the owner's machine (permission denied)",
+        Some(libc::ENAMETOOLONG) => "could not be read: the path is too long",
+        _ => "could not be read on the owner's machine",
+    }
+}
+
+/// A file name made safe to show: control and bidi characters escaped.
+pub fn shown_name(name: &str) -> String {
+    let mut s = String::new();
+    for c in name.chars() {
+        if c.is_control() || crate::proto::is_bidi_control(c) {
+            s.extend(c.escape_unicode());
+        } else {
+            s.push(c);
+        }
+    }
+    s
+}
 
 pub const DEFAULT_EXCLUDES: &[&str] = &[
     "**/.git",
@@ -214,7 +249,8 @@ pub fn normalize_rel(rel: &str) -> SResult<Vec<String>> {
     if rel.len() > 4096 {
         return Err(SandboxError::new("invalid_path", "path is too long"));
     }
-    if rel.contains('\\') || rel.chars().any(|c| c.is_control()) {
+    // Bidi controls make a name display differently than it is (e.g. "invoice" U+202E "fdp.exe").
+    if rel.contains('\\') || rel.chars().any(|c| c.is_control() || crate::proto::is_bidi_control(c)) {
         return Err(SandboxError::new(
             "invalid_path",
             "path contains a forbidden character",
@@ -233,7 +269,7 @@ pub fn normalize_rel(rel: &str) -> SResult<Vec<String>> {
             p => out.push(p.to_string()),
         }
     }
-    if out.len() > 64 {
+    if out.len() > MAX_DEPTH {
         return Err(SandboxError::new("invalid_path", "path is too deep"));
     }
     Ok(out)
@@ -368,56 +404,94 @@ impl Share {
         Ok(r)
     }
 
-    pub fn list(&self, rel: &str, recursive: bool, limit: usize) -> SResult<(Vec<Entry>, bool)> {
+    pub fn list(&self, rel: &str, recursive: bool, limit: usize) -> SResult<Listing> {
         let start = self.resolve_existing(rel)?;
         if start.meta.is_file() {
-            return Ok((vec![start.entry()], false));
+            return Ok(Listing { entries: vec![start.entry()], truncated: false, skipped: Vec::new() });
         }
         let mut entries = Vec::new();
         let mut truncated = false;
+        let mut skipped = Vec::new();
+        // Entries that exist but cannot be listed are reported (never
+        // excluded or forbidden ones: those stay invisible), so a download
+        // can say what it is missing.
+        let mut skip = |path: String, reason: &str| {
+            if skipped.len() < MAX_SKIPS {
+                skipped.push(Skip { path, reason: reason.to_string() });
+            } else if skipped.len() == MAX_SKIPS {
+                skipped.push(Skip { path: "…".into(), reason: "more entries were left out".into() });
+            }
+        };
         let mut stack = vec![(start.abs.clone(), start.rel.clone())];
         'outer: while let Some((dir, drel)) = stack.pop() {
+            let shown_dir = if drel.is_empty() { ".".to_string() } else { drel.clone() };
             let mut items: Vec<_> = match fs::read_dir(&dir) {
                 Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-                Err(_) => continue,
+                Err(e) => {
+                    skip(shown_dir, unreadable(&e));
+                    continue;
+                }
             };
             items.sort_by_key(|e| e.file_name());
             for de in items {
-                let Some(name) = de.file_name().to_str().map(|s| s.to_string()) else {
-                    continue;
+                let join = |name: &str| if drel.is_empty() { name.to_string() } else { format!("{drel}/{name}") };
+                let raw = de.file_name();
+                let name = match raw.to_str() {
+                    Some(n) if !n.contains('\\') && !n.chars().any(|c| c.is_control() || crate::proto::is_bidi_control(c)) => {
+                        n.to_string()
+                    }
+                    _ => {
+                        let lossy = raw.to_string_lossy();
+                        let comps: Vec<String> = join(&lossy).split('/').map(|s| s.to_string()).collect();
+                        if !self.is_excluded(&comps) && !self.is_forbidden(&de.path()) {
+                            skip(join(&shown_name(&lossy)), "unsupported file name (control or bidi characters, a backslash or invalid UTF-8)");
+                        }
+                        continue;
+                    }
                 };
-                if name.contains('\\') || name.chars().any(|c| c.is_control()) {
-                    continue;
-                }
-                let crel = if drel.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{drel}/{name}")
-                };
+                let crel = join(&name);
                 let comps: Vec<String> = crel.split('/').map(|s| s.to_string()).collect();
                 if self.is_excluded(&comps) || self.is_forbidden(&de.path()) {
                     continue;
                 }
-                let Ok(ft) = de.file_type() else { continue };
+                let Ok(ft) = de.file_type() else {
+                    skip(crel, "could not be read");
+                    continue;
+                };
                 let (meta, follow) = if ft.is_symlink() {
+                    // Links that lead outside the share, to hidden files or
+                    // nowhere stay invisible, like what they point to.
                     let Ok(canon) = fs::canonicalize(de.path()) else {
                         continue;
                     };
-                    match self.inside(&canon) {
-                        Some(real) if !self.is_excluded(&real) => {}
+                    let real = match self.inside(&canon) {
+                        Some(real) if !self.is_excluded(&real) => real,
                         _ => continue,
-                    }
+                    };
                     match fs::metadata(&canon) {
-                        Ok(m) => (m, false),
-                        Err(_) => continue,
+                        Ok(m) => {
+                            if recursive && m.is_dir() {
+                                let target = if real.is_empty() { ".".to_string() } else { real.join("/") };
+                                skip(crel.clone(), &format!("a link to the folder '{target}' in this share (not followed; fetch that folder instead)"));
+                            }
+                            (m, false)
+                        }
+                        Err(e) => {
+                            skip(crel, unreadable(&e));
+                            continue;
+                        }
                     }
                 } else {
                     match de.metadata() {
                         Ok(m) => (m, true),
-                        Err(_) => continue,
+                        Err(e) => {
+                            skip(crel, unreadable(&e));
+                            continue;
+                        }
                     }
                 };
                 if !meta.is_dir() && !meta.is_file() {
+                    skip(crel, "not a regular file or folder");
                     continue;
                 }
                 entries.push(Entry {
@@ -431,12 +505,17 @@ impl Share {
                     break 'outer;
                 }
                 if recursive && follow && meta.is_dir() {
-                    stack.push((de.path(), crel));
+                    if comps.len() >= MAX_DEPTH {
+                        skip(crel, "contents not listed: nested more than 64 folders deep");
+                    } else {
+                        stack.push((de.path(), crel));
+                    }
                 }
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok((entries, truncated))
+        skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Listing { entries, truncated, skipped })
     }
 
     /// Validates a write target, creating missing parent directories inside
@@ -648,13 +727,55 @@ mod tests {
     #[test]
     fn listing_hides_protected_and_escaping_entries() {
         let (_d, s) = setup();
-        let (entries, truncated) = s.list("", true, 100).unwrap();
-        let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
-        assert!(!truncated);
+        let l = s.list("", true, 100).unwrap();
+        let paths: Vec<_> = l.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(!l.truncated);
         assert_eq!(paths, vec!["alias.md", "docs", "docs/a.md", "docs/sub", "docs/sub/b.md"]);
-        let (entries, truncated) = s.list("", true, 2).unwrap();
-        assert!(truncated);
-        assert_eq!(entries.len(), 2);
+        // Links that lead outside or to hidden files stay invisible: not
+        // even reported as left out.
+        assert!(l.skipped.is_empty(), "{:?}", l.skipped);
+        let l = s.list("", true, 2).unwrap();
+        assert!(l.truncated);
+        assert_eq!(l.entries.len(), 2);
+    }
+
+    #[test]
+    fn listing_reports_what_it_leaves_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempdir::Dir::new();
+        let root = d.path().join("s");
+        fs::create_dir_all(root.join("real/sub")).unwrap();
+        fs::write(root.join("real/sub/r.txt"), "r").unwrap();
+        symlink(root.join("real"), root.join("linkdir")).unwrap();
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("locked/s.txt"), "s").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(root.join("nl\nname.txt"), "n").unwrap();
+        fs::write(root.join("hidden\n.env"), "SECRET").unwrap();
+        fs::write(root.join("report\u{202E}fdp.exe"), "b").unwrap();
+        let mut deep = root.join("deep");
+        for _ in 0..MAX_DEPTH {
+            deep = deep.join("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f.txt"), "f").unwrap();
+        let s = Share::open("s", &root, &[]).unwrap();
+        let l = s.list("", true, 1000).unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let why = |p: &str| l.skipped.iter().find(|k| k.path == p).map(|k| k.reason.clone());
+        assert!(why("linkdir").unwrap().contains("'real'"), "{:?}", l.skipped);
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(why("locked").unwrap().contains("permission denied"), "{:?}", l.skipped);
+        }
+        assert!(why("nl\\u{a}name.txt").unwrap().contains("unsupported file name"), "{:?}", l.skipped);
+        assert!(why("report\\u{202e}fdp.exe").is_some(), "bidi names are reported: {:?}", l.skipped);
+        assert!(l.entries.iter().all(|e| !e.path.contains('\u{202E}')), "nothing listed that cannot be read");
+        assert!(l.skipped.iter().all(|k| !k.path.contains("env")), "excluded names stay invisible");
+        let deepest = l.entries.iter().map(|e| e.path.split('/').count()).max().unwrap();
+        assert_eq!(deepest, MAX_DEPTH, "nothing listed that cannot be fetched");
+        assert!(l.skipped.iter().any(|k| k.reason.contains("64 folders deep")));
+        // A plain (non-recursive) listing does not complain about links.
+        assert!(s.list("", false, 1000).unwrap().skipped.iter().all(|k| k.path != "linkdir"));
     }
 
     #[test]
@@ -712,8 +833,9 @@ mod tests {
         let s = s.forbid(&state);
         assert_eq!(s.resolve_existing("state/state.db").err().unwrap().code, "not_found");
         assert_eq!(s.resolve_existing("state").err().unwrap().code, "not_found");
-        let (entries, _) = s.list("", true, 100).unwrap();
-        assert!(entries.iter().all(|e| !e.path.starts_with("state")));
+        let l = s.list("", true, 100).unwrap();
+        assert!(l.entries.iter().all(|e| !e.path.starts_with("state")));
+        assert!(l.skipped.iter().all(|k| !k.path.starts_with("state")));
         assert!(s.prepare_write("state/x").is_err());
     }
 

@@ -281,10 +281,15 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             recursive,
             limit,
         } => {
-            let (entries, truncated) = node
+            let (entries, truncated, skipped) = node
                 .remote_list(&peer, &share, &path, recursive, limit.unwrap_or(1000))
                 .await?;
-            Ok(json!({"peer": peer, "share": share, "path": path, "entries": entries, "truncated": truncated}))
+            // The peer's text: keep it plain.
+            let skipped: Vec<Value> = skipped
+                .iter()
+                .map(|s| json!({"path": crate::proto::clean_text(&s.path, 300), "reason": crate::proto::clean_text(&s.reason, 200)}))
+                .collect();
+            Ok(json!({"peer": peer, "share": share, "path": path, "entries": entries, "truncated": truncated, "skipped": skipped}))
         }
         Ctl::Read {
             peer,
@@ -382,7 +387,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     };
                     WriteSource::File(file)
                 }
-                _ => bail!("provide exactly one of content or source"),
+                _ => bail!("provide exactly one of content or source_path"),
             };
             node.remote_write(&peer, &share, &path, src).await
         }
@@ -483,6 +488,14 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             case_sensitive,
             max_results,
         } => {
+            // Checked here so the error says what to fix (the owner only
+            // answers "malformed request").
+            if query.trim().is_empty() {
+                bail!("the search query is empty");
+            }
+            if regex {
+                regex::Regex::new(&query).map_err(|e| anyhow!("invalid regular expression: {e}"))?;
+            }
             node.search(&peer, &share, &path, &query, regex, case_sensitive, max_results.unwrap_or(100))
                 .await
         }
@@ -526,7 +539,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             allow_broad,
         } => {
             if !crate::config::valid_name(&name) {
-                bail!("invalid share name {name:?} (use lowercase letters, digits, - and _)");
+                bail!("invalid share name {name:?}: {}", crate::config::name_rule(&name));
             }
             let root = fs::canonicalize(absolute(&path)?)
                 .map_err(|e| anyhow!("cannot share {path}: {e}"))?;
@@ -589,13 +602,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             }
             Ok(json!({"removed": id}))
         }
-        Ctl::ShareRemove { name } => {
-            if !node.db().remove_share(&name)? {
-                bail!("no share named '{name}'");
-            }
-            node.db().audit("local", "share_remove", Some(&name), None, true, None);
-            Ok(json!({"removed": name}))
-        }
+        Ctl::ShareRemove { name } => node.remove_share(&name),
         Ctl::Invite {
             share,
             mode,
@@ -652,8 +659,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         }
         Ctl::PeerRename { peer, new_name } => {
             let (id, _) = node.resolve_peer(&peer)?;
-            if !crate::config::valid_name(&new_name) {
-                bail!("invalid name {new_name:?}");
+            if !crate::config::valid_peer_name(&new_name) {
+                bail!("invalid name {new_name:?}: {}", crate::config::name_rule(&new_name));
             }
             let db = node.db();
             if db.contact_by_name(&new_name)?.is_some() {

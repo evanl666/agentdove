@@ -159,6 +159,13 @@ pub struct Entry {
     pub mtime: i64,
 }
 
+/// An entry a listing had to leave out, and why.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Skip {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Resp {
@@ -176,6 +183,10 @@ pub enum Resp {
     Entries {
         entries: Vec<Entry>,
         truncated: bool,
+        /// Entries left out (unreadable, unsupported names, links). Older
+        /// versions neither send nor read it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<Skip>,
     },
     Stat {
         entry: Entry,
@@ -194,8 +205,13 @@ pub enum Resp {
     },
     Matches {
         matches: Vec<Match>,
+        /// More results than were returned (or, from older versions, also
+        /// not every file searched).
         truncated: bool,
         files_scanned: u64,
+        /// Not every file was searched (share too large, time or size limit).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
     },
     AlreadyGranted {
         grant: GrantInfo,

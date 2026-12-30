@@ -52,7 +52,8 @@ pub async fn run(paths: Paths) -> Result<()> {
     };
     let cfg = config::load_config(&paths)?;
     let key = config::load_or_create_key(&paths)?;
-    let store = Store::open(&paths.db())?;
+    let store = Store::open(&paths.db()).with_context(|| format!("opening {}", paths.db().display()))?;
+    sweep_temps(&store);
     prune_backups(&paths, 14 * 86400);
 
     let mut builder = Endpoint::builder(presets::N0)
@@ -76,54 +77,40 @@ pub async fn run(paths: Paths) -> Result<()> {
     info!("agentdove node '{}' id {}", node.name, node.id());
 
     let listener = ipc::bind(&paths.socket())?;
-    let my_uid = unsafe { libc::getuid() };
-    {
+    let mut ipc_task = tokio::spawn(serve_ipc(listener, node.clone()));
+    // If the socket file disappears (deleted by hand or a cleanup tool), bind
+    // it again: otherwise the daemon keeps running but nothing can reach or
+    // stop it.
+    let watchdog = {
         let node = node.clone();
+        let sock = paths.socket();
         tokio::spawn(async move {
+            use std::os::unix::fs::MetadataExt;
+            let id = |p: &std::path::Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+            let mut bound = id(&sock);
+            let mut warned = false;
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if id(&sock).is_some() && id(&sock) == bound {
                     continue;
-                };
-                // Defense in depth on top of the 0600 socket permissions.
-                match stream.peer_cred() {
-                    Ok(c) if c.uid() == my_uid => {}
-                    _ => continue,
                 }
-                let node = node.clone();
-                tokio::spawn(async move {
-                    let resp = match ipc::read_request(&mut stream).await {
-                        Ok(ctl) => match if ctl.cancellable() {
-                            let fd = stream.as_raw_fd();
-                            tokio::select! {
-                                r = api::handle(&node, ctl) => r,
-                                _ = client_gone(fd) => return,
-                            }
-                        } else {
-                            api::handle(&node, ctl).await
-                        } {
-                            Ok(data) => CtlResp { ok: true, data, error: None },
-                            Err(e) => CtlResp {
-                                ok: false,
-                                data: serde_json::Value::Null,
-                                // Defense in depth: never pass control characters on.
-                                error: Some(crate::proto::clean_text(&format!("{e:#}"), 2000)),
-                            },
-                        },
-                        Err(e) => CtlResp {
-                            ok: false,
-                            data: serde_json::Value::Null,
-                            error: Some(format!("bad request: {e:#}")),
-                        },
-                    };
-                    use tokio::io::AsyncWriteExt;
-                    if let Ok(buf) = serde_json::to_vec(&resp) {
-                        let _ = stream.write_all(&buf).await;
-                        let _ = stream.shutdown().await;
+                match ipc::bind(&sock) {
+                    Ok(l) => {
+                        warn!("the control socket {} was removed; recreated it", sock.display());
+                        ipc_task.abort();
+                        ipc_task = tokio::spawn(serve_ipc(l, node.clone()));
+                        bound = id(&sock);
+                        warned = false;
                     }
-                });
+                    Err(e) if !warned => {
+                        warn!("could not recreate the control socket: {e:#}");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
             }
-        });
-    }
+        })
+    };
 
     tokio::spawn(node.clone().outbox_loop());
     tokio::spawn(node.clone().relay_guard(relay_count));
@@ -140,15 +127,82 @@ pub async fn run(paths: Paths) -> Result<()> {
     node.outbox_kick.notify_one();
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // A closed terminal (SIGHUP) stops cleanly too, instead of killing the
+    // daemon mid-transfer.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        _ = hup.recv() => {}
         _ = node.shutdown.notified() => {}
     }
     info!("shutting down");
+    watchdog.abort();
     let _ = std::fs::remove_file(paths.socket());
     let _ = tokio::time::timeout(Duration::from_secs(5), router.shutdown()).await;
     Ok(())
+}
+
+/// Answers local CLI / MCP requests on one listening socket.
+async fn serve_ipc(listener: tokio::net::UnixListener, node: Arc<Node>) {
+    let my_uid = unsafe { libc::getuid() };
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        // Defense in depth on top of the 0600 socket permissions.
+        match stream.peer_cred() {
+            Ok(c) if c.uid() == my_uid => {}
+            _ => continue,
+        }
+        let node = node.clone();
+        tokio::spawn(async move {
+            let resp = match ipc::read_request(&mut stream).await {
+                Ok(ctl) => match if ctl.cancellable() {
+                    let fd = stream.as_raw_fd();
+                    tokio::select! {
+                        r = api::handle(&node, ctl) => r,
+                        _ = client_gone(fd) => return,
+                    }
+                } else {
+                    api::handle(&node, ctl).await
+                } {
+                    Ok(data) => CtlResp { ok: true, data, error: None },
+                    Err(e) => CtlResp {
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        // Defense in depth: never pass control characters on.
+                        error: Some(crate::proto::clean_text(&format!("{e:#}"), 2000)),
+                    },
+                },
+                Err(e) => CtlResp {
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some(format!("bad request: {e:#}")),
+                },
+            };
+            use tokio::io::AsyncWriteExt;
+            if let Ok(buf) = serde_json::to_vec(&resp) {
+                let _ = stream.write_all(&buf).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+    }
+}
+
+/// Deletes temp files a crashed run left behind (uploads into shares, saves),
+/// recorded while they were written. Only our own `.agentdove-tmp-*` files.
+fn sweep_temps(store: &Store) {
+    for p in store.take_temps().unwrap_or_default() {
+        let p = std::path::Path::new(&p);
+        let ours = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".agentdove-tmp-"));
+        if ours && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+            match std::fs::remove_file(p) {
+                Ok(()) => info!("removed {} left by an interrupted transfer", p.display()),
+                Err(e) => warn!("could not remove {}: {e}", p.display()),
+            }
+        }
+    }
 }
 
 /// Resolves once the IPC client has gone away entirely (exited, killed,

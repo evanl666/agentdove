@@ -266,6 +266,19 @@ pub fn lock_held(paths: &Paths) -> bool {
     unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
 }
 
+/// Waits for a running daemon's socket to answer again (it recreates a
+/// deleted socket within seconds). False at once when no daemon holds the lock.
+pub async fn wait_socket(paths: &Paths, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while lock_held(paths) && tokio::time::Instant::now() < deadline {
+        if daemon_running(paths).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    daemon_running(paths).await
+}
+
 /// Waits for a stopping daemon to fully exit.
 pub async fn wait_stopped(paths: &Paths, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -353,6 +366,13 @@ pub async fn ensure_daemon(paths: &Paths) -> Result<()> {
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if lock_held(paths) {
+        bail!(
+            "an agentdove daemon holds {} but does not answer on {}; stop that process by hand, then retry",
+            paths.lock().display(),
+            paths.socket().display()
+        );
     }
     bail!(
         "agentdove daemon did not start within 20s; see {}",

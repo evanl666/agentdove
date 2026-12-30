@@ -9,8 +9,8 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN="$ROOT/target/release/agentdove"
-ADV="$ROOT/target/release/examples/adversary"
+BIN=${AGENTDOVE_BIN:-$ROOT/target/release/agentdove}
+ADV=${AGENTDOVE_ADV:-$ROOT/target/release/examples/adversary}
 T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-live}
 export AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 AGENTDOVE_NO_AUTOSETUP=1 AGENTDOVE_NO_AUTOSTART=1
 PASS=0
@@ -46,10 +46,11 @@ js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c d e f z r1 r2; do
+    for h in a b c d e f g z r1 r2; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
+    [ "$(uname)" = Darwin ] && [ -d "$T/vol" ] && hdiutil detach "$T/vol" -quiet 2>/dev/null
     true
 }
 trap cleanup EXIT
@@ -142,7 +143,8 @@ human d init --name dave >/dev/null
 human e init --name erin >/dev/null
 expect_out "multi-use invite: first machine" "Paired with" human c join "$MCODE"
 expect_out "multi-use invite: second machine" "Paired with" human d join "$MCODE"
-expect_out "same machine cannot reuse a multi-use code" "invalid, expired or already used" human c join "$MCODE"
+expect_out "a paired machine joining again is answered again" "Paired with" human c join "$MCODE"
+[ "$(sq "$T/a/state.db" "select count(*) from grants g join contacts c on c.id=g.peer where c.name='carol' and g.share='pub' and g.revoked=0")" = 1 ] && ok "...without a second grant" || bad "carol has several pub grants"
 expect_out "access from the invite expires" "carol can read, expires in" human a share ls
 expect_out "invite ls shows the remaining use" "read access to 'pub', 1 use\(s\) left" human a invite ls
 IID=$(human a --json invite ls | js "[i['id'] for i in d if i['share']=='pub'][0]")
@@ -256,7 +258,7 @@ expect_out "wait times out cleanly" "No new messages" agent b inbox --wait 1
 expect_out "search finds text in a peer's folder" "docs/notes.md:2: shared notes" agent b search alice out "shared notes"
 expect_no_out "search never reveals secret files" "hunter2|SECRET" agent b search alice out "hunter2"
 expect_out "regex search" "docs/notes.md" agent b search alice out "sha.ed n" --regex
-expect_out "invalid regex rejected" "malformed" agent b search alice out "(" --regex
+expect_out "invalid regex rejected" "invalid regular expression" agent b search alice out "(" --regex
 expect_out "search needs access" "no such share" agent b search alice hidden "x"
 expect "sync download" agent b fetch alice out docs -o "$T/work/sync" --sync
 expect_out "sync again: nothing to do" "Downloaded 0 file.*2 unchanged" agent b fetch alice out docs -o "$T/work/sync" --sync
@@ -475,7 +477,9 @@ if [ "$(uname)" = Darwin ]; then
     # Names differing only in case / Unicode form are one file on APFS.
     head -c $((300 * 1024 * 1024)) /dev/urandom >"$T/work/out/huge.bin" && mkdir -p "$T/work/cc"
     agent b fetch alice out huge.bin -o "$T/work/cc/Copy.bin" >"$T/cc1.log" 2>&1 &
-    CC=$!; sleep 0.3
+    CC=$!
+    # Start the second fetch while the first is downloading.
+    for _ in $(seq 1 100); do [ -e "$T/work/cc/Copy.bin.agentdove-partial" ] && break; sleep 0.02; done
     OUT=$(agent b fetch alice out huge.bin -o "$T/work/cc/copy.bin" 2>&1); wait "$CC"
     grep -q "already in progress" <<<"$OUT" && [ "$(sha "$T/work/cc/Copy.bin")" = "$(sha "$T/work/out/huge.bin")" ] \
         && ok "a second fetch to the same file under another case is refused, file intact" || bad "case-variant fetches: $OUT / $(cat "$T/cc1.log")"
@@ -665,6 +669,193 @@ rm -f "$T/work/out/cancel.bin"; rm -rf "$T/work/mcpproj"
 (cd "$T/work" && env "${UNSET[@]}" HOME="$T/tildehome" AGENTDOVE_HOME='~/.agentdove-x' "$BIN" init --name tilde >/dev/null 2>&1)
 [ -f "$T/tildehome/.agentdove-x/secret.key" ] && [ ! -e "$T/work/~" ] && ok "AGENTDOVE_HOME with ~ is expanded" || bad "~ not expanded"
 
+section "bug bash round 4 regressions"
+expect_out "'you' is a reserved name, and the error says so" "reserved" env "${UNSET[@]}" AGENTDOVE_HOME="$T/you" "$BIN" init --name you
+mkdir -p "$T/work/r4j" && echo j >"$T/work/r4j/j.txt"
+human a share "$T/work/r4j" --name r4j --no-invite >/dev/null && human a grant bob r4j --expires 3h >/dev/null
+agent b request alice r4j --write --reason "need to write" >/dev/null
+RID=$(human a --json requests | js "[r['id'] for r in d['incoming'] if r['share']=='r4j' and r['status']=='pending'][0]")
+expect_out "approving a write request read-only keeps the expiring access" "read access to 'r4j', ending in" human a approve "$RID" --read-only
+[ "$(human a --json grants | js "len([g for g in d['issued'] if g['share']=='r4j'])")" = 1 ] && ok "...without adding a second grant" || bad "r4j grants: $(human a --json grants)"
+expect_out "an empty search query is refused" "query is empty" agent b search alice r4j ""
+GID=$(human a --json grants | js "[g['id'] for g in d['issued'] if g['share']=='r4j'][0]")
+python3 -c "import sqlite3,time;c=sqlite3.connect('$T/a/state.db');c.execute('update grants set expires_at=? where id=?',(int(time.time())-10,'$GID'));c.commit()"
+expect_out "ended access is explained as ended" "access to this share has ended" agent b ls alice r4j
+human a grant bob r4j >/dev/null
+expect_out "share rm tells who had access" "1 peer\(s\) were told" human a share rm r4j
+for _ in $(seq 1 20); do grep -q "Stopped sharing 'r4j'" <<<"$(agent b inbox --peek --from alice)" && break; sleep 0.5; done
+expect_out "...and they hear it" "Stopped sharing 'r4j'" agent b inbox --from alice
+# A message given up after 7 days is reported to `inbox --from <peer> --wait`.
+human a stop >/dev/null
+agent b send alice "never delivered" >/dev/null 2>&1
+python3 -c "import sqlite3,time;c=sqlite3.connect('$T/b/state.db');c.execute(\"update messages set created_at=? where direction='out' and body='never delivered'\",(int(time.time())-8*86400,));c.commit()"
+human b stop >/dev/null; human b start >/dev/null
+expect_out "a give-up notice reaches inbox --from --wait" "could not be delivered within 7 days" agent b inbox --from alice --wait 30
+human a start >/dev/null; wait_online a; wait_online b
+# MCP output shows terminal escapes and bidi overrides as visible codes.
+mkdir -p "$T/work/r4" && echo hi >"$T/work/r4/f.txt"
+human a share "$T/work/r4" --name r4 --no-invite >/dev/null && human a grant bob r4 --write >/dev/null
+printf 'red \033[31mX\033[0m and \xe2\x80\xaeevil\n' >"$T/work/r4/esc.txt"
+cat >"$T/mcp4.py" <<'EOF2'
+import json, os, subprocess, sys
+home, bin_ = sys.argv[1:3]
+env = dict(os.environ); env["AGENTDOVE_HOME"] = home
+p = subprocess.Popen([bin_, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+def send(m): p.stdin.write((json.dumps(m) + "\n").encode()); p.stdin.flush()
+def wait_id(i):
+    while True:
+        m = json.loads(p.stdout.readline())
+        if m.get("id") == i: return m
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}}); wait_id(1)
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"peer": "alice", "share": "r4", "path": "esc.txt"}}})
+t = wait_id(2)["result"]["content"][0]["text"]
+good = "\x1b" not in t and "\u202e" not in t and "[U+001B]" in t and "[U+202E]" in t
+print(("PASS" if good else "FAIL") + "  " + repr(t[-120:]))
+p.kill()
+EOF2
+OUT=$(env "${UNSET[@]}" python3 "$T/mcp4.py" "$T/b" "$BIN" 2>&1)
+grep -q "^PASS" <<<"$OUT" && ok "mcp shows escapes and bidi overrides as visible codes" || bad "mcp sanitizing: $OUT"
+printf x >"$T/work/bidi.txt"
+expect_out "a file name with a bidi override is refused" "invalid or unsafe path" agent b put alice r4 "$T/work/bidi.txt" "$(printf 'evil\xe2\x80\xaetxt.sh')"
+# A share folder replaced by a link (here: to a fake home) is never followed.
+mkdir -p "$T/work/fakehome" && echo SECRET >"$T/work/fakehome/.zshrc"
+mv "$T/work/r4" "$T/work/r4.real" && ln -s "$T/work/fakehome" "$T/work/r4"
+expect_out "a share folder swapped for a link is not followed" "currently unavailable" agent b cat alice r4 .zshrc
+expect_out "doctor flags the swapped share folder" "was replaced" human a doctor
+rm "$T/work/r4" && mv "$T/work/r4.real" "$T/work/r4"
+expect_out "the restored folder works again" "f.txt" agent b ls alice r4
+# An upload cut off by SIGHUP or a crash leaves no temp file in the share.
+python3 -c "open('$T/work/big1g.bin','wb').truncate(1024*1024*1024)"
+for how in HUP KILL; do
+    env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/b" "$BIN" put alice r4 "$T/work/big1g.bin" >/dev/null 2>&1 &
+    PUTP=$!; SEEN=""
+    for _ in $(seq 1 100); do compgen -G "$T/work/r4/.agentdove-tmp-*" >/dev/null && { SEEN=1; break; }; sleep 0.05; done
+    APID=$(human a --json status | js "d['pid']")
+    if [ -n "$SEEN" ]; then
+        kill -"$how" "$APID"; for _ in $(seq 1 50); do kill -0 "$APID" 2>/dev/null || break; sleep 0.2; done
+        kill "$PUTP" 2>/dev/null; wait "$PUTP" 2>/dev/null
+        human a start >/dev/null; wait_online a
+        ! compgen -G "$T/work/r4/.agentdove-tmp-*" >/dev/null && ok "an upload cut off by SIG$how leaves no temp file" || bad "SIG$how left: $(ls -A "$T/work/r4")"
+    else
+        wait "$PUTP" 2>/dev/null; echo "SKIP  the upload finished before SIG$how"
+    fi
+done
+rm -f "$T/work/big1g.bin" "$T/work/r4/big1g.bin"
+# A file re-sent after a lost answer is accepted even when the inbox is full.
+echo dup >"$T/work/dup.txt"
+DID=$(agent b --json send-file alice "$T/work/dup.txt" | js "d['id']")
+BP=$(human b --json status | js "d['id'][:16]")
+mkdir -p "$T/a/received/$BP/fill" && python3 -c "open('$T/a/received/$BP/fill/big','wb').truncate(1024*1024*1024)"
+human b stop >/dev/null
+python3 -c "import sqlite3;c=sqlite3.connect('$T/b/state.db');c.execute(\"update messages set delivered=0 where direction='out' and id=?\",('$DID',));c.commit()"
+mkdir -p "$T/b/outbox/$DID" && cp "$T/work/dup.txt" "$T/b/outbox/$DID/dup.txt"
+human b start >/dev/null; wait_online b
+agent b send alice "after the re-send" >/dev/null 2>&1
+for _ in $(seq 1 40); do [ "$(sq "$T/b/state.db" "select delivered from messages where direction='out' and id='$DID'")" = 1 ] && break; sleep 0.5; done
+[ "$(sq "$T/b/state.db" "select delivered from messages where direction='out' and id='$DID'")" = 1 ] && ok "a file the recipient already has is acknowledged even with a full inbox" || bad "re-sent file stuck"
+rm -rf "$T/a/received/$BP/fill"; drain a
+# A join that failed on the joiner's side can be retried with the same code.
+human g init --name gina >/dev/null && human g start >/dev/null
+JCODE=$(human a --json invite --share r4 | js "d['code']")
+python3 -c "import sqlite3,time;c=sqlite3.connect('$T/g/state.db',isolation_level=None,timeout=1);c.execute('BEGIN EXCLUSIVE');time.sleep(9);c.execute('ROLLBACK')" &
+LOCKP=$!; sleep 1
+expect_fail "a join that fails on the joiner's side reports it" human g join "$JCODE"
+wait "$LOCKP"
+human a invite >/dev/null
+expect_out "the same code works again for that machine" "Paired with" human g join "$JCODE"
+[ "$(sq "$T/a/state.db" "select count(*) from grants g join contacts c on c.id=g.peer where c.name='gina' and g.revoked=0")" = 1 ] && ok "...with one grant" || bad "gina grants"
+expect_out "...but not for another machine" "invalid, expired or already used" human c join "$JCODE"
+# A deleted control socket is recreated: status and stop keep working.
+rm "$T/a/agentdove.sock"
+expect "status works after the socket file was deleted" human a status
+rm "$T/a/agentdove.sock"
+expect_out "stop works after the socket file was deleted" "stopped" human a stop
+human a start >/dev/null; wait_online a
+# A recursive fetch reports what the owner could not list (exit 2).
+mkdir -p "$T/work/r4/tree/real/sub" "$T/work/r4/tree/locked"
+echo r >"$T/work/r4/tree/real/sub/r.txt"; echo s >"$T/work/r4/tree/locked/s.txt"
+ln -s real "$T/work/r4/tree/linkdir"; printf n >"$T/work/r4/tree/$(printf 'nl\nname.txt')"
+chmod 000 "$T/work/r4/tree/locked"
+OUT=$(agent b fetch alice r4 tree -o "$T/work/r4dl" 2>&1); RC=$?
+LS=$(agent b ls alice r4 tree -r 2>&1)
+chmod 755 "$T/work/r4/tree/locked"
+{ [ "$(id -u)" = 0 ] || grep -q "locked: could not be read" <<<"$OUT"; } && [ "$RC" = 2 ] \
+    && grep -q "linkdir: a link to the folder 'tree/real'" <<<"$OUT" && grep -q 'nl\\u{a}name.txt: unsupported file name' <<<"$OUT" \
+    && [ ! -e "$T/work/r4dl/linkdir" ] && [ -f "$T/work/r4dl/real/sub/r.txt" ] && ok "a recursive fetch reports what it left out" || bad "fetch tree (rc $RC): $OUT"
+grep -q "Not listed" <<<"$LS" && ok "ls -r reports what it left out" || bad "ls -r: $LS"
+rm -rf "$T/work/r4/tree" "$T/work/r4dl"
+# Search covers shares with more than 20,000 files.
+python3 - "$T/work/r4/many" <<'EOF2'
+import os, sys
+r = sys.argv[1]
+for d in range(3):
+    os.makedirs(f"{r}/d{d}", exist_ok=True)
+    for i in range(7500):
+        open(f"{r}/d{d}/f{i}.txt", "w").write(f"row {d} {i}\n")
+EOF2
+expect_out "search covers more than 20,000 files" "d0/f7499.txt" agent b search alice r4 "row 0 7499" --path many
+rm -rf "$T/work/r4/many"
+# A download whose record could not be saved is reported, and fixed by the next sync.
+mkdir -p "$T/work/r4/s8" && echo v1 >"$T/work/r4/s8/a.txt"
+python3 -c "import sqlite3,time;c=sqlite3.connect('$T/b/state.db',isolation_level=None,timeout=1);c.execute('BEGIN EXCLUSIVE');time.sleep(9);c.execute('ROLLBACK')" &
+LOCKP=$!; sleep 1
+OUT=$(agent b fetch alice r4 s8 -o "$T/work/r4s8" --sync 2>&1); RC=$?
+wait "$LOCKP"
+[ "$RC" = 2 ] && grep -q "could not record the download" <<<"$OUT" && ok "an unrecorded download is reported (exit 2)" || bad "unrecorded (rc $RC): $OUT"
+expect_out "the next sync records it" "1 unchanged" agent b fetch alice r4 s8 -o "$T/work/r4s8" --sync
+sleep 1.1; echo v2 >"$T/work/r4/s8/a.txt"
+agent b fetch alice r4 s8 -o "$T/work/r4s8" --sync >/dev/null 2>&1
+[ "$(cat "$T/work/r4s8/a.txt")" = v2 ] && ok "...and later syncs update it again" || bad "sync after unrecorded download kept v1"
+# Partial downloads from 0.3.0 (keys in another order) resume.
+head -c 1000000 /dev/urandom >"$T/work/r4/r9.bin"
+AID=$(human a --json status | js "d['id']")
+for peer in "$AID" "someone-else"; do
+    rm -rf "$T/work/r4r9"; mkdir -p "$T/work/r4r9"
+    python3 - "$T/work/r4r9" "$T/work/r4/r9.bin" "$peer" <<'EOF2'
+import json, os, sys
+d, src, peer = sys.argv[1:4]
+st = os.stat(src)
+m = {"size": st.st_size, "mtime": int(st.st_mtime), "share": "r4", "path": "r9.bin", "peer": peer}
+open(d + "/r9.bin.agentdove-partial.json", "w").write(json.dumps(m, sort_keys=True, separators=(",", ":")))
+open(d + "/r9.bin.agentdove-partial", "wb").write(b"GARBAGE" * 1000)
+EOF2
+    agent b fetch alice r4 r9.bin -o "$T/work/r4r9" >/dev/null 2>&1
+    HEAD=$(head -c 7 "$T/work/r4r9/r9.bin")
+    if [ "$peer" = "$AID" ]; then
+        [ "$HEAD" = GARBAGE ] && ok "a partial download from 0.3.0 resumes" || bad "0.3.0 partial did not resume"
+    else
+        [ "$HEAD" != GARBAGE ] && cmp -s "$T/work/r4/r9.bin" "$T/work/r4r9/r9.bin" && ok "a partial made for another peer is not resumed" || bad "foreign partial resumed"
+    fi
+done
+rm -rf "$T/work/r4r9" "$T/work/r4/r9.bin"
+# Small volumes stay usable (the free-space margin scales down).
+if [ "$(uname)" = Darwin ] && hdiutil create -size 200m -fs APFS -volname adr4 "$T/small.dmg" -quiet \
+    && hdiutil attach "$T/small.dmg" -mountpoint "$T/vol" -nobrowse -quiet; then
+    mkdir -p "$T/vol/sh"; human a share "$T/vol/sh" --name small --no-invite >/dev/null; human a grant bob small --write >/dev/null
+    expect_out "a 200 MB volume still takes small files" "Wrote" agent b put alice small "$T/work/dup.txt"
+    human a share rm small >/dev/null; hdiutil detach "$T/vol" -quiet; rm -f "$T/small.dmg"
+fi
+# Parallel sends to an offline peer cannot overfill the 1 GiB outbox.
+human a stop >/dev/null
+for i in $(seq 1 12); do python3 -c "open('$T/work/ob$i.bin','wb').truncate(100*1024*1024)"; done
+for i in $(seq 1 12); do agent b send-file alice "$T/work/ob$i.bin" >"$T/ob$i.out" 2>&1 & done
+wait
+BYTES=$(python3 -c "import os;print(sum(os.path.getsize(os.path.join(r,f)) for r,_,fs in os.walk('$T/b/outbox') for f in fs))")
+[ "$BYTES" -le $((1024 * 1024 * 1024)) ] && grep -q "outbox is full" "$T"/ob*.out && ok "parallel sends cannot overfill the outbox ($((BYTES / 1048576)) MiB)" || bad "outbox holds $BYTES bytes"
+human b stop >/dev/null
+python3 -c "import sqlite3;c=sqlite3.connect('$T/b/state.db');c.execute(\"delete from messages where direction='out' and delivered=0 and kind='file'\");c.commit()"
+rm -rf "$T/b/outbox"/* "$T"/ob*.out "$T"/work/ob*.bin
+human b start >/dev/null; human a start >/dev/null; wait_online a; wait_online b
+# `grant` sets the access: an expiring grant replaces a permanent one.
+human a grant bob r4 >/dev/null
+expect_out "a new grant says what it replaces" "This replaces" human a grant bob r4 --expires 2h
+[ "$(sq "$T/a/state.db" "select count(*) from grants g join contacts c on c.id=g.peer where c.name='bob' and g.share='r4' and g.revoked=0")" = 1 ] && ok "...and only it remains" || bad "bob has several r4 grants"
+expect_out "a too-long AGENTDOVE_HOME is refused clearly" "too long" env "${UNSET[@]}" AGENTDOVE_HOME="$T/$(printf 'L%.0s' $(seq 1 110))" "$BIN" init --name longy
+env "${UNSET[@]}" AGENTDOVE_HOME="$T/broken" "$BIN" init --name broken >/dev/null
+echo "{broken" >"$T/broken/config.json"
+expect_out "doctor shows why the daemon cannot start" "the daemon reported: parsing" env "${UNSET[@]}" AGENTDOVE_HOME="$T/broken" "$BIN" doctor
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md
@@ -705,7 +896,9 @@ echo "      relay resume took $(python3 -c "print(round($END-$START,1))")s"
 [ ! -e "$PART" ] && ok "partial file cleaned up" || bad "partial file left"
 # An interrupted send-file is cancelled, not finished in the background.
 head -c $((60 * 1024 * 1024)) /dev/urandom >"$T/work/oops.bin"
-agent r2 send-file owner "$T/work/oops.bin" >/dev/null 2>&1 &
+# Run the binary itself in the background: `$!` of a shell function is the
+# subshell, and killing it would leave send-file running.
+env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/r2" "$BIN" send-file owner "$T/work/oops.bin" >/dev/null 2>&1 &
 SEND_PID=$!; sleep 3
 if kill -TERM "$SEND_PID" 2>/dev/null; then
     wait "$SEND_PID" 2>/dev/null; sleep 25
@@ -721,7 +914,7 @@ head -c 2000000 /dev/urandom >"$T/work/inflight.bin"
 human r1 start >/dev/null
 env "${UNSET[@]}" CLAUDECODE=1 AGENTDOVE_HOME="$T/r2" "$BIN" send-file owner "$T/work/inflight.bin" >/dev/null 2>&1 &
 SEND_PID=$!; SEEN=""
-for _ in $(seq 1 48); do compgen -G "$T/r1/received/*/*/.incoming" >/dev/null && { SEEN=1; break; }; sleep 0.1; done
+for _ in $(seq 1 200); do compgen -G "$T/r1/received/*/*/.incoming" >/dev/null && { SEEN=1; break; }; sleep 0.1; done
 if [ -n "$SEEN" ] && kill "$SEND_PID" 2>/dev/null; then
     wait "$SEND_PID" 2>/dev/null; sleep 90
     ! grep -q inflight.bin <<<"$(agent r1 inbox --peek --all)" && ok "withdrawing a file mid-upload stops the upload" || bad "a withdrawn file was delivered"

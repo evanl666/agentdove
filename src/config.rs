@@ -35,6 +35,14 @@ impl Paths {
     }
 
     pub fn ensure(&self) -> Result<()> {
+        // Unix socket paths are limited to 104 bytes on macOS (108 on Linux).
+        let sock = self.socket();
+        if sock.as_os_str().len() >= 104 {
+            anyhow::bail!(
+                "the agentdove home {} is too long: its control socket path must be shorter than 104 bytes; set AGENTDOVE_HOME to a shorter folder",
+                self.home.display()
+            );
+        }
         fs::create_dir_all(&self.home)
             .with_context(|| format!("creating {}", self.home.display()))?;
         fs::set_permissions(&self.home, fs::Permissions::from_mode(0o700))?;
@@ -198,9 +206,45 @@ pub fn sanitize_name(raw: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "node".into() } else { out }
+    match out.as_str() {
+        "" => "node".into(),
+        // "you" is how your own messages are shown.
+        "you" => "you-peer".into(),
+        _ => out,
+    }
 }
 
+/// A valid share name (and the character rules for all names).
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && sanitize_name(name) == name
+    !name.is_empty() && (name == "you" || sanitize_name(name) == name)
+}
+
+/// A valid name for a machine or peer: "you" is reserved, since that is how
+/// your own messages are shown. (Share names may be "you".)
+pub fn valid_peer_name(name: &str) -> bool {
+    name != "you" && valid_name(name)
+}
+
+/// Why a name is not valid, for error messages.
+pub fn name_rule(name: &str) -> &'static str {
+    if name == "you" {
+        "\"you\" is reserved (it is how your own messages are shown)"
+    } else {
+        "use lowercase letters, digits, - and _"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn you_is_reserved_for_peers_only() {
+        // Your own messages are shown as "you"; older owners may still have
+        // a share named "you", which must keep working.
+        assert!(!valid_peer_name("you"));
+        assert_eq!(sanitize_name("You"), "you-peer");
+        assert!(valid_name("you"));
+        assert!(valid_peer_name("bob") && !valid_name("Bad Name"));
+    }
 }

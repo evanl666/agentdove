@@ -129,6 +129,29 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output> {
         .context("systemctl is not available")
 }
 
+/// On Linux a user service starts when the user logs in. A server nobody
+/// logs into needs "linger" to start it at boot: say how, if it is off.
+pub fn boot_hint() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    // SAFETY: getuid never fails.
+    let uid = unsafe { libc::getuid() };
+    let out = Command::new("loginctl")
+        .args(["show-user", &uid.to_string(), "--property=Linger", "--value"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if String::from_utf8_lossy(&out.stdout).trim() == "yes" {
+        return None;
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| uid.to_string());
+    Some(format!(
+        "it starts when you log in; on a server nobody logs into, also run `sudo loginctl enable-linger {user}` so it starts at boot"
+    ))
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn enable(paths: &Paths, exe: &std::path::Path) -> Result<()> {
     let probe = systemctl(&["show-environment"]);

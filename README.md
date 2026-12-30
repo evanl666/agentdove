@@ -147,7 +147,9 @@ send it after you confirm), `ask` (ask a peer's agent and wait for the answer) a
   the answer arrives in seconds, linked with `reply_to`.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
   `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
-  local copy current (files edited locally are kept, never overwritten).
+  local copy current (files edited locally are kept, never overwritten). Anything a
+  download leaves out (an unreadable folder, a link to another folder, a file name
+  with control characters) is listed, and the CLI exits with status 2.
 * **Team access** — `agentdove share ./kb --uses 5 --access-for 30d` gives a team a
   single code; `agentdove invite ls` / `invite rm <id>` manage outstanding codes.
 
@@ -264,7 +266,8 @@ rate limited.
 
 **Authorization (enforced by the owner on every request).** Per-share grants,
 read or write, optional expiry, revocable instantly (`revoke`, `share rm`,
-`peers rm`). Unlisted shares look nonexistent. Write requires explicit approval.
+`peers rm`); `grant` sets a peer's access to a share, replacing what it had.
+Unlisted shares look nonexistent. Write requires explicit approval.
 
 **Sandbox.** Paths are share-relative; `..`, backslashes and control characters
 are rejected; symlinks must resolve inside the share; secret files (`.env*`, keys,
@@ -275,9 +278,12 @@ run or load automatically are never writable by a peer: editor/agent config
 (`.husky/`, `.pre-commit-config.yaml`), `.envrc`, shell rc files and git repository
 markers (`HEAD`, `gitdir`, `commondir`). Matching is case-insensitive and Unicode-folded, and is
 re-checked against the on-disk names (APFS treats lookalikes such as `ſ`/`K` as `s`/`k`).
-agentdove's own state can never be shared. Writes go to a temp file and are renamed
+agentdove's own state can never be shared, and a shared folder that is later moved
+or replaced (e.g. by a link to your home directory) is unavailable until you share it
+again (`doctor` points it out). Writes go to a temp file and are renamed
 into place (never through a symlink) only after access is re-verified, so revoking
-access also stops uploads in flight; overwritten files are backed up to
+access also stops uploads in flight; a temp file left by a crash is deleted at the
+next start; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
 **Human in the loop.** Access-expanding commands (`share`, `invite`, `join`,
@@ -302,8 +308,10 @@ stripped of terminal escape sequences before it is printed.
 
 **Limits.** 4 MiB protocol frames, 64 KiB messages, 1000 unread messages and 5
 pending requests per peer, 16 concurrent requests per peer, 32 concurrent unpaired
-connections, 2 GiB per write, writes refused when less than 1 GiB would remain free,
-transfers aborted after 60 s without progress.
+connections, 2 GiB per write, writes refused when less than 1 GiB (5% of a small
+volume) would remain free, 1 GiB outbox, transfers aborted after 60 s without
+progress. A search reads at most 200,000 entries, 256 MiB of text and 10 s, and says
+when it could not search everything (`"incomplete": true`).
 
 **Metadata.** By default the n0 public relays and DNS discovery are used; they see
 which keys talk to each other and traffic volume, never content. Use your own relay

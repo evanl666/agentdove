@@ -466,6 +466,47 @@ fn resolve_existing(p: &std::path::Path) -> PathBuf {
     }
 }
 
+/// ", until <date>" for an expiry timestamp (empty when there is none).
+fn until(t: &Value) -> String {
+    t.as_i64()
+        .map(|t| {
+            let left = t - agentdove::store::now();
+            if (1..2 * 86400).contains(&left) {
+                format!(", ending in {}", span(left + 30))
+            } else {
+                format!(", until {}", agentdove::store::day(t))
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// The last `error: …` line the daemon wrote to its log, if any.
+fn last_daemon_error(log: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("error: ").map(|s| s.to_string()))
+}
+
+/// A duration in words ("30 days", "2 hours", "1 day 6 hours").
+fn span(secs: i64) -> String {
+    let s = secs.max(0);
+    let unit = |n: i64, u: &str| format!("{n} {u}{}", if n == 1 { "" } else { "s" });
+    match (s / 86400, s % 86400 / 3600, s % 3600 / 60) {
+        (d, 0, _) if d > 0 => unit(d, "day"),
+        (d, h, _) if d > 0 => format!("{} {}", unit(d, "day"), unit(h, "hour")),
+        (_, h, 0) if h > 0 => unit(h, "hour"),
+        (_, h, m) if h > 0 => format!("{} {}", unit(h, "hour"), unit(m, "minute")),
+        (_, _, m) => unit(m.max(1), "minute"),
+    }
+}
+
 fn abs(p: &std::path::Path) -> Result<PathBuf> {
     Ok(if p.is_absolute() {
         p.to_path_buf()
@@ -518,9 +559,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             let mut cfg = config::load_config(&paths)?;
             let renamed = name.as_ref().is_some_and(|n| *n != cfg.name);
             if let Some(n) = name {
-                if !config::valid_name(&n) {
+                if !config::valid_peer_name(&n) {
                     bail!(
-                        "invalid name {n:?}; use lowercase letters, digits, - and _ (e.g. {})",
+                        "invalid name {n:?}: {}; e.g. {}",
+                        config::name_rule(&n),
                         config::sanitize_name(&n)
                     );
                 }
@@ -549,7 +591,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             println!("agentdove daemon running");
         }
         Cmd::Stop => {
-            if !ipc::daemon_running(&paths).await {
+            if !ipc::daemon_running(&paths).await && !ipc::wait_socket(&paths, Duration::from_secs(5)).await {
+                if ipc::lock_held(&paths) {
+                    bail!(
+                        "an agentdove daemon holds {} but does not answer on {}; stop that process by hand",
+                        paths.lock().display(),
+                        paths.socket().display()
+                    );
+                }
                 println!("agentdove daemon is not running");
                 return Ok(());
             }
@@ -626,7 +675,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if json_out {
                 print_json(&v)
             } else {
-                println!("Stopped sharing '{}'; all access to it was revoked.", s(&v["removed"]))
+                println!(
+                    "Stopped sharing '{}'; all access to it was revoked{}.",
+                    s(&v["removed"]),
+                    match v["notified"].as_u64() {
+                        Some(n) if n > 0 => format!(" and {n} peer(s) were told"),
+                        _ => String::new(),
+                    }
+                )
             }
         }
         Cmd::Share { cmd: None, args } => share(&paths, args, json_out).await?,
@@ -649,7 +705,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         i["for"].as_str().map(|f| format!(" for {f}")).unwrap_or_default(),
                         i["uses_left"],
                         ago(i["expires_at"].as_i64().unwrap_or(0)),
-                        i["access_seconds"].as_i64().map(|t| format!(", access lasts {}", humantime::format_duration(Duration::from_secs(t.max(0) as u64)))).unwrap_or_default(),
+                        i["access_seconds"].as_i64().map(|t| format!(", access lasts {}", span(t))).unwrap_or_default(),
                     );
                 }
                 println!("Cancel one with: {} invite rm <id>", setup::cli());
@@ -710,9 +766,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             println!("✓ Paired with '{peer}' ({}…).", short(&v["id"]));
             if v["grant"].is_object() {
                 println!(
-                    "✓ You have {} access to their folder '{}'.",
+                    "✓ You have {} access to their folder '{}'{}.",
                     s(&v["grant"]["mode"]),
-                    s(&v["grant"]["share"])
+                    s(&v["grant"]["share"]),
+                    until(&v["grant"]["expires_at"])
                 );
             }
             // Like `share`: only until agents were connected once (the
@@ -750,7 +807,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                             .unwrap_or_else(|| "never".into());
                         println!("{}  ({}…, last seen {})", s(&p["name"]), short(&p["id"]), seen);
                         for a in p["you_can_access"].as_array().cloned().unwrap_or_default() {
-                            println!("    you can {} their '{}'", s(&a["mode"]), s(&a["share"]));
+                            println!("    you can {} their '{}'{}", s(&a["mode"]), s(&a["share"]), until(&a["expires_at"]));
                         }
                         for a in p["they_can_access"].as_array().cloned().unwrap_or_default() {
                             println!("    they can {} your '{}'", s(&a["mode"]), s(&a["share"]));
@@ -844,10 +901,11 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 print_json(&v)
             } else {
                 println!(
-                    "Approved: {} now has {} access to '{}'.",
+                    "Approved: {} now has {} access to '{}'{}.",
                     s(&v["peer"]),
                     s(&v["grant"]["mode"]),
-                    s(&v["share"])
+                    s(&v["share"]),
+                    until(&v["grant"]["expires_at"])
                 )
             }
         }
@@ -883,12 +941,26 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 print_json(&v)
             } else {
                 println!(
-                    "{} now has {} access to '{}' (grant {}).",
+                    "{} now has {} access to '{}'{} (grant {}).",
                     s(&v["peer"]),
                     s(&v["grant"]["mode"]),
                     s(&v["grant"]["share"]),
+                    until(&v["grant"]["expires_at"]),
                     s(&v["grant"]["id"])
-                )
+                );
+                let before: Vec<String> = v["replaced"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| {
+                        let u = until(&r["expires_at"]);
+                        format!("{} access{}", s(&r["mode"]), if u.is_empty() { " without an end date".into() } else { u })
+                    })
+                    .collect();
+                if !before.is_empty() {
+                    println!("This replaces the access they had before ({}).", before.join("; "));
+                }
             }
         }
         Cmd::Grants => {
@@ -935,7 +1007,15 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             if json_out {
                 print_json(&v)
             } else {
-                println!("Revoked {}'s access to '{}'.", s(&v["peer"]), s(&v["share"]))
+                match v["remaining"].as_str() {
+                    Some(m) => println!(
+                        "Revoked {}'s {} access to '{}' (they can still {m} it).",
+                        s(&v["peer"]),
+                        s(&v["mode"]),
+                        s(&v["share"])
+                    ),
+                    None => println!("Revoked {}'s access to '{}'.", s(&v["peer"]), s(&v["share"])),
+                }
             }
         }
         Cmd::Send { peer, text, reply_to } => {
@@ -1044,17 +1124,27 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 print_json(&v);
             } else {
                 let matches = v["matches"].as_array().cloned().unwrap_or_default();
+                let incomplete = v["incomplete"] == json!(true);
                 if matches.is_empty() {
-                    println!("No matches ({} files searched).", v["files_scanned"]);
+                    if incomplete {
+                        println!(
+                            "No matches in the {} files searched, but not every file was searched (the folder is large or the search ran out of time); narrow it with --path.",
+                            v["files_scanned"]
+                        );
+                    } else {
+                        println!("No matches ({} files searched).", v["files_scanned"]);
+                    }
                 }
-                for m in matches {
+                for m in &matches {
                     if m["line"] == json!(0) {
                         println!("{}  (file name)", s(&m["path"]));
                     } else {
                         println!("{}:{}: {}", s(&m["path"]), m["line"], s(&m["text"]));
                     }
                 }
-                if v["truncated"] == json!(true) {
+                if incomplete && !matches.is_empty() {
+                    println!("... (not every file was searched; narrow it with --path)");
+                } else if !incomplete && v["truncated"] == json!(true) {
                     println!("... (more results not shown; narrow the query or --path)");
                 }
             }
@@ -1121,8 +1211,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
                 for sh in shares {
                     let acc = match sh["access"].as_str() {
-                        Some(m) => format!("you can {m}"),
-                        None => format!("no access yet (use `{} request`)", setup::cli()),
+                        Some(m) => format!("you can {m}{}", until(&sh["expires_at"])),
+                        None => format!(
+                            "no access yet (ask: {} request {} {} --reason \"...\")",
+                            setup::cli(),
+                            s(&v["peer"]),
+                            s(&sh["name"])
+                        ),
                     };
                     println!("{}  — {}", s(&sh["name"]), acc);
                 }
@@ -1154,6 +1249,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
                 if v["truncated"] == json!(true) {
                     println!("... (listing truncated)");
+                }
+                let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
+                if !skipped.is_empty() {
+                    println!("Not listed ({}):", skipped.len());
+                    for k in skipped {
+                        println!("    {}: {}", s(&k["path"]), s(&k["reason"]));
+                    }
                 }
             }
         }
@@ -1367,7 +1469,7 @@ fn print_invite(v: &Value) {
     println!("(or, with Node.js:  npx -y agentdove join {code})\n");
     let uses = v["uses"].as_u64().unwrap_or(1);
     let access = match v["access_seconds"].as_i64() {
-        Some(secs) => format!(" Access ends {} after it is used.", humantime::format_duration(Duration::from_secs(secs.max(0) as u64))),
+        Some(secs) => format!(" Access ends {} after it is used.", span(secs)),
         None => String::new(),
     };
     println!(
@@ -1386,7 +1488,11 @@ async fn ensure_autostart(paths: &Paths) -> Option<String> {
         return None;
     }
     Some(match autostart_on(paths).await {
-        Ok(()) => format!("✓ agentdove now starts at login, so peers can reach you (turn off: {} autostart off)", setup::cli()),
+        Ok(()) => format!(
+            "✓ agentdove now starts at login, so peers can reach you (turn off: {} autostart off){}",
+            setup::cli(),
+            autostart::boot_hint().map(|h| format!("\n  ({h})")).unwrap_or_default()
+        ),
         Err(e) => format!("! could not set up start at login: {}", clean_text(&format!("{e:#}"), 300)),
     })
 }
@@ -1584,6 +1690,9 @@ async fn cmd_autostart(paths: &Paths, action: Option<&str>) -> Result<()> {
         "on" | "enable" => {
             autostart_on(paths).await?;
             println!("✓ agentdove starts at login (and is running now).");
+            if let Some(h) = autostart::boot_hint() {
+                println!("  ({h})");
+            }
         }
         "off" | "disable" => {
             if autostart::disable(paths)? {
@@ -1823,7 +1932,14 @@ async fn doctor(paths: &Paths) -> Result<()> {
             Some(v)
         }
         Err(e) => {
-            warn(format!("daemon not running: {} (see {})", clean_text(&format!("{e:#}"), 300), paths.log().display()), &mut problems);
+            let msg = clean_text(&format!("{e:#}"), 300);
+            let see = if msg.contains(&paths.log().display().to_string()) { String::new() } else { format!(" (see {})", paths.log().display()) };
+            warn(format!("daemon not running: {msg}{see}"), &mut problems);
+            // The daemon's own last word usually names the cause (a corrupt
+            // config.json or state.db, a socket path that is too long, ...).
+            if let Some(last) = last_daemon_error(&paths.log()) {
+                println!("    the daemon reported: {}", clean_text(&last, 300));
+            }
             None
         }
     };
@@ -1847,6 +1963,9 @@ async fn doctor(paths: &Paths) -> Result<()> {
     }
     if autostart::is_enabled(paths) {
         ok("starts at login".into());
+        if let Some(h) = autostart::boot_hint() {
+            println!("- {h}");
+        }
     } else {
         println!("! does not start at login, so peers cannot reach you after a restart ({} autostart on)", setup::cli());
     }
@@ -1897,7 +2016,19 @@ async fn doctor(paths: &Paths) -> Result<()> {
         let shares = ipc::call(paths, &Ctl::MyShares).await.unwrap_or(Value::Null);
         for sh in shares.as_array().cloned().unwrap_or_default() {
             let p = s(&sh["path"]);
-            if std::path::Path::new(&p).is_dir() {
+            let resolved = std::fs::canonicalize(&p).ok();
+            if resolved.as_deref().is_some_and(|r| r != std::path::Path::new(&p)) {
+                warn(
+                    format!(
+                        "shared folder '{}' was replaced: {p} now leads to {}, so peers cannot use it (if that is intended: {} share rm {}, then share the folder again)",
+                        s(&sh["name"]),
+                        resolved.as_deref().map(|r| r.display().to_string()).unwrap_or_default(),
+                        setup::cli(),
+                        s(&sh["name"])
+                    ),
+                    &mut problems,
+                );
+            } else if std::path::Path::new(&p).is_dir() {
                 ok(format!("shared folder '{}' → {p}", s(&sh["name"])));
             } else {
                 warn(format!("shared folder '{}' is missing: {p} ({} share rm {})", s(&sh["name"]), setup::cli(), s(&sh["name"])), &mut problems);

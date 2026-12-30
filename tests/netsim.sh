@@ -179,7 +179,8 @@ docker network disconnect agentdove-netb "$CB"
 sleep 8
 docker network connect agentdove-netb "$CB"
 # The interrupted download either recovers by itself or fails; then a retry resumes.
-for _ in $(seq 1 600); do inB 'pgrep -f "fetch alice" >/dev/null' || break; sleep 1; done
+# "[f]etch" so pgrep does not match the sh -c running it.
+for _ in $(seq 1 600); do inB 'pgrep -f "[f]etch alice" >/dev/null' || break; sleep 1; done
 FIRST=$(inB 'cat /tmp/f1.log')
 P=$(inB 'stat -c %s /work/movie.bin.agentdove-partial 2>/dev/null || echo 0')
 if ! inB 'test -f /work/movie.bin'; then

@@ -15,7 +15,7 @@ use std::{
 
 use agentdove::{
     node::encode_invite,
-    proto::{ALPN, Entry, GrantInfo, Mode, RemoteShare, Req, Resp, read_frame, write_frame},
+    proto::{ALPN, Entry, GrantInfo, Mode, RemoteShare, Req, Resp, Skip, read_frame, write_frame},
 };
 use anyhow::{Result, anyhow, bail};
 use iroh::{
@@ -147,7 +147,13 @@ async fn contact(code: &str, state: PathBuf) -> Result<()> {
 
     let conn = connect(&ep, addr.clone()).await?;
     let r = rpc(&conn, &Req::RedeemInvite { token, name: "again".into(), addr: None }).await;
-    check("contact: invite cannot be reused", is_err(&r, "invalid_invite"), &r);
+    // A repeat by the same (still paired) machine is answered again so a
+    // failed join can be retried, but it grants nothing new.
+    check(
+        "contact: redeeming again only re-reports the access it has",
+        matches!(&r, Ok(Resp::Invited { grant: Some(GrantInfo { mode: Mode::Read, .. }), .. })),
+        &r,
+    );
 
     // Try to poison the owner's address book for someone else.
     let other = SecretKey::generate().public();
@@ -404,7 +410,7 @@ async fn contact(code: &str, state: PathBuf) -> Result<()> {
     let mut revoked = false;
     for _ in 0..60 {
         if let Ok(Resp::Shares { shares }) = rpc(&conn, &Req::ListShares).await {
-            if shares.iter().any(|s| s.name == "out" && s.access == Some(Mode::Read)) {
+            if !shares.iter().any(|s| s.name == "out" && s.access == Some(Mode::Write)) {
                 revoked = true;
                 break;
             }
@@ -501,6 +507,10 @@ impl ProtocolHandler for EvilOwner {
                             entry("app/refs/x", "file", 5),
                         ],
                         truncated: false,
+                        skipped: vec![Skip {
+                            path: "left\u{1b}[31mout\u{202e}txt.exe".into(),
+                            reason: "\u{1b}]0;pwned\u{7}unreadable\u{1b}[2J".into(),
+                        }],
                     },
                     Req::Read { path, .. } if path == "bomb.bin" => Resp::Data { len: 10_000_000_000, size: 5, mtime: 1 },
                     Req::Read { .. } => Resp::Data { len: 5, size: 5, mtime: 1 },

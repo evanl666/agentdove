@@ -186,6 +186,9 @@ impl Store {
             -- Files written by fetch, as left on disk (older versions ignore it).
             CREATE TABLE IF NOT EXISTS downloads(
                 path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
+            -- Temp files being written; whatever a crash left is deleted at start.
+            CREATE TABLE IF NOT EXISTS temp_files(
+                path TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
             "#,
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -462,6 +465,16 @@ impl Store {
             .max_by_key(|g| (g.mode, g.expires_at.unwrap_or(i64::MAX))))
     }
 
+    /// Whether the peer held access to the share that has since expired.
+    pub fn had_expired_grant(&self, peer: &str, share: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grants WHERE peer=?1 AND share=?2 AND revoked=0
+             AND expires_at IS NOT NULL AND expires_at <= ?3)",
+            params![peer, share, now()],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn grant(&self, id: &str) -> Result<Option<GrantRow>> {
         Ok(self
             .conn
@@ -547,31 +560,44 @@ impl Store {
     /// Atomically consumes one use of an invite for `peer`. Returns None if the
     /// token is unknown, used up, expired, or was already used by this peer
     /// (so a revoked or removed peer cannot redeem a multi-use code again).
-    pub fn redeem_invite(&self, token: &str, peer: &str) -> Result<Option<InviteRow>> {
+    /// Redeems an invite for `peer`. Some((invite, again)): `again` when this
+    /// peer already redeemed it and is still paired (its side failed to save
+    /// the pairing and it retries): answered again without using up another
+    /// use.
+    pub fn redeem_invite(&self, token: &str, peer: &str) -> Result<Option<(InviteRow, bool)>> {
         let h = token_hash(token);
         let tx = self.conn.unchecked_transaction()?;
+        let row_of = |r: &rusqlite::Row| {
+            let mode: Option<String> = r.get(1)?;
+            Ok(InviteRow {
+                share: r.get(0)?,
+                mode: mode.map(mode_of),
+                label: r.get(3)?,
+                grant_ttl: r.get(4)?,
+            })
+        };
         let used_before: i64 = tx.query_row(
             "SELECT COUNT(*) FROM invite_uses WHERE token_hash=?1 AND peer=?2",
             [&h, peer],
             |r| r.get(0),
         )?;
         if used_before > 0 {
-            return Ok(None);
+            let again = tx
+                .query_row(
+                    "SELECT share,mode,expires_at,label,grant_ttl FROM invites
+                     WHERE token_hash=?1 AND expires_at > ?2 AND EXISTS(SELECT 1 FROM contacts WHERE id=?3)",
+                    params![h, now(), peer],
+                    row_of,
+                )
+                .optional()?;
+            return Ok(again.map(|r| (r, true)));
         }
         let row = tx
             .query_row(
                 "SELECT share,mode,expires_at,label,grant_ttl FROM invites
                  WHERE token_hash=?1 AND uses_left > 0 AND expires_at > ?2",
                 params![h, now()],
-                |r| {
-                    let mode: Option<String> = r.get(1)?;
-                    Ok(InviteRow {
-                        share: r.get(0)?,
-                        mode: mode.map(mode_of),
-                        label: r.get(3)?,
-                        grant_ttl: r.get(4)?,
-                    })
-                },
+                row_of,
             )
             .optional()?;
         if row.is_some() {
@@ -585,7 +611,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(row)
+        Ok(row.map(|r| (r, false)))
     }
 
     /// Outstanding invites (id = first 10 hex chars of the token hash).
@@ -640,7 +666,9 @@ impl Store {
 
     pub fn purge_invites(&self) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM invites WHERE uses_left <= 0 OR expires_at <= ?1",
+            // Used-up invites stay until they expire (hidden from `invite
+            // ls`) so a joiner whose side failed can still retry.
+            "DELETE FROM invites WHERE expires_at <= ?1",
             [now()],
         )?;
         Ok(())
@@ -794,7 +822,7 @@ impl Store {
             let mut st = tx.prepare(&format!(
                 // Unread: oldest first, like a queue. Everything: the latest.
                 "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
-                 AND (?3 IS NULL OR (peer=?3 AND kind != 'notice'))
+                 AND (?3 IS NULL OR peer=?3)
                  ORDER BY CASE WHEN ?1=1 THEN -seq ELSE seq END LIMIT ?2",
                 Self::MSG_COLS
             ))?;
@@ -860,12 +888,12 @@ impl Store {
         )? > 0)
     }
 
-    /// Unread messages, optionally only those sent by one peer (then local
-    /// notices about that peer are not counted).
+    /// Unread messages, optionally only those from or about one peer (e.g.
+    /// "your message to them was not delivered" ends a wait for their reply).
     pub fn unread_matching(&self, peer: Option<&str>) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0
-             AND (?1 IS NULL OR (peer=?1 AND kind != 'notice'))",
+             AND (?1 IS NULL OR peer=?1)",
             [peer],
             |r| r.get(0),
         )?)
@@ -926,6 +954,31 @@ impl Store {
             [peer, id],
         )?;
         Ok(())
+    }
+
+    /// Remembers a temp file while it is being written, so one a crash left
+    /// behind can be deleted at the next start.
+    pub fn add_temp(&self, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO temp_files(path, created_at) VALUES(?1, ?2)",
+            params![path, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_temp(&self, path: &str) {
+        let _ = self.conn.execute("DELETE FROM temp_files WHERE path=?1", [path]);
+    }
+
+    /// Temp files left by a previous run (forgotten once returned).
+    pub fn take_temps(&self) -> Result<Vec<String>> {
+        let paths: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT path FROM temp_files")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        self.conn.execute("DELETE FROM temp_files", [])?;
+        Ok(paths)
     }
 
     /// Remembers the size and mtime a downloaded file was left with, so a
@@ -1065,7 +1118,7 @@ mod tests {
         }
         let s = Store::open(&p).unwrap();
         s.add_invite("t", None, None, now() + 60, None, 3, Some(60)).unwrap();
-        assert_eq!(s.redeem_invite("t", "p").unwrap().unwrap().grant_ttl, Some(60));
+        assert_eq!(s.redeem_invite("t", "p").unwrap().unwrap().0.grant_ttl, Some(60));
         drop(s);
         {
             let c = Connection::open(&p).unwrap();
@@ -1082,16 +1135,26 @@ mod tests {
         s.add_invite("tok", Some("docs"), Some(Mode::Read), now() + 60, None, 1, None)
             .unwrap();
         assert!(s.redeem_invite("wrong", "p1").unwrap().is_none());
-        let inv = s.redeem_invite("tok", "p1").unwrap().unwrap();
+        let (inv, again) = s.redeem_invite("tok", "p1").unwrap().unwrap();
         assert_eq!(inv.share.as_deref(), Some("docs"));
+        assert!(!again);
         assert!(s.redeem_invite("tok", "p2").unwrap().is_none(), "reused");
+        // A peer that redeemed it and is still paired may retry (its side
+        // failed): answered again, even after other invites purge used ones.
+        assert!(s.redeem_invite("tok", "p1").unwrap().is_none(), "not paired: refused");
+        s.add_contact("p1", "p1", None).unwrap();
+        s.purge_invites().unwrap();
+        let (inv, again) = s.redeem_invite("tok", "p1").unwrap().unwrap();
+        assert!(again && inv.share.as_deref() == Some("docs"));
         s.add_invite("old", None, None, now() - 1, None, 1, None).unwrap();
         s.add_invite("multi", None, None, now() + 60, None, 2, Some(3600)).unwrap();
-        assert_eq!(s.redeem_invite("multi", "p1").unwrap().unwrap().grant_ttl, Some(3600));
-        assert!(s.redeem_invite("multi", "p1").unwrap().is_none(), "same peer cannot redeem twice");
-        assert!(s.redeem_invite("multi", "p2").unwrap().is_some(), "second peer");
+        assert_eq!(s.redeem_invite("multi", "p1").unwrap().unwrap().0.grant_ttl, Some(3600));
+        assert!(s.redeem_invite("multi", "p1").unwrap().unwrap().1, "same peer: answered again");
+        assert!(s.redeem_invite("multi", "p2").unwrap().is_some(), "second peer (the repeat used no use)");
         assert!(s.redeem_invite("multi", "p3").unwrap().is_none(), "uses exhausted");
         assert!(s.redeem_invite("old", "p1").unwrap().is_none(), "expired");
+        s.remove_invite(&token_hash("multi")[..10]).unwrap();
+        assert!(s.redeem_invite("multi", "p1").unwrap().is_none(), "cancelled: no repeat");
     }
 
     #[test]
