@@ -5,6 +5,7 @@ pub mod api;
 pub mod autostart;
 pub mod config;
 pub mod daemon;
+pub mod handoff;
 pub mod ipc;
 pub mod localfs;
 pub mod mcp;

@@ -124,7 +124,8 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 | `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | yes |
 | `write_file` | write into a peer's share (needs write access) | yes |
 | `send_message` | message a peer's agent (`reply_to` threads answers) | yes |
-| `send_file`, `save_file` | push a document (e.g. a handoff summary) to a peer's inbox (queued if they're offline); save one you received | yes |
+| `handoff`, `open_handoff` | hand your work to a peer's agent (summary + where the code is + changes only you have); open one you received | yes |
+| `send_file`, `save_file` | push a document to a peer's inbox (queued if they're offline); save one you received | yes |
 | `request_access` | ask an owner for read/write access | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
@@ -137,9 +138,10 @@ Agents **cannot** share folders, create invites, join peers, approve requests or
 grant access — those are owner decisions.
 
 The server also offers MCP **prompts** (slash commands in clients that support them,
-e.g. `/agentdove:handoff` in Claude Code): `handoff` (write a handoff document and
-send it after you confirm), `ask` (ask a peer's agent and wait for the answer) and
-`catch-up` (summarize the conversation with a peer and what is still open).
+e.g. `/agentdove:handoff` in Claude Code): `handoff` (write a handoff and send it
+after you confirm), `continue` (open a handoff you received and carry on), `ask` (ask
+a peer's agent and wait for the answer) and `catch-up` (summarize the conversation
+with a peer and what is still open).
 
 ## New messages show up on their own
 
@@ -164,11 +166,19 @@ Claude tells you what arrived and asks before acting on it or answering.
 
 ## Collaboration patterns
 
-* **Hand off work** — "summarize what you learned (context, decisions, open
-  questions, relevant files) and `send_file` it to bob". Bob's agent sees it in its
-  inbox and `save_file`s it into its workspace (files nobody saves are removed from
-  the inbox 30 days after they arrive). If bob is offline, messages and
-  files are queued and delivered automatically when he comes back (up to 7 days).
+* **Hand off work** — `/agentdove:handoff bob` (or "hand this off to bob"): your
+  agent writes a summary (goal, state, decisions, open questions, next steps), you
+  confirm, and `handoff` sends it together with where the code is (repository,
+  branch, commit) and the changes only your machine has: commits not pushed,
+  uncommitted edits and new text files (secret-looking files such as `.env` and keys
+  are never included). On bob's machine, `/agentdove:continue` (or "continue alice's
+  handoff") runs `open_handoff`: it saves the handoff, writes the changes as patch
+  files and checks them against bob's repository (same repository? commit there yet?
+  files that tools run on their own, like agent hooks or CI workflows, are flagged),
+  then gives the exact `git` steps; nothing is applied without bob's OK. From a
+  terminal: `agentdove handoff bob -m "what to do next"`. If bob is offline,
+  handoffs, messages and files are queued and delivered when he comes back (up to 7
+  days); files nobody saves are removed from the inbox 30 days after they arrive.
 * **Ask and wait** — `send_message` a question, then `wait_for_message(from=alice)`;
   the answer arrives in seconds, linked with `reply_to`.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
@@ -280,6 +290,7 @@ agentdove grant <peer> <share> [--write] [--expires 7d] | grants | revoke <grant
 agentdove shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer> <share> <query>
 agentdove fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
 agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
+agentdove handoff <peer> -m "…" | -F summary.md [--title T] [--no-changes] [-o file.md]
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
 agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]

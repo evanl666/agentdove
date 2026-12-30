@@ -184,6 +184,26 @@ enum Cmd {
         #[arg(long)]
         reply_to: Option<String>,
     },
+    /// Hand your work to a peer: a summary plus where the code is and the
+    /// changes only this machine has (commits not pushed, uncommitted edits).
+    Handoff {
+        peer: String,
+        /// What the peer needs to continue (goal, state, next steps).
+        #[arg(short, long, conflicts_with = "file")]
+        message: Option<String>,
+        /// Read the summary from this markdown file.
+        #[arg(short = 'F', long)]
+        file: Option<PathBuf>,
+        /// Short title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Only the summary, not the code changes.
+        #[arg(long)]
+        no_changes: bool,
+        /// Write the handoff file here instead of sending it.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Send a file to a peer's inbox (max 100 MiB), e.g. a handoff document.
     SendFile {
         peer: String,
@@ -1125,6 +1145,41 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Queued: {}", s(&v["note"]));
             }
         }
+        Cmd::Handoff { peer, message, file, title, no_changes, output } => {
+            let summary = match (message, file) {
+                (Some(m), _) => m,
+                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+                (None, None) => bail!("say what the peer needs to continue: -m \"…\" or -F summary.md"),
+            };
+            let title = title.unwrap_or_default();
+            let (tmp, report) = agentdove::handoff::prepare(&std::env::current_dir()?, &title, &summary, !no_changes)?;
+            if let Some(out) = output {
+                let out = if out.is_dir() { out.join(&tmp.name) } else { out };
+                std::fs::copy(&tmp.path, &out).with_context(|| format!("writing {}", out.display()))?;
+                println!("Wrote {}.\n{report}", out.display());
+                return Ok(());
+            }
+            let note = format!("handoff: {}", if title.trim().is_empty() { "work in progress" } else { title.trim() });
+            let v = call(Ctl::SendFile {
+                peer,
+                source: tmp.path.to_string_lossy().into_owned(),
+                confine: None,
+                note,
+                reply_to: None,
+            })
+            .await?;
+            if json_out {
+                let mut v = v;
+                v["included"] = json!(report);
+                print_json(&v)
+            } else {
+                println!(
+                    "{} the handoff to {}. Their agent opens it with open_handoff (or the continue prompt).\n{report}",
+                    if v["status"] == json!("queued") { "Queued" } else { "Sent" },
+                    s(&v["to"])
+                );
+            }
+        }
         Cmd::SendFile {
             peer,
             file,
@@ -1294,6 +1349,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     );
                     if tag == "file" {
                         println!("    {} ({} bytes) — save with: {} save {}", s(&m["file"]), m["size"], setup::cli(), s(&m["id"]));
+                        let name = m["file"].as_str().unwrap_or("");
+                        if name.starts_with("handoff-") && name.ends_with(".md") {
+                            println!("    (a handoff: ask your agent to continue it, e.g. /agentdove:continue)");
+                        }
                         if let Some(t) = m["kept_until"].as_i64() {
                             println!("    (not saved yet; removed from the inbox on {} unless you save it)", agentdove::store::day(t));
                         }

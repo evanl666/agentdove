@@ -26,10 +26,16 @@ problems.
 
 ## Common workflows
 
-- **Hand off work**: write a concise markdown file (goal, current state,
+- **Hand off work**: write a concise markdown summary (goal, current state,
   decisions and why, open questions, next steps, key files and commands), show it
-  to the user, and after they agree `send_file` it to the peer with a one-line
-  note. If the peer is offline it is queued and delivered automatically.
+  to the user, and after they agree call `handoff` with it. It also carries where
+  the code is and the changes only this machine has (commits not pushed,
+  uncommitted edits; secret-looking files are left out); tell the user what it
+  reports. If the peer is offline it is queued and delivered automatically.
+- **Continue a handoff**: `open_handoff` with the message id of the
+  `handoff-*.md` file. Show the user the summary and agentdove's check, ask
+  before running the `git` steps it gives, and never apply changes it warns
+  about without the user's explicit OK.
 - **Ask and wait**: `send_message` the question, then `wait_for_message` with
   `from` set to the peer (repeat a few times if needed). Answers can reference
   your message with `reply_to`.

@@ -1069,6 +1069,15 @@ E=$(python3 -c "import time;print(int((time.time()-$S)*1000))")
 human b start >/dev/null
 agent b inbox >/dev/null
 
+section "handoff: continue on another machine"
+if command -v git >/dev/null; then
+    env "${UNSET[@]}" python3 "$ROOT/tests/handoff_check.py" "$BIN" "$T" "$T/a" "$T/b" bob alice >"$T/handoff.log" 2>&1 </dev/null && ok "handoff checks" || bad "handoff checks"
+    grep -E "^(PASS|FAIL)" "$T/handoff.log" | sed 's/^/      /'
+    grep -q Traceback "$T/handoff.log" && bad "handoff check crashed: $(tail -3 "$T/handoff.log")"
+else
+    echo "SKIP  git is not installed"
+fi
+
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob
 expect_out "removed peer cannot read" "not_paired" agent b cat alice out readme.md

@@ -64,17 +64,19 @@ check("prompts capability advertised", "prompts" in init.get("result", {}).get("
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
 prompts = {p["name"] for p in request("prompts/list").get("result", {}).get("prompts", [])}
-check("prompts listed", prompts == {"handoff", "ask", "catch-up"}, prompts)
+check("prompts listed", prompts == {"handoff", "continue", "ask", "catch-up"}, prompts)
 got = request("prompts/get", {"name": "ask", "arguments": {"peer": PEER, "question": "launch date?"}})
 ptext = json.dumps(got.get("result", {}))
 check("ask prompt", "wait_for_message" in ptext and "launch date?" in ptext, got)
 got = request("prompts/get", {"name": "handoff", "arguments": {"peer": PEER}})
-check("handoff prompt", "send_file" in json.dumps(got.get("result", {})), got)
+check("handoff prompt", "handoff tool" in json.dumps(got.get("result", {})), got)
+got = request("prompts/get", {"name": "continue", "arguments": {"peer": PEER}})
+check("continue prompt", "open_handoff" in json.dumps(got.get("result", {})), got)
 
 tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
 expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
             "write_file", "send_message", "inbox", "request_access", "wait_for_message", "send_file",
-            "save_file", "search_files", "history"}
+            "save_file", "search_files", "history", "handoff", "open_handoff"}
 check("tool list", tools == expected, tools)
 forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke"))]
 check("no owner-only tools exposed", not forbidden, forbidden)
