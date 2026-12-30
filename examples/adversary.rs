@@ -568,7 +568,15 @@ async fn pair_joiner(code: &str, how: &str, id: &str) -> Result<()> {
         "silent" => tokio::time::sleep(Duration::from_secs(150)).await,
         "redeem-fail" => {
             let (addr, token) = agentdove::node::decode_invite(msg["invite"].as_str().unwrap_or_default())?;
-            let ep = endpoint(SecretKey::generate()).await?;
+            // ADV_KEY_FILE: redeem as an existing machine (its secret.key).
+            let key = match std::env::var("ADV_KEY_FILE") {
+                Ok(f) => {
+                    let bytes = data_encoding::HEXLOWER.decode(std::fs::read_to_string(f)?.trim().as_bytes())?;
+                    SecretKey::from_bytes(&bytes.try_into().map_err(|_| anyhow!("bad key"))?)
+                }
+                Err(_) => SecretKey::generate(),
+            };
+            let ep = endpoint(key).await?;
             let conn = connect(&ep, addr).await?;
             let r = rpc(&conn, &Req::RedeemInvite { token, name: "halfway".into(), addr: Some(ep.addr()) }).await;
             check("pair: the invite is redeemed", matches!(r, Ok(Resp::Invited { .. })), &r);

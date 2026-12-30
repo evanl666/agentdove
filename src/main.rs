@@ -830,9 +830,10 @@ async fn pair_offer(paths: &Paths, share: Option<String>, mode: Option<Mode>, gr
     let result = pair_offer_code(paths, share.clone(), mode, grant_secs, json_out).await;
     // A folder shared just for this pairing is not left shared if nobody got it.
     if let (Err(_), true, Some(name)) = (&result, created, &share) {
-        let grants = ipc::call_auto(paths, &Ctl::Grants).await.unwrap_or_default();
-        if !grants.as_array().into_iter().flatten().any(|g| g["share"].as_str() == Some(name)) {
-            let _ = ipc::call_auto(paths, &Ctl::ShareRemove { name: name.clone() }).await;
+        if let Ok(grants) = ipc::call_auto(paths, &Ctl::Grants).await {
+            if !grants["issued"].as_array().into_iter().flatten().any(|g| g["share"].as_str() == Some(name)) {
+                let _ = ipc::call_auto(paths, &Ctl::ShareRemove { name: name.clone() }).await;
+            }
         }
     }
     result
@@ -894,6 +895,9 @@ async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode
         Ok(Err(e)) => return Err(wormhole_error(e)),
         Ok(Ok(h)) => h,
     };
+    // To tell a new peer from one we already had, if pairing fails halfway.
+    let known = ipc::call_auto(paths, &Ctl::Peers).await.unwrap_or_default();
+    let known: Vec<&str> = known.as_array().into_iter().flatten().filter_map(|p| p["id"].as_str()).collect();
     // Only now: an invite exists only once the other side proved the code.
     let invite = match ipc::call_auto(
         paths,
@@ -937,11 +941,22 @@ async fn pair_offer_code(paths: &Paths, share: Option<String>, mode: Option<Mode
         let who = p["name"].as_str().map(str::to_string).unwrap_or_else(|| format!("{}…", short(&p["id"])));
         if let Ok(r) = &reply {
             if r["ok"] == json!(false) {
-                let access = invite["share"].as_str().map(|sh| format!(" with {} access to your '{sh}'", s(&invite["mode"]))).unwrap_or_default();
+                let cli = setup::cli();
+                let was_peer = p["id"].as_str().is_some_and(|id| known.contains(&id));
+                let here = match (was_peer, invite["share"].as_str()) {
+                    (false, sh) => {
+                        let access = sh.map(|sh| format!(" with {} access to your '{sh}'", s(&invite["mode"]))).unwrap_or_default();
+                        format!("Here, '{who}' is now a peer{access}; undo that with `{cli} peers rm {who}`, then run `{cli} pair` again")
+                    }
+                    (true, Some(sh)) => format!(
+                        "'{who}' was already a peer and now has {} access to your '{sh}' (see `{cli} grants`); run `{cli} pair` again",
+                        s(&invite["mode"])
+                    ),
+                    (true, None) => format!("'{who}' was already a peer, so nothing changed here; run `{cli} pair` again"),
+                };
                 bail!(
-                    "the other machine used the invite but could not finish pairing: {}. Here, '{who}' is now a peer{access}; undo that with `{cli} peers rm {who}`, then run `{cli} pair` again",
-                    clean_text(r["error"].as_str().unwrap_or("unknown error"), 300),
-                    cli = setup::cli()
+                    "the other machine used the invite but could not finish pairing: {}. {here}",
+                    clean_text(r["error"].as_str().unwrap_or("unknown error"), 300)
                 );
             }
         }

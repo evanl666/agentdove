@@ -1318,6 +1318,17 @@ offer pa --share pshare
 offer_result
 [ "$PAIR_RC" != 0 ] && grep -q "used the invite but could not finish pairing: disk full" "$PAIR_OUT" && grep -q "peers rm halfway" "$PAIR_OUT" \
     && ok "a joiner that used the invite but failed is reported as a failure, with how to undo it" || bad "redeem-fail: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+mkdir -p "$T/work/phalf"
+offer pa --share "$T/work/phalf"
+"$ADV" pair-joiner "$CODE" redeem-fail x >/dev/null 2>&1
+offer_result
+human pa share ls | grep -q phalf && human pa grants | grep -q "phalf" \
+    && ok "a folder shared for a pairing that half worked stays shared for the peer that got it" || bad "phalf: $(cat "$PAIR_OUT") $(human pa share ls) $(human pa grants)"
+offer pa --share pshare
+ADV_KEY_FILE="$T/pb/secret.key" "$ADV" pair-joiner "$CODE" redeem-fail x >/dev/null 2>&1
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "'quinn' was already a peer and now has read access" "$PAIR_OUT" && ! grep -q "peers rm" "$PAIR_OUT" \
+    && ok "an existing peer that fails halfway is not suggested for removal" || bad "existing peer redeem-fail: $(cat "$PAIR_OUT")"
 mkdir -p "$T/work/pfolder" "$T/work/pcancel" && echo "folder notes" >"$T/work/pfolder/f.md"
 offer pa --share "$T/work/pfolder"
 human pb pair "$CODE" --no-setup --no-autostart >/dev/null 2>&1
