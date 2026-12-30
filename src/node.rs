@@ -398,7 +398,7 @@ impl Node {
                         db.contacts().unwrap_or_default().into_iter().map(|c| c.name).collect();
                     if names.is_empty() {
                         let cli = crate::setup::cli();
-                        format!("(none yet — pair with `{cli} invite` / `{cli} join`)")
+                        format!("(none yet — pair with `{cli} pair` / `{cli} pair <code>`, or `{cli} invite` / `{cli} join`)")
                     } else {
                         names.join(", ")
                     }

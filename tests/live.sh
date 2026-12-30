@@ -486,13 +486,16 @@ agent b cat alice out cjk.log >"$T/work/cjk-copy.log"
 cmp -s "$T/work/out/cjk.log" "$T/work/cjk-copy.log" && ok "cat > file is byte-exact after a binary window" || bad "cat dropped bytes after a binary window"
 if [ "$(uname)" = Darwin ]; then
     # Names differing only in case / Unicode form are one file on APFS.
-    head -c $((300 * 1024 * 1024)) /dev/urandom >"$T/work/out/huge.bin" && mkdir -p "$T/work/cc"
+    # Big enough to outlast the 2 s a fetch waits for a download to let go
+    # (300 MiB could finish within it on an idle machine).
+    head -c $((1024 * 1024 * 1024)) /dev/urandom >"$T/work/out/huge.bin" && mkdir -p "$T/work/cc"
     agent b fetch alice out huge.bin -o "$T/work/cc/Copy.bin" >"$T/cc1.log" 2>&1 &
     CC=$!
     # Start the second fetch while the first is downloading.
     for _ in $(seq 1 100); do [ -e "$T/work/cc/Copy.bin.agentdove-partial" ] && break; sleep 0.02; done
     OUT=$(agent b fetch alice out huge.bin -o "$T/work/cc/copy.bin" 2>&1); wait "$CC"
-    grep -q "already in progress" <<<"$OUT" && [ "$(sha "$T/work/cc/Copy.bin")" = "$(sha "$T/work/out/huge.bin")" ] \
+    # Either refusal is right (the first may still finish first); the file must be intact.
+    grep -qE "already in progress|already exists here" <<<"$OUT" && [ "$(sha "$T/work/cc/Copy.bin")" = "$(sha "$T/work/out/huge.bin")" ] \
         && ok "a second fetch to the same file under another case is refused, file intact" || bad "case-variant fetches: $OUT / $(cat "$T/cc1.log")"
     rm -rf "$T/work/out/huge.bin" "$T/work/cc"
 fi
