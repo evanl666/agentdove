@@ -19,6 +19,16 @@ VARS=(COPILOT_CLI COPILOT_AGENT_SESSION_ID COPILOT_HOME CLAUDECODE CLAUDE_CODE_E
 UNSET=(); for v in "${VARS[@]}"; do UNSET+=(-u "$v"); done
 
 wait_online() { for _ in $(seq 1 120); do grep -q True <<<"$("$@" --json status 2>/dev/null | js "d['online']")" && return 0; sleep 0.5; done; return 1; }
+# Reads `inbox --from PEER` until text matching PATTERN arrives (other news
+# about that peer, e.g. that it joined, may come first): wait_msg CMD PEER PATTERN
+wait_msg() {
+    local out="" end=$((SECONDS + 300))
+    while [ "$SECONDS" -lt "$end" ]; do
+        out+="$("$1" inbox --wait 60 --from "$2" 2>&1)"$'\n'
+        grep -q -- "$3" <<<"$out" && break
+    done
+    printf '%s' "$out"
+}
 
 # ---------------------------------------------------------------- remote side
 if [ "${1:-}" = remote ]; then
@@ -41,7 +51,7 @@ if [ "${1:-}" = remote ]; then
     R fetch mac test docs -o "$W/docs" --sync >/dev/null 2>&1
     grep -q "1 unchanged" <<<"$(R fetch mac test docs -o "$W/docs" --sync 2>&1)" && ok "folder sync (second run: unchanged)" || bad "sync"
     grep -q Delivered <<<"$(R send mac "hello from github" 2>&1)" && ok "message to the other machine" || bad "send"
-    OUT=$(R inbox --wait 300 --from mac 2>&1)
+    OUT=$(wait_msg R mac "reply from mac")
     grep -q "reply from mac" <<<"$OUT" && grep -q "reply to" <<<"$OUT" && ok "threaded reply from the other machine" || bad "reply: $OUT"
     printf '# Handoff from the runner\nEverything checked out on Linux x86_64.\n' >"$W/handoff.md"
     grep -q "Sent handoff.md" <<<"$(R send-file mac "$W/handoff.md" --note "runner results" 2>&1)" && ok "handoff file sent" || bad "send-file"
@@ -114,7 +124,7 @@ echo "      remote run: https://github.com/$REPO/actions/runs/$RUN (building on 
 PAIRED=""
 for _ in $(seq 1 360); do grep -q gh-runner <<<"$(M peers 2>&1)" && { PAIRED=1; break; }; sleep 5; done
 [ -n "$PAIRED" ] && ok "the VM paired with this machine" || { bad "the VM never paired"; exit 1; }
-OUT=$(M inbox --wait 300 --from gh-runner 2>&1)
+OUT=$(wait_msg M gh-runner "hello from github")
 grep -q "hello from github" <<<"$OUT" && ok "message from the VM" || bad "no message: $OUT"
 MID=$(M --json history gh-runner | js "[m['id'] for m in d if m.get('body')=='hello from github'][-1]")
 grep -q Delivered <<<"$(M send gh-runner "reply from mac" --reply-to "$MID" 2>&1)" && ok "threaded reply delivered" || bad "reply"

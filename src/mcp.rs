@@ -129,13 +129,13 @@ pub struct InboxArgs {
     pub include_read: Option<bool>,
     /// Maximum number of messages (default 50). Unread messages come oldest first.
     pub limit: Option<usize>,
-    /// Only messages from this peer (others stay unread).
+    /// Only messages from this peer and notices about it, e.g. a message to it that could not be delivered (others stay unread).
     pub from: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitArgs {
-    /// Only wait for messages from this peer.
+    /// Only wait for messages from this peer (or notices about it, e.g. that a message to it could not be delivered).
     pub from: Option<String>,
     /// Seconds to wait (default 50, max 300).
     pub timeout_seconds: Option<u64>,

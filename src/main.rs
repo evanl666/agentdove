@@ -200,7 +200,7 @@ enum Cmd {
         /// Wait up to this many seconds for something new to arrive.
         #[arg(long, value_name = "SECS", num_args = 0..=1, default_missing_value = "300")]
         wait: Option<u64>,
-        /// Only messages from this peer (others stay unread).
+        /// Only messages from this peer and notices about it, e.g. a message to it that could not be delivered (others stay unread).
         #[arg(long)]
         from: Option<String>,
     },
