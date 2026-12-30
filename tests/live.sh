@@ -57,7 +57,7 @@ js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c d e f g i m n z r1 r2 pa pb pc; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc pd; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1230,6 +1230,12 @@ both() { local n=$1 p1=$2 p2=$3 out=$4; grep -qE -- "$p1" <<<"$out" && grep -qE 
 human pa init --name paula >/dev/null && human pa start >/dev/null
 human pb init --name quinn >/dev/null && human pb start >/dev/null
 human pc init --name rosa >/dev/null && human pc start >/dev/null
+human pd init --name quinn >/dev/null && human pd start >/dev/null
+# A joiner that proves the code and then never answers (checked at the end:
+# the inviter waits 2 minutes for it).
+human pc pair >"$T/pair-silent.out" 2>&1 & SILENT_PID=$!
+for _ in $(seq 1 60); do SCODE=$(grep -oE "pair [0-9]+-[a-z]+-[a-z]+" "$T/pair-silent.out" | awk '{print $2}'); [ -n "$SCODE" ] && break; sleep 0.5; done
+"$ADV" pair-joiner "$SCODE" silent >"$T/adv-silent.log" 2>&1 & ADV_SILENT=$!
 mkdir -p "$T/work/pshare" && echo "paula's notes" >"$T/work/pshare/notes.md"
 human pa share "$T/work/pshare" >/dev/null
 N0=$(invites pa)
@@ -1239,6 +1245,9 @@ expect_out "an unknown share is refused before a code is shown" "no share named 
 expect_out "a bad peer name is refused before the code is used" "invalid peer name" nopair pb pair 7-getaway-freedom --peer-name "Bad!"
 expect_out "an unreachable pairing server points to invite/join" "could not reach the pairing server.*invite.*join" nopair pa pair
 expect_out "something that is not a code is refused" "does not look like a pairing code" human pb pair hello
+OUT=$(human pa pair --share pshare --access-for 30s 2>&1)
+grep -q "access lifetime must be between" <<<"$OUT" && ! grep -qE "pair [0-9]+-" <<<"$OUT" \
+    && ok "an out-of-range --access-for is refused before a code is shown" || bad "pair --access-for 30s: $OUT"
 offer pa --share pshare
 both "the code pairs the other machine and grants the share" "Paired with 'paula'" "You have read access to their folder 'pshare'" \
     "$(human pb pair "$CODE" --no-setup --no-autostart 2>&1)"
@@ -1279,7 +1288,21 @@ offer pa
 expect_out "pairing with yourself is refused" "your own invite" human pa pair "$CODE"
 offer_result
 [ "$PAIR_RC" != 0 ] && ok "and the machine showing the code says so" || bad "self pair offer: rc=$PAIR_RC $(cat "$PAIR_OUT")"
-for h in pa pb pc; do human "$h" stop >/dev/null 2>&1; done
+offer pa
+human pd pair "$CODE" --no-setup --no-autostart >/dev/null 2>&1
+offer_result
+[ "$PAIR_RC" = 0 ] && grep -q "Paired with 'quinn-2'" "$PAIR_OUT" \
+    && ok "a second machine named quinn is shown under the name it was saved as (quinn-2)" || bad "name clash: rc=$PAIR_RC $(cat "$PAIR_OUT")"
+offer pa
+"$ADV" pair-joiner "$CODE" lie "$(human pa --json peers | js "[p['id'] for p in d if p['name'] == 'quinn'][0]")" >"$T/adv-lie.log" 2>&1
+offer_result
+[ "$PAIR_RC" != 0 ] && grep -q "never used the invite, so nothing was paired" "$PAIR_OUT" && [ "$(invites pa)" = "$N0" ] \
+    && ok "a joiner claiming success without using the invite is not believed, and the invite is deleted" || bad "lying joiner: rc=$PAIR_RC $(cat "$PAIR_OUT") $(cat "$T/adv-lie.log")"
+wait "$SILENT_PID"; RC=$?; kill "$ADV_SILENT" 2>/dev/null
+[ "$RC" != 0 ] && grep -q "did not answer, so nothing was paired" "$T/pair-silent.out" && [ "$(invites pc)" = 0 ] \
+    && grep -q "PASS  pair: an invite arrives" "$T/adv-silent.log" \
+    && ok "a joiner that never answers: nothing is paired and the invite is deleted" || bad "silent joiner: rc=$RC $(cat "$T/pair-silent.out") $(cat "$T/adv-silent.log")"
+for h in pa pb pc pd; do human "$h" stop >/dev/null 2>&1; done
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

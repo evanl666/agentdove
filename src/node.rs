@@ -200,6 +200,14 @@ pub fn encode_invite(addr: &EndpointAddr, token: &str) -> Result<String> {
     Ok(format!("{INVITE_PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&buf)))
 }
 
+/// How long access granted with an invite may last.
+pub fn check_grant_secs(secs: i64) -> Result<()> {
+    if !(60..=366 * 86400).contains(&secs) {
+        bail!("access lifetime must be between 1 minute and 366 days");
+    }
+    Ok(())
+}
+
 /// Parses an invite code into the inviter's address and the token string.
 pub fn decode_invite(code: &str) -> Result<(EndpointAddr, String)> {
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
@@ -3367,9 +3375,7 @@ impl Node {
             if share.is_none() {
                 bail!("--access-for needs a share");
             }
-            if !(60..=366 * 86400).contains(&g) {
-                bail!("access lifetime must be between 1 minute and 366 days");
-            }
+            check_grant_secs(g)?;
         }
         let mode = match (&share, mode) {
             (Some(s), m) => {

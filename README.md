@@ -329,8 +329,8 @@ connections may only redeem an invite, get one request per connection, and are
 rate limited.
 
 `agentdove pair` short codes (`7-purple-sausage`) go through the Magic Wormhole
-rendezvous server (`relay.magic-wormhole.io`, or `AGENTDOVE_PAIR_SERVER` for your
-own): both machines run a PAKE (SPAKE2) on the code, so the server
+rendezvous server (`wss://relay.magic-wormhole.io/v1`, over TLS on port 443; set
+`AGENTDOVE_PAIR_SERVER` to use your own): both machines run a PAKE (SPAKE2) on the code, so the server
 sees neither the code nor the invite, and a wrong guess makes the code stop working
 on both sides (one guess per code, so a 2-word code is not brute-forceable). Only
 after the other machine has proven it knows the code does the inviter create a

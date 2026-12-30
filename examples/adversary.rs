@@ -4,6 +4,8 @@
 //!   adversary stranger <target-addr-json>
 //!   adversary contact <invite-code> <state-dir>     (redeems the invite first)
 //!   adversary evil-owner <code-out-file>            (malicious share owner)
+//!   adversary pair-joiner <code> silent|lie <id>    (`pair` joiner that proves
+//!       the code, then never answers / claims success as <id> without joining)
 //!
 //! Prints PASS/FAIL lines and exits non-zero if any check fails.
 
@@ -550,6 +552,26 @@ async fn evil_owner(code_out: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// A `pair` joiner that knows the code (so the PAKE succeeds and it gets an
+/// invite) but then misbehaves.
+async fn pair_joiner(code: &str, how: &str, id: &str) -> Result<()> {
+    use magic_wormhole::{AppConfig, AppID, MailboxConnection, Wormhole};
+    let url = std::env::var("AGENTDOVE_PAIR_SERVER").unwrap_or_else(|_| "wss://relay.magic-wormhole.io/v1".into());
+    let cfg = AppConfig { id: AppID::new("agentdove.dev/pair/v1"), rendezvous_url: url.into(), app_version: serde_json::json!({}) };
+    let mailbox = MailboxConnection::connect(cfg, code.parse()?, false).await?;
+    let mut hole = Wormhole::connect(mailbox).await?;
+    let msg: serde_json::Value = hole.receive_json().await??;
+    check("pair: an invite arrives once the code is proven", msg["invite"].as_str().is_some_and(|i| i.starts_with("ad2")), &msg);
+    match how {
+        "silent" => tokio::time::sleep(Duration::from_secs(150)).await,
+        _ => {
+            hole.send_json(&serde_json::json!({"ok": true, "id": id})).await?;
+            let _ = hole.close().await;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -557,7 +579,8 @@ async fn main() -> Result<()> {
         Some("stranger") => stranger(serde_json::from_str(&args[2])?).await?,
         Some("contact") => contact(&args[2], PathBuf::from(&args[3])).await?,
         Some("evil-owner") => evil_owner(PathBuf::from(&args[2])).await?,
-        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file>"),
+        Some("pair-joiner") => pair_joiner(&args[2], &args[3], args.get(4).map_or("", |s| s.as_str())).await?,
+        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | pair-joiner <code> silent|lie <id>"),
     }
     let fails = FAILS.load(Ordering::SeqCst);
     if fails > 0 {

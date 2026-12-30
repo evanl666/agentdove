@@ -52,6 +52,7 @@ name = "agentdove"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "async-tungstenite",
  "blake3",
  "clap",
  "data-encoding",
@@ -257,11 +258,14 @@ dependencies = [
  "atomic-waker",
  "futures-core",
  "futures-io",
+ "futures-rustls",
  "futures-task",
  "futures-util",
  "log",
  "pin-project-lite",
+ "rustls-pki-types",
  "tungstenite",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1272,6 +1276,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "futures-rustls"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8f2f12607f92c69b12ed746fabf9ca4f5c482cba46679c1a75b874ed7c26adb"
+dependencies = [
+ "futures-io",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -4301,6 +4316,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.27",
 ]
