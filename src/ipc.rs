@@ -89,6 +89,9 @@ pub enum Ctl {
         timeout_secs: u64,
         #[serde(default = "default_true")]
         mark_read: bool,
+        /// Only messages in this room.
+        #[serde(default)]
+        room: Option<String>,
     },
     SendFile {
         peer: String,
@@ -126,10 +129,42 @@ pub enum Ctl {
         /// Only messages from this peer.
         #[serde(default)]
         from: Option<String>,
+        /// Only messages in this room.
+        #[serde(default)]
+        room: Option<String>,
     },
     /// Marks these received messages read (e.g. once shown to an agent).
     MarkRead {
         ids: Vec<String>,
+    },
+    Rooms,
+    RoomCreate {
+        name: String,
+        members: Vec<String>,
+    },
+    RoomAdd {
+        room: String,
+        members: Vec<String>,
+    },
+    RoomRemove {
+        room: String,
+        members: Vec<String>,
+    },
+    RoomClose {
+        room: String,
+    },
+    RoomLeave {
+        room: String,
+    },
+    RoomSend {
+        room: String,
+        text: String,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    RoomHistory {
+        room: String,
+        limit: usize,
     },
     RequestAccess {
         peer: String,

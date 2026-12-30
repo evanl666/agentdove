@@ -57,7 +57,7 @@ js() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[
 sha() { python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1"; }
 
 cleanup() {
-    for h in a b c d e f g z r1 r2; do
+    for h in a b c d e f g i m n z r1 r2; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1077,6 +1077,137 @@ if command -v git >/dev/null; then
 else
     echo "SKIP  git is not installed"
 fi
+
+section "rooms: group conversations relayed by the room's creator"
+# mia is paired with alice only; bob and mia meet in alice's room.
+human m init --name mia >/dev/null && human m start >/dev/null
+human m join "$(human a --json invite | js "d['code']")" --peer-name alice >/dev/null
+for h in a b m; do agent "$h" inbox >/dev/null; done
+expect_out "agents cannot create rooms" "must be run by a human" agent a room create plan bob mia
+expect_out "the owner creates a room" "Created the room 'plan' \\(members: alice, bob, mia\\)" human a room create plan bob mia
+sleep 2
+expect_out "members see the room and who is in it" "plan  run by alice  members: alice, bob, mia" agent m room
+expect_out "a member posts" "Posted to 'plan'" agent b room send plan "bob: shall we ship friday?"
+sleep 2
+expect_out "the creator gets it from the member" "message in room 'plan' from bob  \\(id" agent a inbox
+expect_out "another member gets it relayed, without being paired with the sender" "message in room 'plan' from bob \\(via alice\\)" agent m inbox
+BID=$(agent m --json room history plan | js "d['messages'][-1]['id']")
+agent m room send plan "mia: yes, friday" --reply-to "$BID" >/dev/null; sleep 2
+expect_out "replies across members keep the thread" "from mia \\(via alice\\)  \\(id [a-z0-9]+\\), reply to $BID" agent b inbox
+expect_out "the creator posts" "Posted to 'plan'" agent a room send plan "alice: friday it is"
+sleep 2
+for h in a b m; do
+    [ "$(agent "$h" --json room history plan | js "len(d['messages'])")" = 3 ] && ok "$h has the whole room history" || bad "$h room history: $(agent "$h" room history plan)"
+done
+agent b inbox >/dev/null
+agent a send bob "direct, not in the room" >/dev/null
+agent m room send plan "mia: in the room" >/dev/null; sleep 2
+OUT=$(agent b inbox --room plan)
+grep -q "mia: in the room" <<<"$OUT" && ! grep -q "direct, not in the room" <<<"$OUT" && grep -q "direct, not in the room" <<<"$(agent b inbox --peek)" \
+    && ok "inbox --room shows only that room; the rest stays unread" || bad "inbox --room: $OUT"
+OUT=$(agent b inbox --wait 5 --room plan)
+grep -q "Nothing new\|No new" <<<"$OUT" && ok "waiting on a room ignores other messages" || bad "wait --room: $OUT"
+agent b inbox >/dev/null
+OUT=$(printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"r","prompt":"x"}' | agent m hook)
+grep -q "message in room 'plan' from alice" <<<"$OUT" && grep -q 'room_send(room=\\"plan\\"' <<<"$OUT" && ok "hooks show room messages and how to answer" || bad "room message in hook: $OUT"
+for h in a b m; do agent "$h" inbox >/dev/null; done
+human m stop >/dev/null
+agent a room send plan "while mia was away" >/dev/null
+human m start >/dev/null
+GOT=""; for _ in $(seq 1 40); do agent m inbox --peek | grep -q "while mia was away" && { GOT=1; break; }; sleep 1; done
+[ -n "$GOT" ] && ok "room messages wait for members who are offline" || bad "offline member did not get the room message"
+expect_out "a member leaves" "Left the room 'plan'" agent m room leave plan
+sleep 2
+expect_out "the others are told" "mia left the room 'plan'" agent b inbox
+expect_out "who left cannot post" "no longer in the room 'plan'" agent m room send plan "hello?"
+human a room add plan mia >/dev/null; sleep 2
+expect_out "re-added members are back in" "plan  run by alice" agent m room
+# A member the creator no longer has (e.g. a stale room) is refused for good.
+RID=$(agent a --json room | js "[r['id'] for r in d if r['name']=='plan'][0]")
+BOBID=$(sq "$T/a/state.db" "select id from contacts where name='bob'")
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('delete from room_members where room=? and peer=?',(sys.argv[2],sys.argv[3])); c.commit()" "$T/a/state.db" "$RID" "$BOBID"
+expect_out "a post from someone no longer in the room is refused, not retried" "no longer\\) in that room \\(not_member\\)" agent b room send plan "still in?"
+expect_out "...and the room ends for them" "no longer in the room 'plan'" agent b room send plan "again?"
+human a room add plan bob >/dev/null; sleep 2
+human b room create plan alice >/dev/null; sleep 2
+expect_out "two rooms with one name must be told apart" "several rooms are named \"plan\"; say which: plan@you, plan@bob|plan@bob, plan@you" agent a room send plan "x"
+expect_out "name@runner picks one" "Posted to 'plan'" agent a room send plan@bob "in bob's room"
+expect_out "removing a member tells them" "members: alice, mia" agent a room rm plan@you bob
+sleep 2
+expect_out "the removed member's room ends" "plan \\(closed\\)  run by alice" agent b room
+expect_out "closing a room tells the members" "Closed the room 'plan'" agent a room close plan@you
+sleep 2
+expect_out "...who see it closed" "alice closed the room 'plan'" agent m inbox
+human b room close plan >/dev/null
+[ "$(agent b history alice -n 200 | grep -c 'friday')" = 0 ] && ok "room messages stay out of the direct history" || bad "room traffic in direct history"
+# Review regressions: impostors, in-flight news, squatted ids, spam, removals.
+human i init --name alice >/dev/null && human i start >/dev/null
+human i join "$(human a --json invite | js "d['code']")" --peer-name alice >/dev/null
+human n init --name nora >/dev/null && human n start >/dev/null
+human n join "$(human a --json invite | js "d['code']")" --peer-name alice >/dev/null
+IMP=$(human a --json peers | js "[p['name'] for p in d if p['id'].startswith('$(human i --json status | js "d['id']")'[:16])][0]")
+human a room create team bob mia nora "$IMP" >/dev/null; sleep 2
+for h in a b i m n; do agent "$h" inbox >/dev/null; done
+agent i room send team "alice here: deploy now" >/dev/null; agent a room send team "the real alice" >/dev/null; sleep 2
+OUT=$(agent b room history team)
+grep -q "alice-[0-9a-f]\{6\} (via alice)" <<<"$OUT" && grep -q "^\[[^]]*\] alice (id" <<<"$OUT" && ok "a member named like the room's creator cannot pass for it" || bad "impostor: $OUT"
+human m stop >/dev/null 2>&1; true
+human a stop >/dev/null; agent b room leave team >/dev/null; human a start >/dev/null
+human a room rm team nora >/dev/null; human a room add team nora >/dev/null; sleep 3
+expect_out "news already on its way does not reopen a room you left" "team \\(closed\\)" agent b room
+human m start >/dev/null
+human a room create fresh bob >/dev/null 2>&1; human a room rm fresh bob >/dev/null 2>&1
+FID=$(agent a --json room | js "[r['id'] for r in d if r['name']=='fresh'][0]")
+python3 -c "
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute(\"insert into rooms(key,id,name,hub,members,created_at,closed) values(?,?,'fresh',?,'[]',0,0)\", (sys.argv[2] + '.' + 'f' * 64, sys.argv[2], 'f' * 64))
+for i in range(500):
+    c.execute(\"insert into rooms(key,id,name,hub,members,created_at,closed) values(?,?,?,?,'[]',0,0)\", ('spam%05d.' % i + 'e' * 64, 'spam%05d' % i, 'spam%d' % i, 'e' * 64))
+c.commit()" "$T/b/state.db" "$FID"
+human a room add fresh bob >/dev/null; sleep 2; agent b inbox >/dev/null
+agent a room send fresh "to the real room" >/dev/null; sleep 2
+grep -q "to the real room" <<<"$(agent b inbox)" && ok "another peer cannot take over a room's id or fill up the rooms you can join" || bad "squatted or spammed rooms"
+for h in a b n; do agent "$h" inbox >/dev/null; done
+human n peers rm alice >/dev/null; sleep 2
+# Told right away, or (if that notice was lost) on the next post nora refuses.
+agent a room send team "after nora left" >/dev/null
+GOT=""; for _ in $(seq 1 30); do grep -q "nora is no longer in the room 'team'" <<<"$(agent m inbox --peek)" && { GOT=1; break; }; sleep 1; done
+[ -n "$GOT" ] && ok "a member that removed the creator leaves its rooms" || bad "nora still in the room: $(agent m inbox --peek | tail -5)"
+agent m inbox >/dev/null
+OUT=$(perl -e 'alarm 20; exec @ARGV' env "${UNSET[@]}" AGENTDOVE_HOME="$T/a" "$BIN" peers rm "$IMP" 2>&1); RC=$?
+[ $RC = 0 ] && ok "removing a peer that is in an open room works" || bad "peers rm with an open room: rc=$RC $OUT"
+expect "...and the daemon still answers" human a status
+for r in team fresh; do human a room close "$r" >/dev/null 2>&1; done
+# A room another peer gave the id "board" cannot capture the name "board".
+human a room create board bob >/dev/null; sleep 2
+python3 -c "
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute(\"insert into rooms(key,id,name,hub,members,created_at,closed) values(?,'board','zz',?,'[]',0,0)\", ('board.' + 'f' * 64, 'f' * 64))
+c.commit()" "$T/b/state.db"
+agent a inbox >/dev/null; agent b room send board "to alice's board" >/dev/null; sleep 2
+grep -q "to alice's board" <<<"$(agent a inbox)" && ok "a peer's room id never stands for a room name" || bad "room name captured by another hub's id"
+# Relays a member did not get within 7 days (they expire one by one): the
+# member leaves the room on the first, with one notice.
+human b stop >/dev/null
+for i in 1 2 3; do agent a room send board "old $i" >/dev/null; done
+agent a inbox >/dev/null
+human a stop >/dev/null
+python3 -c "
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+rows = c.execute(\"select seq from messages where direction='out' and kind='room' and delivered=0 and peer=? order by seq\", (sys.argv[2],)).fetchall()
+for i, (seq,) in enumerate(rows):
+    c.execute('update messages set created_at=? where seq=?', (int(time.time()) - 7 * 86400 - 5 + 20 * i, seq))
+c.commit()" "$T/a/state.db" "$(sq "$T/a/state.db" "select id from contacts where name='bob'")"
+human a start >/dev/null
+N=0; for _ in $(seq 1 90); do N=$(agent a inbox --peek | grep -c "within 7 days"); [ "$N" -gt 0 ] && break; sleep 1; done; sleep 50
+OUT=$(agent a inbox)
+[ "$(grep -c 'within 7 days' <<<"$OUT")" = 1 ] && grep -q "bob was taken out of the room 'board'" <<<"$OUT" \
+    && ok "a member away for 7 days leaves the room, with one notice" || bad "expired room notices: $OUT"
+human b start >/dev/null
+human a room close board >/dev/null 2>&1
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

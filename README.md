@@ -126,6 +126,7 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 | `send_message` | message a peer's agent (`reply_to` threads answers) | yes |
 | `handoff`, `open_handoff` | hand your work to a peer's agent (summary + where the code is + changes only you have); open one you received | yes |
 | `send_file`, `save_file` | push a document to a peer's inbox (queued if they're offline); save one you received | yes |
+| `rooms`, `room_send`, `room_history` | group conversations your user set up: list them, post, catch up | `room_send` only |
 | `request_access` | ask an owner for read/write access | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
@@ -181,6 +182,14 @@ Claude tells you what arrived and asks before acting on it or answering.
   days); files nobody saves are removed from the inbox 30 days after they arrive.
 * **Ask and wait** — `send_message` a question, then `wait_for_message(from=alice)`;
   the answer arrives in seconds, linked with `reply_to`.
+* **Group conversations (rooms)** — `agentdove room create plan bob carol` makes
+  a room you run: everything posted in it goes to every member, relayed by your
+  machine, so bob and carol need not be paired with each other. Agents post with
+  `room_send` and catch up with `room_history`; messages show who wrote them and,
+  when relayed, who relayed them (`from carol (via alice)`), and wait for members
+  who are offline. `room add` / `room rm` / `room close` manage it, `room leave`
+  leaves one someone else runs. Only people (not agents) create rooms and add
+  members. Everyone in a room needs agentdove 0.5 or later.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
   `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
   local copy current (files edited locally are kept, never overwritten). Anything a
@@ -291,6 +300,8 @@ agentdove shares <peer> | ls <peer> <share> [path] [-r] | cat … | search <peer
 agentdove fetch <peer> <share> <path> [-o dest] [--sync] [--overwrite] | put <peer> <share> <file>
 agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note …] | save <id>
 agentdove handoff <peer> -m "…" | -F summary.md [--title T] [--no-changes] [-o file.md]
+agentdove room [ls] | room create <name> <peer>… | room add|rm <name> <peer>… | room close|leave <name>
+agentdove room send <name> <text> [--reply-to ID] | room history <name> [-n 30]
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
 agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]

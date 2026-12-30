@@ -94,6 +94,17 @@ pub fn inbox_json(node: &Node, msgs: Vec<crate::store::MessageRow>) -> Value {
                 if let Some(r) = d.get("reply_to").and_then(|r| r.as_str()) {
                     v["reply_to"] = json!(r);
                 }
+                // Checked when it arrived: who wrote it, in which room, and
+                // the hub that relayed it.
+                if m.kind == "room" && m.direction == "in" {
+                    if let Some(f) = d.get("from").and_then(|f| f.as_str()) {
+                        v["from"] = json!(f);
+                    }
+                    v["room"] = d.get("room_name").cloned().unwrap_or(Value::Null);
+                    if let Some(via) = d.get("via") {
+                        v["via"] = via.clone();
+                    }
+                }
                 if m.kind == "file" {
                     v["file"] = d.get("file").cloned().unwrap_or(Value::Null);
                     v["size"] = d.get("size").cloned().unwrap_or(Value::Null);
@@ -422,9 +433,21 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(v)
         }
         Ctl::MarkRead { ids } => Ok(json!({"marked": node.db().mark_read_ids(&ids)?})),
-        Ctl::Wait { from, timeout_secs, mark_read } => {
+        Ctl::Rooms => node.rooms_json(),
+        Ctl::RoomCreate { name, members } => node.room_create(&name, &members),
+        Ctl::RoomAdd { room, members } => node.room_add(&room, &members),
+        Ctl::RoomRemove { room, members } => node.room_remove(&room, &members),
+        Ctl::RoomClose { room } => node.room_close(&room),
+        Ctl::RoomLeave { room } => node.room_leave(&room),
+        Ctl::RoomSend { room, text, reply_to } => node.room_send(&room, &text, reply_to).await,
+        Ctl::RoomHistory { room, limit } => node.room_history(&room, limit),
+        Ctl::Wait { from, timeout_secs, mark_read, room } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
+                None => None,
+            };
+            let room_id = match room {
+                Some(r) => Some(node.resolve_room(&r)?.key),
                 None => None,
             };
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.min(600));
@@ -432,8 +455,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 let notified = node.inbox_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if node.db().unread_matching(peer_id.as_deref())? > 0 {
-                    let msgs = node.db().inbox_from(peer_id.as_deref(), false, 100, mark_read)?;
+                if node.db().unread_matching(peer_id.as_deref(), room_id.as_deref())? > 0 {
+                    let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), false, 100, mark_read)?;
                     return Ok(inbox_json(node, msgs));
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -514,12 +537,17 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             limit,
             mark_read,
             from,
+            room,
         } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
                 None => None,
             };
-            let msgs = node.db().inbox_from(peer_id.as_deref(), include_read, limit.clamp(1, 500), mark_read)?;
+            let room_id = match room {
+                Some(r) => Some(node.resolve_room(&r)?.key),
+                None => None,
+            };
+            let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), include_read, limit.clamp(1, 500), mark_read)?;
             Ok(inbox_json(node, msgs))
         }
         Ctl::RequestAccess {
@@ -662,6 +690,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::PeerRemove { peer } => {
             let (id, name) = node.resolve_peer(&peer)?;
             node.tell_removed(id).await;
+            node.forget_room_peer(&id.to_string())?;
             node.db().remove_contact(&id.to_string())?;
             node.disconnect(id).await;
             node.db()

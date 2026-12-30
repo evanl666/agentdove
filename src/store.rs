@@ -125,6 +125,33 @@ pub struct MessageRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RoomRow {
+    /// Local name: `id` for rooms run here, "<id>.<hub>" otherwise.
+    pub key: String,
+    /// The room's id as its hub chose it.
+    pub id: String,
+    pub name: String,
+    /// '' when this machine runs the room.
+    pub hub: String,
+    /// For rooms run elsewhere: the member names the hub announced.
+    pub members: Vec<String>,
+    pub created_at: i64,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomLogRow {
+    pub id: String,
+    /// Who wrote it ('' = this machine).
+    pub sender: String,
+    /// The hub that relayed it, if it was not written by the hub itself.
+    pub via: Option<String>,
+    pub body: String,
+    pub reply_to: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AuditRow {
     pub ts: i64,
     pub peer: String,
@@ -189,6 +216,22 @@ impl Store {
             -- Temp files being written; whatever a crash left is deleted at start.
             CREATE TABLE IF NOT EXISTS temp_files(
                 path TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+            -- Rooms this machine is in. hub '' = this machine runs the room and
+            -- relays its messages; else the hub peer's id, and `members` the
+            -- member names the hub announced. (Older versions ignore these.)
+            -- `key` is the local name of a room: its id for rooms run here,
+            -- "<id>.<hub>" for others (a peer cannot take another hub's id).
+            CREATE TABLE IF NOT EXISTS rooms(
+                key TEXT PRIMARY KEY, id TEXT NOT NULL, name TEXT NOT NULL, hub TEXT NOT NULL,
+                members TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0, UNIQUE(hub, id));
+            CREATE TABLE IF NOT EXISTS room_members(
+                room TEXT NOT NULL, peer TEXT NOT NULL, added_at INTEGER NOT NULL,
+                PRIMARY KEY(room, peer));
+            CREATE TABLE IF NOT EXISTS room_log(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, id TEXT NOT NULL,
+                sender TEXT NOT NULL, via TEXT, body TEXT NOT NULL, reply_to TEXT,
+                created_at INTEGER NOT NULL, UNIQUE(room, id));
             "#,
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -225,6 +268,7 @@ impl Store {
             "DELETE FROM audit WHERE seq <= (SELECT MAX(seq) FROM audit) - 100000",
             [],
         )?;
+        conn.execute("DELETE FROM room_log WHERE seq <= (SELECT MAX(seq) FROM room_log) - 100000", [])?;
         conn.execute(
             "DELETE FROM messages WHERE delivered=1 AND created_at < ?1
              AND (read=1 OR (direction='in' AND kind='file'))",
@@ -839,12 +883,14 @@ impl Store {
 
     /// Incoming messages, oldest first. Marks returned messages as read when asked.
     pub fn inbox(&self, include_read: bool, limit: usize, mark_read: bool) -> Result<Vec<MessageRow>> {
-        self.inbox_from(None, include_read, limit, mark_read)
+        self.inbox_from(None, None, include_read, limit, mark_read)
     }
 
+    /// Received messages, optionally only from one peer or in one room (id).
     pub fn inbox_from(
         &self,
         peer: Option<&str>,
+        room: Option<&str>,
         include_read: bool,
         limit: usize,
         mark_read: bool,
@@ -855,10 +901,11 @@ impl Store {
                 // Unread: oldest first, like a queue. Everything: the latest.
                 "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
                  AND (?3 IS NULL OR peer=?3)
+                 AND (?4 IS NULL OR (kind='room' AND json_extract(data,'$.room')=?4))
                  ORDER BY CASE WHEN ?1=1 THEN -seq ELSE seq END LIMIT ?2",
                 Self::MSG_COLS
             ))?;
-            let rows = st.query_map(params![include_read, limit as i64, peer], |r| {
+            let rows = st.query_map(params![include_read, limit as i64, peer, room], |r| {
                 let seq: i64 = r.get(0)?;
                 let data: Option<String> = r.get(6)?;
                 Ok((
@@ -922,11 +969,12 @@ impl Store {
 
     /// Unread messages, optionally only those from or about one peer (e.g.
     /// "your message to them was not delivered" ends a wait for their reply).
-    pub fn unread_matching(&self, peer: Option<&str>) -> Result<i64> {
+    pub fn unread_matching(&self, peer: Option<&str>, room: Option<&str>) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0
-             AND (?1 IS NULL OR peer=?1)",
-            [peer],
+             AND (?1 IS NULL OR peer=?1)
+             AND (?2 IS NULL OR (kind='room' AND json_extract(data,'$.room')=?2))",
+            params![peer, room],
             |r| r.get(0),
         )?)
     }
@@ -935,13 +983,136 @@ impl Store {
     /// the latest `limit`, oldest first.
     pub fn conversation(&self, peer: &str, limit: usize) -> Result<Vec<MessageRow>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {} FROM messages WHERE peer=?1 AND (kind NOT IN ('notice','event')
+            "SELECT {} FROM messages WHERE peer=?1 AND kind != 'room' AND (kind NOT IN ('notice','event')
              OR json_extract(data,'$.type') IN ('access_request','access_requested','access_decision','grant_issued','grant_revoked'))
              ORDER BY seq DESC LIMIT ?2",
             Self::MSG_COLS
         ))?;
         let rows = st.query_map(params![peer, limit as i64], Self::message_from_row)?;
         let mut out: Vec<MessageRow> = rows.collect::<rusqlite::Result<_>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    fn room_from_row(r: &rusqlite::Row) -> rusqlite::Result<RoomRow> {
+        let members: String = r.get(4)?;
+        Ok(RoomRow {
+            key: r.get(0)?,
+            id: r.get(1)?,
+            name: r.get(2)?,
+            hub: r.get(3)?,
+            members: serde_json::from_str(&members).unwrap_or_default(),
+            created_at: r.get(5)?,
+            closed: r.get::<_, i64>(6)? != 0,
+        })
+    }
+
+    const ROOM_COLS: &'static str = "key, id, name, hub, members, created_at, closed";
+
+    pub fn rooms(&self) -> Result<Vec<RoomRow>> {
+        let mut st = self.conn.prepare(&format!("SELECT {} FROM rooms ORDER BY closed, name, created_at", Self::ROOM_COLS))?;
+        let rows = st.query_map([], Self::room_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn room(&self, key: &str) -> Result<Option<RoomRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM rooms WHERE key=?1", Self::ROOM_COLS), [key], Self::room_from_row)
+            .optional()?)
+    }
+
+    /// A room by the id its hub chose ('' = run here).
+    pub fn room_of(&self, hub: &str, id: &str) -> Result<Option<RoomRow>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {} FROM rooms WHERE hub=?1 AND id=?2", Self::ROOM_COLS), [hub, id], Self::room_from_row)
+            .optional()?)
+    }
+
+    /// Open rooms a peer runs here.
+    pub fn open_rooms_of_hub(&self, hub: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM rooms WHERE hub=?1 AND closed=0", [hub], |r| r.get(0))?)
+    }
+
+    /// Forgets all but the newest `keep` closed rooms a peer ran here (and
+    /// their messages), so no peer can grow the table without bound.
+    pub fn prune_closed_rooms(&self, hub: &str, keep: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM rooms WHERE hub=?1 AND closed=1 AND key NOT IN
+             (SELECT key FROM rooms WHERE hub=?1 AND closed=1 ORDER BY created_at DESC, key LIMIT ?2)",
+            params![hub, keep],
+        )?;
+        self.conn.execute("DELETE FROM room_log WHERE room NOT IN (SELECT key FROM rooms)", [])?;
+        self.conn.execute("DELETE FROM room_members WHERE room NOT IN (SELECT key FROM rooms)", [])?;
+        Ok(())
+    }
+
+    /// Creates a room or updates its name and members; `reopen` also opens
+    /// it again if it was closed (left, removed, closed).
+    pub fn put_room(&self, r: &RoomRow, reopen: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO rooms(key, id, name, hub, members, created_at, closed) VALUES(?1,?2,?3,?4,?5,?6,0)
+             ON CONFLICT(key) DO UPDATE SET name=excluded.name, members=excluded.members,
+             closed=CASE WHEN ?7 THEN 0 ELSE rooms.closed END",
+            params![r.key, r.id, r.name, r.hub, serde_json::to_string(&r.members)?, r.created_at, reopen],
+        )?;
+        Ok(())
+    }
+
+    pub fn close_room(&self, key: &str) -> Result<()> {
+        self.conn.execute("UPDATE rooms SET closed=1 WHERE key=?1", [key])?;
+        Ok(())
+    }
+
+    /// Ends every room a peer runs here (e.g. once it removed this machine).
+    pub fn close_rooms_of_hub(&self, hub: &str) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE rooms SET closed=1 WHERE hub=?1 AND closed=0", [hub])?)
+    }
+
+    pub fn room_members(&self, room: &str) -> Result<Vec<String>> {
+        // In the order they were added (rowid breaks ties within a second).
+        let mut st = self.conn.prepare("SELECT peer FROM room_members WHERE room=?1 ORDER BY added_at, rowid")?;
+        let rows = st.query_map([room], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_room_member(&self, room: &str, peer: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO room_members(room, peer, added_at) VALUES(?1,?2,?3)",
+            params![room, peer, now()],
+        )? > 0)
+    }
+
+    pub fn remove_room_member(&self, room: &str, peer: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM room_members WHERE room=?1 AND peer=?2", [room, peer])? > 0)
+    }
+
+    /// Open rooms this machine runs that a peer is a member of.
+    pub fn rooms_with_member(&self, peer: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT m.room FROM room_members m JOIN rooms r ON r.key=m.room WHERE m.peer=?1 AND r.hub='' AND r.closed=0",
+        )?;
+        let rows = st.query_map([peer], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_room_log(&self, room: &str, e: &RoomLogRow) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO room_log(room, id, sender, via, body, reply_to, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![room, e.id, e.sender, e.via, e.body, e.reply_to, e.created_at],
+        )? > 0)
+    }
+
+    /// The latest `limit` messages of a room, oldest first.
+    pub fn room_log(&self, room: &str, limit: usize) -> Result<Vec<RoomLogRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, sender, via, body, reply_to, created_at FROM room_log WHERE room=?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![room, limit as i64], |r| {
+            Ok(RoomLogRow { id: r.get(0)?, sender: r.get(1)?, via: r.get(2)?, body: r.get(3)?, reply_to: r.get(4)?, created_at: r.get(5)? })
+        })?;
+        let mut out: Vec<RoomLogRow> = rows.collect::<rusqlite::Result<_>>()?;
         out.reverse();
         Ok(out)
     }
@@ -1053,6 +1224,15 @@ impl Store {
 
     /// Gives up on an outgoing message: it is no longer retried and its
     /// history entry says why it was not delivered.
+    /// Gives up on every queued relay of one room (its id) to a peer.
+    pub fn fail_room_relays(&self, peer: &str, room: &str, reason: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET delivered=1, data=json_set(coalesce(data,'{}'),'$.failed',?3)
+             WHERE direction='out' AND peer=?1 AND kind='room' AND delivered=0 AND json_extract(data,'$.room')=?2",
+            params![peer, room, reason],
+        )?)
+    }
+
     pub fn mark_failed(&self, peer: &str, id: &str, reason: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET delivered=1, data=json_set(coalesce(data,'{}'),'$.failed',?3)
@@ -1142,6 +1322,38 @@ mod tests {
         let s = Store::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         s
+    }
+
+    #[test]
+    fn prunes_closed_rooms_per_hub() {
+        let dir = std::env::temp_dir().join(format!("agentdove-rooms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("state.db")).unwrap();
+        let room = |i: usize, hub: &str, closed: bool| RoomRow {
+            key: format!("r{i:04}.{hub}"),
+            id: format!("r{i:04}"),
+            name: format!("n{i}"),
+            hub: hub.into(),
+            members: vec![],
+            created_at: i as i64,
+            closed,
+        };
+        for i in 0..105 {
+            s.put_room(&room(i, "h1", true), true).unwrap();
+            s.close_room(&format!("r{i:04}.h1")).unwrap();
+        }
+        s.put_room(&room(200, "h1", false), true).unwrap();
+        s.put_room(&room(300, "h2", false), true).unwrap();
+        s.close_room("r0300.h2").unwrap();
+        s.prune_closed_rooms("h1", 100).unwrap();
+        let rooms = s.rooms().unwrap();
+        assert_eq!(rooms.iter().filter(|r| r.hub == "h1" && r.closed).count(), 100);
+        // The oldest went; open rooms and other hubs' rooms stay.
+        assert!(!rooms.iter().any(|r| r.key == "r0000.h1"));
+        assert!(rooms.iter().any(|r| r.key == "r0200.h1" && !r.closed));
+        assert!(rooms.iter().any(|r| r.key == "r0300.h2"));
+        assert_eq!(s.open_rooms_of_hub("h1").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

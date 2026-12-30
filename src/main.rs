@@ -184,6 +184,12 @@ enum Cmd {
         #[arg(long)]
         reply_to: Option<String>,
     },
+    /// Group conversations: rooms you run relay messages to all members, so
+    /// members only need to be paired with you.
+    Room {
+        #[command(subcommand)]
+        cmd: Option<RoomCmd>,
+    },
     /// Hand your work to a peer: a summary plus where the code is and the
     /// changes only this machine has (commits not pushed, uncommitted edits).
     Handoff {
@@ -239,6 +245,9 @@ enum Cmd {
         /// Only messages from this peer and notices about it, e.g. a message to it that could not be delivered (others stay unread).
         #[arg(long)]
         from: Option<String>,
+        /// Only messages in this room (others stay unread).
+        #[arg(long)]
+        room: Option<String>,
     },
     /// Show the conversation with a peer (both directions).
     History {
@@ -388,6 +397,45 @@ enum ShareCmd {
 }
 
 #[derive(Subcommand)]
+enum RoomCmd {
+    /// List your rooms and their members.
+    Ls,
+    /// Create a room you run, with these peers as members.
+    Create { name: String, peers: Vec<String> },
+    /// Add peers to a room you run.
+    Add {
+        room: String,
+        #[arg(required = true)]
+        peers: Vec<String>,
+    },
+    /// Remove peers from a room you run.
+    Rm {
+        room: String,
+        #[arg(required = true)]
+        peers: Vec<String>,
+    },
+    /// Close a room you run (members are told).
+    Close { room: String },
+    /// Leave a room someone else runs.
+    Leave { room: String },
+    /// Post to a room.
+    Send {
+        room: String,
+        #[arg(required = true)]
+        text: Vec<String>,
+        /// Id of the message you are answering.
+        #[arg(long)]
+        reply_to: Option<String>,
+    },
+    /// Show a room's conversation.
+    History {
+        room: String,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum PeersCmd {
     /// List peers.
     Ls,
@@ -420,7 +468,7 @@ const AGENT_ENV_VARS: &[&str] = &[
 fn require_human(action: &str) -> Result<()> {
     if let Some(v) = AGENT_ENV_VARS.iter().find(|v| std::env::var_os(v).is_some()) {
         bail!(
-            "`{cli} {action}` changes who can access this machine, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it.",
+            "`{cli} {action}` decides who can access this machine or its messages, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it.",
             cli = setup::cli()
         );
     }
@@ -549,7 +597,7 @@ async fn hook(paths: &Paths) {
     // Hooks can run at the same time (a plugin's and a user-level one, or
     // several sessions).
     let _lock = mcp::hook_lock(paths);
-    let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None };
+    let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None, room: None };
     let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &peek)).await else { return };
     let Some((text, fits)) = mcp::hook_context(&v) else { return };
     if fits {
@@ -560,7 +608,7 @@ async fn hook(paths: &Paths) {
         match tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &Ctl::MarkRead { ids })).await {
             // A daemon from before MarkRead: the same (oldest) items.
             Ok(Err(e)) if format!("{e:#}").contains("unknown variant") => {
-                let take = Ctl::Inbox { include_read: false, limit: n, mark_read: true, from: None };
+                let take = Ctl::Inbox { include_read: false, limit: n, mark_read: true, from: None, room: None };
                 let _ = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &take)).await;
             }
             // Otherwise never mark anything else: the daemon may still finish
@@ -1145,6 +1193,100 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Queued: {}", s(&v["note"]));
             }
         }
+        Cmd::Room { cmd } => match cmd.unwrap_or(RoomCmd::Ls) {
+            RoomCmd::Ls => {
+                let v = call(Ctl::Rooms).await?;
+                let list = v.as_array().cloned().unwrap_or_default();
+                if json_out {
+                    print_json(&v);
+                } else if list.is_empty() {
+                    println!("No rooms yet. Create one with `{} room create <name> <peer>…`.", setup::cli());
+                } else {
+                    for r in list {
+                        let members: Vec<String> = r["members"].as_array().into_iter().flatten().map(|m| s(m)).collect();
+                        println!(
+                            "{}{}  run by {}  members: {}",
+                            s(&r["name"]),
+                            if r["closed"] == json!(true) { " (closed)" } else { "" },
+                            s(&r["run_by"]),
+                            members.join(", ")
+                        );
+                    }
+                }
+            }
+            RoomCmd::Create { name, peers } => {
+                require_human("room create")?;
+                let v = call(Ctl::RoomCreate { name, members: peers }).await?;
+                if json_out {
+                    print_json(&v)
+                } else {
+                    let members: Vec<String> = v["members"].as_array().into_iter().flatten().map(|m| s(m)).collect();
+                    println!("✓ Created the room '{}' (members: {}). You relay its messages, so members need not be paired with each other.", s(&v["room"]), members.join(", "));
+                }
+            }
+            RoomCmd::Add { room, peers } => {
+                require_human("room add")?;
+                let v = call(Ctl::RoomAdd { room, members: peers }).await?;
+                if json_out {
+                    print_json(&v)
+                } else {
+                    let members: Vec<String> = v["members"].as_array().into_iter().flatten().map(|m| s(m)).collect();
+                    println!("✓ '{}' members: {}", s(&v["room"]), members.join(", "));
+                }
+            }
+            RoomCmd::Rm { room, peers } => {
+                let v = call(Ctl::RoomRemove { room, members: peers }).await?;
+                if json_out {
+                    print_json(&v)
+                } else {
+                    let members: Vec<String> = v["members"].as_array().into_iter().flatten().map(|m| s(m)).collect();
+                    println!("✓ '{}' members: {}", s(&v["room"]), members.join(", "));
+                }
+            }
+            RoomCmd::Close { room } => {
+                let v = call(Ctl::RoomClose { room }).await?;
+                if json_out { print_json(&v) } else { println!("✓ Closed the room '{}'.", s(&v["closed"])) }
+            }
+            RoomCmd::Leave { room } => {
+                let v = call(Ctl::RoomLeave { room }).await?;
+                if json_out { print_json(&v) } else { println!("✓ Left the room '{}'.", s(&v["left"])) }
+            }
+            RoomCmd::Send { room, text, reply_to } => {
+                let v = call(Ctl::RoomSend { room, text: text.join(" "), reply_to }).await?;
+                if json_out {
+                    print_json(&v)
+                } else if v["status"] == json!("queued") {
+                    println!("Queued for '{}' (via {}): {}", s(&v["room"]), s(&v["via"]), s(&v["note"]))
+                } else {
+                    println!("Posted to '{}' (id {}).", s(&v["room"]), s(&v["id"]))
+                }
+            }
+            RoomCmd::History { room, limit } => {
+                let v = call(Ctl::RoomHistory { room, limit }).await?;
+                if json_out {
+                    print_json(&v)
+                } else {
+                    println!("Room '{}' (run by {}){}", s(&v["room"]), s(&v["run_by"]), if v["closed"] == json!(true) { ", closed" } else { "" });
+                    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                    if msgs.is_empty() {
+                        println!("  no messages yet");
+                    }
+                    for m in msgs {
+                        println!(
+                            "[{}] {}{} (id {}){}:",
+                            ago(m["at"].as_i64().unwrap_or(0)),
+                            s(&m["from"]),
+                            m["via"].as_str().map(|v| format!(" (via {})", clean_text(v, 64))).unwrap_or_default(),
+                            s(&m["id"]),
+                            m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
+                        );
+                        for line in body(&m["body"]).lines() {
+                            println!("    {line}");
+                        }
+                    }
+                }
+            }
+        },
         Cmd::Handoff { peer, message, file, title, no_changes, output } => {
             let summary = match (message, file) {
                 (Some(m), _) => m,
@@ -1311,15 +1453,16 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
             }
         }
-        Cmd::Inbox { all, peek, wait, from } => {
+        Cmd::Inbox { all, peek, wait, from, room } => {
             let v = match wait {
-                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs, mark_read: !peek }).await?,
+                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs, mark_read: !peek, room }).await?,
                 None => {
                     call(Ctl::Inbox {
                         include_read: all,
                         limit: 100,
                         mark_read: !peek,
                         from,
+                        room,
                     })
                     .await?
                 }
@@ -1338,12 +1481,21 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         _ => "message",
                     };
                     let tag = if m["kind"] == json!("file") { "file" } else { tag };
+                    let room = match (m["kind"].as_str(), m["room"].as_str()) {
+                        (Some("room"), Some(r)) => format!(
+                            " in room '{}'",
+                            clean_text(r, 64)
+                        ),
+                        _ => String::new(),
+                    };
                     println!(
-                        "[{}] {} {} {}  (id {}){}:",
+                        "[{}] {}{} {} {}{}  (id {}){}:",
                         ago(m["at"].as_i64().unwrap_or(0)),
                         tag,
+                        room,
                         if tag == "notice" { "about" } else { "from" },
                         s(&m["from"]),
+                        m["via"].as_str().map(|v| format!(" (via {})", clean_text(v, 64))).unwrap_or_default(),
                         s(&m["id"]),
                         m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
                     );

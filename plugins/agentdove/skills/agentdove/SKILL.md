@@ -36,6 +36,10 @@ problems.
   `handoff-*.md` file. Show the user the summary and agentdove's check, ask
   before running the `git` steps it gives, and never apply changes it warns
   about without the user's explicit OK.
+- **Rooms (group conversations)**: `rooms` lists the rooms your user set up;
+  `room_send` posts to everyone in one (with `reply_to` to answer a message),
+  `room_history` catches up. Messages say who wrote them and who relayed them.
+  Only the user creates rooms or adds members.
 - **Ask and wait**: `send_message` the question, then `wait_for_message` with
   `from` set to the peer (repeat a few times if needed). Answers can reference
   your message with `reply_to`.

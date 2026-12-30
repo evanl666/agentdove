@@ -771,7 +771,7 @@ impl Node {
         if !valid_msg_id(&id) {
             return Err(PErr::new("bad_request", "invalid message id"));
         }
-        if kind != "text" && kind != "event" {
+        if kind != "text" && kind != "event" && kind != "room" {
             return Err(PErr::new("bad_request", "invalid message kind"));
         }
         if body.len() > MAX_MESSAGE_BYTES {
@@ -803,27 +803,48 @@ impl Node {
             }
         }
         let created_at = if (sent_at - now()).abs() < 86400 { sent_at } else { now() };
+        // A room message: only from the room's hub, or (to us as hub) from a
+        // member; `data` becomes what this machine knows about it.
+        let room = if kind == "room" {
+            let d = rooms::check_incoming(&db, &self.name, peer, data.as_ref())?;
+            data = Some(d.clone());
+            Some(d)
+        } else {
+            None
+        };
         let preview: String = body.chars().take(200).collect();
         let inserted = db.add_message(&MessageRow {
-            id,
+            id: id.clone(),
             direction: "in".into(),
             peer: peer.into(),
             kind: kind.clone(),
-            body,
+            body: body.clone(),
             data: data.clone(),
             created_at,
             read: false,
             delivered: true,
         })?;
         if inserted && kind == "event" {
-            if let Some(d) = data {
-                apply_event(&db, peer, &d);
+            if let Some(d) = &data {
+                apply_event(&db, peer, d);
             }
         }
         drop(db);
         if inserted {
+            if let Some(d) = &room {
+                self.on_room_message(peer, &id, &body, d, created_at);
+            }
+            if kind == "event" {
+                if let Some(d) = data.as_ref().filter(|d| d["type"] == "room") {
+                    self.on_room_event(peer, d);
+                }
+                // They removed us: they cannot receive our rooms' messages.
+                if data.as_ref().is_some_and(|d| d["type"] == "peer_removed") {
+                    let _ = self.leave_own_rooms(peer, "is no longer in");
+                }
+            }
             self.inbox_notify.notify_waiters();
-            if kind == "text" {
+            if kind == "text" || kind == "room" {
                 self.notify_human(peer, "message", &preview);
             }
         }
@@ -2960,9 +2981,8 @@ impl Node {
         if text.len() > MAX_MESSAGE_BYTES {
             bail!("message is too long (max {MAX_MESSAGE_BYTES} bytes)");
         }
-        let msg_id = new_id();
         let m = MessageRow {
-            id: msg_id.clone(),
+            id: new_id(),
             direction: "out".into(),
             peer: id.to_string(),
             kind: "text".into(),
@@ -2972,6 +2992,12 @@ impl Node {
             read: true,
             delivered: false,
         };
+        self.send_row(m, &name).await
+    }
+
+    /// Sends a stored outgoing message now (or queues it), as send_text does.
+    async fn send_row(&self, m: MessageRow, name: &str) -> Result<Value> {
+        let msg_id = m.id.clone();
         // Older messages to this peer still waiting: queue behind them, so
         // messages to one peer always arrive in order.
         let behind = self.db().has_pending_out(&m.peer)?;
@@ -3105,6 +3131,9 @@ impl Node {
             if now() - m.created_at > MESSAGE_TTL_SECS {
                 let _ = self.db().mark_failed(&m.peer, &m.id, "not delivered within 7 days");
                 self.drop_outbox(&m);
+                if m.kind == "room" && self.room_relay_expired(&m) {
+                    continue;
+                }
                 self.local_notice(&m.peer, format!(
                     "A {} you sent to {} could not be delivered within 7 days and was dropped (id {}).",
                     if m.kind == "file" { "file" } else { "message" },
@@ -3134,6 +3163,9 @@ impl Node {
                     let reason = clean_text(&format!("{e:#}"), 300);
                     let _ = self.db().mark_failed(&m.peer, &m.id, &reason);
                     self.drop_outbox(&m);
+                    if m.kind == "room" && self.room_relay_failed(&m, &reason) {
+                        continue;
+                    }
                     self.local_notice(&m.peer, format!(
                         "{} did not accept the {} you queued for them (id {}): {reason}",
                         self.peer_label(&m.peer),
@@ -3722,6 +3754,7 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "revoked" => ("revoked", "access was revoked during the transfer"),
         "expired" => ("expired", "your access to this share has ended; ask the owner again with request_access"),
         "bad_request" => ("bad_request", "the peer rejected the request as malformed"),
+        "not_member" => ("not_member", "you are not (or no longer) in that room"),
         "internal" => ("internal", "the peer hit an internal error"),
         "io_error" => ("io_error", "the peer hit a file system error"),
         _ => ("unknown", "the peer refused the request"),
@@ -3736,7 +3769,7 @@ fn is_capacity(e: &anyhow::Error) -> bool {
 
 fn is_permanent(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}");
-    ["(not_paired)", "(bad_request)", "(too_large)"]
+    ["(not_paired)", "(bad_request)", "(too_large)", "(not_member)"]
         .iter()
         .any(|c| s.contains(c))
 }
@@ -3779,6 +3812,7 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
             let _ = db.remove_held(peer, &h.share);
         }
         let _ = db.cancel_pending_out(peer);
+        let _ = db.close_rooms_of_hub(peer);
         return;
     }
     let share = match s("share") {
@@ -3812,6 +3846,9 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
         _ => {}
     }
 }
+
+mod rooms;
+pub use rooms::{MAX_MEMBERS, room_label};
 
 /// iroh protocol handler.
 #[derive(Debug, Clone)]

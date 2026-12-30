@@ -76,7 +76,7 @@ check("continue prompt", "open_handoff" in json.dumps(got.get("result", {})), go
 tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
 expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
             "write_file", "send_message", "inbox", "request_access", "wait_for_message", "send_file",
-            "save_file", "search_files", "history", "handoff", "open_handoff"}
+            "save_file", "search_files", "history", "handoff", "open_handoff", "rooms", "room_send", "room_history"}
 check("tool list", tools == expected, tools)
 forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke"))]
 check("no owner-only tools exposed", not forbidden, forbidden)
@@ -84,6 +84,11 @@ check("no owner-only tools exposed", not forbidden, forbidden)
 res, text = call("history", peer=PEER, limit=50)
 check("history shows both directions", "you \u2192" in text and "\u2192 you" in text and not res.get("isError"), text[:400])
 check("history wraps peer messages as untrusted", "UNTRUSTED-" in text, text[:400])
+
+res, text = call("rooms")
+check("rooms tool", not res.get("isError") and ("no rooms" in text or '"run_by"' in text), text)
+res, text = call("room_send", room="no-such-room", text="x")
+check("room_send to an unknown room explains", res.get("isError") and "no room" in text, text)
 
 res, text = call("status")
 check("status", not res.get("isError") and '"name"' in text, text)
