@@ -302,9 +302,17 @@ pub fn display_safe(s: &str) -> String {
     fn mark(out: &mut String, c: char) {
         let _ = write!(out, "[U+{:04X}]", c as u32);
     }
+    /// Whether `c` begins a new grapheme after `ctx`.
+    fn starts_new(ctx: &str, c: char) -> bool {
+        format!("{ctx}{c}").graphemes(true).next_back().is_some_and(|g| g.chars().nth(1).is_none())
+    }
     fn flush(out: &mut String, piece: &mut String) {
-        if piece.is_empty() {
-            return;
+        // What would glue the next character (the "[" of a mark) onto it
+        // (Prepend, as U+0600) is written out too.
+        let mut tail = Vec::new();
+        while let Some(c) = piece.chars().next_back().filter(|&c| !starts_new(c.encode_utf8(&mut [0; 4]), '[')) {
+            piece.pop();
+            tail.push(c);
         }
         if piece.cell_width() == 0 {
             for c in piece.chars() {
@@ -313,15 +321,13 @@ pub fn display_safe(s: &str) -> String {
         } else {
             out.push_str(piece);
         }
+        for c in tail.into_iter().rev() {
+            mark(out, c);
+        }
         piece.clear();
     }
-    /// Whether `c` begins a new grapheme after `ctx`.
-    fn starts_new(ctx: &str, c: char) -> bool {
-        format!("{ctx}{c}").graphemes(true).next_back().is_some_and(|g| g.chars().nth(1).is_none())
-    }
     let mut out = String::with_capacity(s.len());
-    let mut graphemes = s.graphemes(true).peekable();
-    while let Some(g) = graphemes.next() {
+    for g in s.graphemes(true) {
         match g {
             "\n" | "\r\n" => {
                 out.push('\n');
@@ -358,7 +364,9 @@ pub fn display_safe(s: &str) -> String {
                 && match c {
                     '\u{FE0E}' | '\u{FE0F}' => prev.is_some_and(|b| has_presentation(b, chars.get(i + 1).copied())),
                     '\u{FE00}'..='\u{FE0D}' => false,
-                    _ if i == 0 => true,
+                    // A mark starting a grapheme (after a control or tab)
+                    // sits on the "]" or space they become: counted.
+                    _ if i == 0 && starts_new("]", c) => true,
                     _ => {
                         attached += 1;
                         attached <= MAX_ATTACHED
@@ -369,7 +377,7 @@ pub fn display_safe(s: &str) -> String {
                 let ctx = if after_mark { format!("]{piece}") } else { piece.clone() };
                 let joins_here = keep
                     && joins < MAX_JOINS
-                    && base.is_some_and(|b| indic_pair(b, c) || (starts_new(&ctx, c) && !starts_new(&format!("{ctx}{ZWJ}"), c)));
+                    && base.is_some_and(|b| indic_joiner(b, Some(c)) || (starts_new(&ctx, c) && !starts_new(&format!("{ctx}{ZWJ}"), c)));
                 if joins_here {
                     piece.push(ZWJ);
                     joins += 1;
@@ -382,21 +390,28 @@ pub fn display_safe(s: &str) -> String {
             if keep {
                 piece.push(c);
             } else {
+                // A keycap's selector was kept for its U+20E3 only.
+                let mut kept = piece.chars().rev();
+                let keycap = c == '\u{20E3}'
+                    && matches!(kept.next(), Some('\u{FE0E}' | '\u{FE0F}'))
+                    && matches!(kept.next(), Some('#' | '*' | '0'..='9'));
+                let selector = if keycap { piece.pop() } else { None };
                 flush(&mut out, &mut piece);
+                if let Some(v) = selector {
+                    mark(&mut out, v);
+                }
                 mark(&mut out, c);
                 after_mark = true;
             }
         }
         if zwj {
-            // At the end of a grapheme a joiner joins only letters of an
-            // Indic script (as in Sinhala "ශ්‍රී").
-            let next = graphemes.peek().and_then(|n| n.chars().next());
-            match (piece.chars().next_back(), next) {
-                (Some(b), Some(n)) if joins < MAX_JOINS && indic_pair(b, n) && n.encode_utf8(&mut [0; 4]).cell_width() > 0 => piece.push(ZWJ),
-                _ => {
-                    flush(&mut out, &mut piece);
-                    mark(&mut out, ZWJ);
-                }
+            // At the end of a grapheme a joiner joins only after a virama
+            // (Sinhala "ශ්‍රී", a Malayalam chillu "ന്‍").
+            if joins < MAX_JOINS && piece.chars().next_back().is_some_and(|b| indic_joiner(b, None)) {
+                piece.push(ZWJ);
+            } else {
+                flush(&mut out, &mut piece);
+                mark(&mut out, ZWJ);
             }
         }
         flush(&mut out, &mut piece);
@@ -419,10 +434,14 @@ fn has_presentation(b: char, next: Option<char>) -> bool {
     }
 }
 
-/// Two characters of the same Indic script (Devanagari to Sinhala), where a
-/// joiner selects a letter form.
-fn indic_pair(a: char, b: char) -> bool {
-    (0x900..=0xDFF).contains(&(a as u32)) && a as u32 >> 7 == b as u32 >> 7
+/// Where a joiner selects a letter form in Indic scripts: after a virama
+/// (half forms, conjuncts, chillus), or between ra and a virama (Bengali
+/// ya-phala "র‍্য", Devanagari eyelash ra).
+fn indic_joiner(before: char, after: Option<char>) -> bool {
+    let virama = |c: char| {
+        matches!(c, '\u{94D}' | '\u{9CD}' | '\u{A4D}' | '\u{ACD}' | '\u{B4D}' | '\u{BCD}' | '\u{C4D}' | '\u{CCD}' | '\u{D4D}' | '\u{DCA}')
+    };
+    virama(before) || (matches!(before, '\u{930}' | '\u{9B0}') && after.is_some_and(virama))
 }
 
 /// Characters that take no room on screen but can carry meaning for a
@@ -478,7 +497,7 @@ mod tests {
             "👩\u{200D}💻 👩🏽\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 🏳\u{FE0F}\u{200D}🌈 #\u{FE0F}\u{20E3} e\u{301}",
             "ℹ\u{FE0F} 🅿\u{FE0F} Ⓜ\u{FE0F} ↔\u{FE0E} 👨\u{200D}👩\u{200D}👧\u{200D}👦 👩🏽\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}👨🏻",
             // Joiners in Sinhala, Bengali and Devanagari words.
-            "ශ්\u{200D}රී র\u{200D}্যালি क्\u{200D}ष",
+            "ශ්\u{200D}රී র\u{200D}্যালি क्\u{200D}ष അവന്\u{200D} വന്നു",
             "line one\nline two",
         ] {
             assert_eq!(display_safe(ok), ok);
@@ -497,6 +516,21 @@ mod tests {
         // A joiner after something written out joins nothing.
         assert_eq!(display_safe("\u{1F34E}\u{E0041}\u{200D}\u{1F34E}"), "\u{1F34E}[U+E0041][U+200D]\u{1F34E}");
         assert_eq!(display_safe("\u{1F469}\u{200C}\u{200D}\u{1F4BB}"), "\u{1F469}[U+200C][U+200D]\u{1F4BB}");
+        // A joiner between two Indic letters changes nothing on screen.
+        assert_eq!(display_safe("\u{915}\u{200D}\u{916}"), "\u{915}[U+200D]\u{916}");
+        // Prepend characters would glue the next mark's "[" on.
+        assert_eq!(display_safe(&format!("p{}x", "\u{600}".repeat(9))), format!("p{}[U+0078]", "[U+0600]".repeat(9)));
+        for t in [
+            format!("x\t\u{93E}{}", "\u{301}".repeat(8)),
+            format!("\u{1b}\u{93E}{}", "\u{301}".repeat(8)),
+            format!("\u{AD}{}", "\u{1F3FD}".repeat(10)),
+            format!("\r{}", "\u{FF9E}".repeat(10)),
+            format!("{}\t", "\u{600}".repeat(9)),
+            format!("{}1\u{FE0E}\u{20E3}", "\u{600}".repeat(8)),
+        ] {
+            let d = display_safe(&t);
+            assert_eq!(display_safe(&d), d, "idempotent for {t:?}");
+        }
     }
 
     #[test]
@@ -508,18 +542,23 @@ mod tests {
             '\u{FE0F}', '\u{FE0E}', '\u{FE00}', '\u{00AD}', '\u{E0041}', '\u{1F469}', '\u{1F4BB}', '\u{1F3FD}', '\u{2764}', '\u{1F1FA}',
             '\u{1100}', '\u{1161}', '\u{11A8}', '\u{915}', '\u{94D}', '\u{937}', '\u{E01}', '\u{E31}', '\u{5D0}', '\u{5B8}', '漢',
             '\u{FF9E}', '\u{9B0}', '\u{9CD}', '\u{9AF}', '\u{DC1}', '\u{DCA}', '\u{DBB}', '\u{A9}', '\u{2139}', '\u{1F17F}', '\u{34F}',
-            '\u{1F525}', '\u{93E}', '\u{600}',
+            '\u{1F525}', '\u{93E}', '\u{600}', '\u{110BD}', '\u{D4E}', '\u{D28}', '\u{D4D}', '\u{930}', '\u{916}', '\u{93F}',
         ];
-        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|n| n.parse().ok()).unwrap_or(0x2545F4914F6CDD1D);
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed as usize
         };
-        for _ in 0..100_000 {
-            let len = 1 + next() % 24;
-            let t: String = (0..len).map(|_| alphabet[next() % alphabet.len()]).collect();
+        let rounds = std::env::var("FUZZ_N").ok().and_then(|n| n.parse().ok()).unwrap_or(100_000);
+        for _ in 0..rounds {
+            let mut t = String::new();
+            for _ in 0..1 + next() % 16 {
+                // Some runs of one character (stacks, chains).
+                let run = if next() % 5 == 0 { 1 + next() % 12 } else { 1 };
+                t.extend(std::iter::repeat_n(alphabet[next() % alphabet.len()], run));
+            }
             let d = display_safe(&t);
             assert_eq!(display_safe(&d), d, "idempotent for {t:?}");
             for line in d.split('\n') {
