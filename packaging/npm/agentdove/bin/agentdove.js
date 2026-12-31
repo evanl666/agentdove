@@ -15,9 +15,14 @@ try {
 } catch {
   const supported = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
   if (supported.includes(`${process.platform}-${process.arch}`)) {
+    // npx keeps what it installed: a copy made while npm did not serve the
+    // platform package yet stays incomplete until its cache is cleared.
+    const npx = __dirname.split(/[\\/]/).includes("_npx");
     console.error(
-      `agentdove: the ${pkg} package is missing (installed with --omit=optional?).\n` +
-        `Reinstall with: npm install -g agentdove --include=optional`
+      `agentdove: the ${pkg} package is missing.\n` +
+        (npx
+          ? `npx kept an incomplete copy: clear it with  rm -rf ~/.npm/_npx  and run the command again.`
+          : `Reinstall with: npm install -g agentdove --include=optional`)
     );
   } else {
     console.error(

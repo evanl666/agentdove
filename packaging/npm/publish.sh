@@ -31,7 +31,24 @@ for p in $PACKAGES; do
     fi
 done
 
+launcher=""
 for file in $todo; do
+    case "$file" in
+        agentdove-[0-9]*) launcher=$file; continue ;;
+    esac
     npm publish "$work/$file" --access public "$@"
 done
+# npm can take a while (once ~15 minutes) to serve a new version. The launcher
+# goes out only when every platform package can be installed: otherwise an
+# install in between gets no binary, and npx keeps that broken copy.
+for p in $PACKAGES; do
+    [ "$p" = agentdove ] && continue
+    for i in $(seq 1 90); do
+        [ -n "$(npm view "$p@$version" version --prefer-online 2>/dev/null)" ] && break
+        [ "$i" = 90 ] && { echo "error: $p@$version is still not available after 45 minutes; not publishing the launcher" >&2; exit 1; }
+        echo "waiting for $p@$version to be available..."
+        sleep 30
+    done
+done
+[ -n "$launcher" ] && npm publish "$work/$launcher" --access public "$@"
 echo "published:${todo:- nothing new}"
