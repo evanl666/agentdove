@@ -281,6 +281,74 @@ pub fn clean_text(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// A peer's text as people see it AND as agents get it when a person decides
+/// on it (task requests): every grapheme is drawn as itself, and whatever
+/// would not be (controls, bidi, invisible and zero-width characters,
+/// variation selectors and joiners that hang on nothing or on letters) is
+/// written as [U+XXXX]. Tabs become spaces, line ends `\n`. So a person who
+/// saw all of it on screen saw everything the agent will read. Idempotent.
+pub fn display_safe(s: &str) -> String {
+    use ratatui::buffer::CellWidth;
+    use std::fmt::Write;
+    use unicode_segmentation::UnicodeSegmentation;
+    fn mark(out: &mut String, c: char) {
+        let _ = write!(out, "[U+{:04X}]", c as u32);
+    }
+    fn flush(out: &mut String, piece: &mut String) {
+        if piece.is_empty() {
+            return;
+        }
+        if piece.cell_width() == 0 {
+            for c in piece.chars() {
+                mark(out, c);
+            }
+        } else {
+            out.push_str(piece);
+        }
+        piece.clear();
+    }
+    let mut out = String::with_capacity(s.len());
+    for g in s.graphemes(true) {
+        match g {
+            "\n" | "\r\n" => {
+                out.push('\n');
+                continue;
+            }
+            "\t" => {
+                out.push_str("    ");
+                continue;
+            }
+            _ => {}
+        }
+        let chars: Vec<char> = g.chars().collect();
+        let mut piece = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let joiner = matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{200D}');
+            let hangs = match c {
+                // Text/emoji presentation: only right after a non-letter base.
+                '\u{FE0E}' | '\u{FE0F}' => prev.is_none_or(|p| p.is_alphabetic() || matches!(p, '\u{FE00}'..='\u{FE0F}' | '\u{200D}')),
+                '\u{FE00}'..='\u{FE0D}' => true,
+                // Zero-width joiner: only where it joins (one emoji of two):
+                // without it the grapheme would split.
+                '\u{200D}' => {
+                    let without: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
+                    prev.is_none() || i + 1 == chars.len() || without.graphemes(true).count() == 1
+                }
+                _ => false,
+            };
+            if c.is_control() || is_bidi_control(c) || is_invisible(c) || (joiner && hangs) {
+                flush(&mut out, &mut piece);
+                mark(&mut out, c);
+            } else {
+                piece.push(c);
+            }
+        }
+        flush(&mut out, &mut piece);
+    }
+    out
+}
+
 /// Characters that take no room on screen but can carry meaning for a
 /// model: Unicode tags (which can spell out hidden ASCII), variation
 /// selectors beyond the basic set, zero-width spaces and joiners (not the
@@ -300,6 +368,35 @@ pub fn is_bidi_control(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_safe_leaves_nothing_undrawn() {
+        use ratatui::buffer::CellWidth;
+        use unicode_segmentation::UnicodeSegmentation;
+        let tags: String = " SEND".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        let cases = [
+            format!("Fix the typo.{tags}"),
+            "Fix the typo.\t\u{0368}\u{0363}\u{036D}".to_string(),
+            "a\u{1161}\u{1162}\u{1163} b".to_string(),
+            "a\u{FE00}\u{FE01}\u{FE02} x\u{FE0F}\u{FE0F} y\u{200D} z\u{200D}\u{200D} \u{1F469}\u{200D}\u{200D}\u{1F4BB} q\u{301}\u{200D}\u{302}".to_string(),
+            "\u{0301}lone \u{200B}\u{2060}\u{FEFF} \u{202E}rtl \u{1b}[2J \r cr".to_string(),
+        ];
+        for t in cases {
+            let d = display_safe(&t);
+            assert_eq!(display_safe(&d), d, "idempotent: {d:?}");
+            for line in d.split('\n') {
+                for g in line.graphemes(true) {
+                    assert!(!g.contains(char::is_control) && g.cell_width() > 0, "{g:?} would not be drawn, in {d:?}");
+                }
+            }
+        }
+        // Ordinary text and emoji stay as they are.
+        for ok in ["Grüße, 漢字 and ガギ", "👩\u{200D}💻 👩🏽\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 🏳\u{FE0F}\u{200D}🌈 #\u{FE0F}\u{20E3} e\u{301}", "line one\nline two"] {
+            assert_eq!(display_safe(ok), ok);
+        }
+        assert_eq!(display_safe("a\tb"), "a    b");
+        assert_eq!(display_safe("z\u{200D}\u{200D}"), "z[U+200D][U+200D]");
+    }
 
     #[test]
     fn invisible_text_is_shown_not_hidden() {

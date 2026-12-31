@@ -1127,7 +1127,7 @@ fn print_tasks(v: &Value, full: bool) {
         let id = s(&t["task_id"]);
         let peer = s(&t["peer"]);
         let status = s(&t["status"]);
-        let title = clean_text(t["title"].as_str().unwrap_or(""), 120);
+        let title = agentdove::proto::display_safe(t["title"].as_str().unwrap_or("")).replace('\n', " ");
         if t["direction"] == json!("received") {
             println!("[{id}] from {peer}: \"{title}\" — {status}  ({})", ago(t["created_at"].as_i64().unwrap_or(0)));
         } else {
@@ -1136,14 +1136,14 @@ fn print_tasks(v: &Value, full: bool) {
         let pending = t["direction"] == json!("received") && status == "pending";
         if full || pending {
             println!("    Written by {peer}:");
-            for line in body(&t["task"]).lines() {
+            for line in agentdove::proto::display_safe(t["task"].as_str().unwrap_or("")).lines() {
                 println!("    | {line}");
             }
         }
         if let Some(r) = t["result"].as_str().filter(|r| !r.is_empty()) {
             if full || t["direction"] == json!("sent") {
                 println!("    Result:");
-                for line in body(&json!(r)).lines() {
+                for line in agentdove::proto::display_safe(r).lines() {
                     println!("    | {line}");
                 }
             }

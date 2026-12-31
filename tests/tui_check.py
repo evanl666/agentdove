@@ -2,17 +2,23 @@
 """Drives `agentdove ui` in a pseudo-terminal like a person would, and checks
 what changed through the CLI. Used by tests/live.sh.
 
-  tui_check.py <agentdove> <home> <peer> <share>
+  tui_check.py <agentdove> <home> <peer> <share> [text]
 
 <home> must have, from <peer>: a pending WRITE access request for <share>, and
 three pending task requests, oldest first: one whose text contains terminal
 escapes, one 80 lines long (ending in "LAST"), and one starting "BBB". It
 should also hold a grant from <peer> that expires after the year 9999.
+
+With "text": <home> must have exactly two pending task requests from <peer>,
+the second titled with 40 "🍎" and "TITLE_END", whose text has zero-width
+characters (U+0301 after a tab, U+1161, stacked U+FE0F, U+200D), thousands of
+soft hyphens and ends in "ZW_END".
 Prints PASS/FAIL lines; exits non-zero if any check fails.
 """
 import json, os, pty, re, select, signal, struct, subprocess, sys, threading, time, fcntl, termios
 
 BIN, HOME, PEER, SHARE = sys.argv[1:5]
+MODE = sys.argv[5] if len(sys.argv) > 5 else "decisions"
 # Must match AGENT_ENV_VARS in src/main.rs: the dashboard refuses to run in agent shells.
 AGENT_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
               "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_MANAGED_BY_NPM", "COPILOT_CLI",
@@ -83,7 +89,33 @@ def wait_for(pattern, secs=15):
     return False
 
 
-try:
+def text_flow():
+    check("the dashboard opens", wait_for(r"Needs you"), text_since(0)[-800:])
+    out = press("j", 2)
+    check("a title is shown whole (cut by characters, not bytes)", "TITLE_END" in out, out[-1500:])
+    marks = ("[U+0301]", "[U+1161]", "[U+FE0F]", "[U+200D]")
+    check("characters that would not be drawn are written out", all(m in out for m in marks), out[-1500:])
+    out = press("a")
+    check("...and count: the task cannot be accepted before the end was on screen", "Read the whole task first" in out, out)
+    mark = len(raw)
+    for _ in range(300):
+        if "ZW_END" in text_since(mark):
+            break
+        press(" ", 0.1)
+    check("the end of a task that grew past 64 KiB once written out can be reached", "ZW_END" in text_since(mark), text_since(mark)[-300:])
+    for _ in range(3):
+        press(" ", 0.3)
+    out = press("a")
+    check("...then it can be accepted", "Accept" in out and "y yes" in out, out)
+    press("y", 3)
+    agent_env = dict(ENV, CLAUDECODE="1")
+    inbox = subprocess.run([BIN, "--json", "inbox"], env=agent_env, capture_output=True, text=True, timeout=60).stdout
+    got = next((m["body"] for m in json.loads(inbox or "[]") if "ZW_END" in m.get("body", "")), "")
+    check("the agent gets the text exactly as shown",
+          got and all(m in got for m in marks) and not any(c in got for c in "\u0301\u1161\ufe0f\u200d\u00ad\t"), inbox[-600:])
+
+
+def decisions_flow():
     # Only changed cells are redrawn: the count arrives after the first frame.
     check("the dashboard opens with what needs a decision", wait_for(r"Needs you") and wait_for(r"\(4\) │ 2 Access"), text_since(0)[-800:])
     first = text_since(0)
@@ -148,6 +180,10 @@ try:
     pump(0.5)
     check("q quits at once (even with the daemon stuck) and restores the terminal",
           status is not None and os.WEXITSTATUS(status) == 0 and b"\x1b[?1049l" in raw[mark:], (status, raw[mark:][-200:]))
+
+
+try:
+    text_flow() if MODE == "text" else decisions_flow()
 finally:
     try:
         os.kill(pid, signal.SIGKILL)

@@ -19,7 +19,7 @@ use std::{
 use agentdove::{
     config::Paths,
     ipc::{self, Ctl},
-    proto::{Mode, clean_text},
+    proto::{Mode, clean_text, display_safe},
     setup,
 };
 use anyhow::{Result, bail};
@@ -140,7 +140,9 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let (mut cur, mut w) = (String::new(), 0);
     for g in line.graphemes(true) {
-        let gw = g.cell_width() as usize;
+        // Controls are never drawn (ratatui filters them); display_safe
+        // leaves none, this is only a guard.
+        let gw = if g.contains(char::is_control) { 0 } else { g.cell_width() as usize };
         if w + gw > width && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
             w = 0;
@@ -159,6 +161,12 @@ fn safe(v: &Value, max: usize) -> String {
 
 fn one_line(v: &Value, max: usize) -> String {
     safe(v, max).replace(['\n', '\r', '\t'], " ")
+}
+
+/// Text the owner decides on (task text, titles): all of it, every
+/// character drawn or written as [U+XXXX] — what the agent gets.
+fn whole(v: &Value) -> String {
+    display_safe(v.as_str().unwrap_or(""))
 }
 
 fn num(v: &Value) -> String {
@@ -479,7 +487,7 @@ impl App {
                         _ => {}
                     }
                 } else {
-                    let title = one_line(&item["title"], 100);
+                    let title = whole(&item["title"]).replace('\n', " ");
                     match c {
                         'a' => {
                             if self.overflow.get() {
@@ -497,7 +505,7 @@ impl App {
                                 );
                                 return;
                             }
-                            let start = safe(&item["task"], 2000);
+                            let start = whole(&item["task"]);
                             let start = start.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(70).collect::<String>();
                             self.ask(
                                 vec![
@@ -670,7 +678,10 @@ impl App {
         let total = lines.len();
         let scroll = self.scroll.min(total.saturating_sub(visible));
         self.shown.set((total, visible));
-        self.overflow.set(lines.iter().any(|l| l.width() > inner_w));
+        // Guards: a line wider than the pane, or something that would not be
+        // drawn, means the pane may not show everything.
+        let undrawn = doc.0.iter().any(|(t, _)| t.graphemes(true).any(|g| !g.contains(char::is_control) && g.cell_width() == 0));
+        self.overflow.set(undrawn || lines.iter().any(|l| l.width() > inner_w));
         let more = total.saturating_sub(scroll + visible);
         let mut block = Block::default().borders(Borders::ALL).title(" Details ");
         if more > 0 {
@@ -714,8 +725,8 @@ impl App {
                 d.add(format!("sent {}", ago(&item["created_at"])), dim);
                 d.blank();
                 d.add("Written by them, may be misleading:", dim);
-                d.add(format!("  {}", one_line(&item["title"], 100)), Style::new().bold());
-                d.text(&safe(&item["task"], 70_000));
+                d.add(format!("  {}", whole(&item["title"]).replace('\n', " ")), Style::new().bold());
+                d.text(&whole(&item["task"]));
                 d.blank();
                 d.add("If you accept, your agents get this whole text as a task. It gives them no access.", dim);
             }
@@ -790,14 +801,14 @@ impl App {
         let mut d = Doc::default();
         let dim = Style::new().dim();
         if let Some(task) = self.data.tasks.get(self.sel()) {
-            d.add(one_line(&task["title"], 100), Style::new().bold());
+            d.add(whole(&task["title"]).replace('\n', " "), Style::new().bold());
             d.add(format!("{} · {}", one_line(&task["status"], 20), ago(&task["updated_at"])), dim);
             d.blank();
-            d.text(&safe(&task["task"], 70_000));
+            d.text(&whole(&task["task"]));
             if task["result"].is_string() {
                 d.blank();
                 d.add("Result:", dim);
-                d.text(&safe(&task["result"], 70_000));
+                d.text(&whole(&task["result"]));
             }
         }
         (items, "Open tasks", "No open tasks.".into(), d)
@@ -845,5 +856,7 @@ mod tests {
                 assert_eq!(lines.concat(), text, "nothing is lost at width {width}");
             }
         }
+        // Controls are measured without ratatui (it asserts on them in debug).
+        assert_eq!(wrap("col1\tcol2\u{7}", 5).concat(), "col1\tcol2\u{7}");
     }
 }

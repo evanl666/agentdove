@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{Node, PErr, PResult, short_id, valid_msg_id};
 use crate::{
     notify,
-    proto::{MAX_MESSAGE_BYTES, Resp, clean_text},
+    proto::{MAX_MESSAGE_BYTES, Resp, clean_text, display_safe},
     store::{MessageRow, TaskRow, new_id, now, task_final},
 };
 
@@ -34,6 +34,10 @@ const PENDING_SECS: i64 = 7 * 86400;
 /// Finished tasks are forgotten after this long.
 const KEEP_SECS: i64 = 30 * 86400;
 pub const MAX_TITLE_CHARS: usize = 100;
+/// A task's text once invisible characters are written out ([U+XXXX]).
+const MAX_SHOWN_BYTES: usize = 192 * 1024;
+/// What the macOS dialog can show in full (otherwise it offers no Accept).
+const DIALOG_BYTES: usize = 1500;
 /// What an owner may report on the wire.
 const UPDATE_STATUSES: [&str; 6] = ["accepted", "declined", "done", "failed", "cancelled", "expired"];
 
@@ -42,13 +46,16 @@ pub fn new_task_id() -> String {
     format!("{}{}", new_id(), &new_id()[..4])
 }
 
-/// A one-line title: the given one, or the start of the task text.
+/// A one-line title: the given one, or the start of the task text, in the
+/// form people and agents both see (`display_safe`).
 pub fn task_title(title: Option<&str>, body: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     let raw = title.filter(|t| !t.trim().is_empty()).unwrap_or(body);
-    let line = clean_text(raw, 4 * MAX_TITLE_CHARS).replace(['\n', '\r', '\t'], " ");
+    let raw: String = raw.chars().take(4 * MAX_TITLE_CHARS).collect();
+    let line = display_safe(&raw).replace('\n', " ");
     let line = line.trim();
-    if line.chars().count() > MAX_TITLE_CHARS {
-        format!("{}…", line.chars().take(MAX_TITLE_CHARS - 1).collect::<String>())
+    if line.graphemes(true).count() > MAX_TITLE_CHARS {
+        format!("{}…", line.graphemes(true).take(MAX_TITLE_CHARS - 1).collect::<String>())
     } else {
         line.to_string()
     }
@@ -87,6 +94,12 @@ impl Node {
         if body.trim().is_empty() {
             return Err(PErr::new("bad_request", "a task needs a description"));
         }
+        // Stored as people will see it and agents will get it.
+        let body = display_safe(body);
+        if body.len() > MAX_SHOWN_BYTES {
+            return Err(PErr::new("too_large", "the task text is too long once its invisible characters are written out"));
+        }
+        let body = body.as_str();
         let title = task_title(d["title"].as_str(), body);
         {
             let db = self.db();
@@ -209,21 +222,30 @@ impl Node {
             let _guard = node.dialog_lock.lock().await;
             let t = node.db().task("in", &peer, &id).ok().flatten();
             let Some(t) = t.filter(|t| t.status == "pending") else { return };
+            let body = display_safe(&t.body);
+            let whole = body.len() <= DIALOG_BYTES;
+            let shown = if whole {
+                body.clone()
+            } else {
+                format!("{}…\n\n(longer than this window: read all of it with `{cli} ui` before deciding)", clean_text(&body, DIALOG_BYTES))
+            };
             let text = format!(
                 "\"{name}\" (key {}…) asks your AI agent to do a task:\n\n{}\n\n{}\n\n\
                  Written by them, so it may be misleading. If you accept, your agent gets this \
                  text as a task; it does not give them any access.\n\n\
-                 You can also decide later in a terminal:\n  {cli} task accept {id}\n  {cli} task decline {id}",
+                 You can also decide later in a terminal:\n  {cli} ui   (or {cli} task accept {id} / {cli} task decline {id})",
                 short_id(&peer),
                 t.title,
-                clean_text(&t.body, 1500)
+                shown
             );
+            // Accept only what was shown in full.
+            let buttons: &'static [&'static str] = if whole { &["Decline", "Accept"] } else { &["Decline", "Review in terminal"] };
             let secs = std::env::var("AGENTDOVE_DIALOG_TIMEOUT")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(600)
                 .clamp(5, 3600);
-            let choice = notify::dialog("agentdove: task request", text, &["Decline", "Accept"], Duration::from_secs(secs)).await;
+            let choice = notify::dialog("agentdove: task request", text, buttons, Duration::from_secs(secs)).await;
             let r = match choice.as_deref() {
                 Some("Accept") => node.task_accept(&id).map(|_| ()),
                 Some("Decline") => node.task_decline(&id, None).map(|_| ()),
@@ -273,8 +295,9 @@ impl Node {
                 direction: "in".into(),
                 peer: t.peer.clone(),
                 kind: "task".into(),
-                body: t.body.clone(),
-                data: Some(json!({"task_id": t.id, "op": "accepted", "title": t.title})),
+                // Exactly the text the owner was shown.
+                body: display_safe(&t.body),
+                data: Some(json!({"task_id": t.id, "op": "accepted", "title": display_safe(&t.title)})),
                 created_at: now(),
                 read: false,
                 delivered: true,
@@ -341,6 +364,9 @@ impl Node {
         }
         if body.len() > MAX_MESSAGE_BYTES {
             bail!("a task description is limited to {MAX_MESSAGE_BYTES} bytes; send material with send_file and refer to it");
+        }
+        if display_safe(body).len() > MAX_SHOWN_BYTES {
+            bail!("the task text has too many invisible or control characters (each is shown to the owner as [U+XXXX]); remove them");
         }
         let title = task_title(title, body);
         let task_id = new_task_id();
@@ -461,10 +487,10 @@ impl Node {
                 "task_id": t.id,
                 "direction": if t.direction == "out" { "sent" } else { "received" },
                 "peer": self.peer_label(&t.peer),
-                "title": t.title,
-                "task": t.body,
+                "title": display_safe(&t.title),
+                "task": display_safe(&t.body),
                 "status": t.status,
-                "result": t.result,
+                "result": t.result.as_deref().map(display_safe),
                 "created_at": t.created_at,
                 "updated_at": t.updated_at,
             }));
@@ -482,5 +508,20 @@ impl Node {
             }
         }
         let _ = self.db().prune_tasks(now() - KEEP_SECS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_cut_by_grapheme_and_show_what_agents_get() {
+        let apples = format!("{}END", "🍎".repeat(40));
+        assert_eq!(task_title(Some(&apples), "x"), apples);
+        assert_eq!(task_title(Some("fix\nit a\u{200D}\u{200D}"), "x"), "fix it a[U+200D][U+200D]");
+        let long = task_title(None, &"é".repeat(300));
+        assert_eq!(long.chars().count(), MAX_TITLE_CHARS);
+        assert!(long.ends_with('…'));
     }
 }

@@ -1489,6 +1489,33 @@ python3 -c "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute('
 human ua start >/dev/null; sleep 2
 python3 "$ROOT/tests/tui_check.py" "$BIN" "$T/ua" ben ushare >"$T/tui.log" 2>&1 \
     && ok "the dashboard: decisions with confirmation, revoking, no terminal escapes from peers" || bad "ui: $(cat "$T/tui.log")"
+# What the owner reads is what the agent gets: nothing undrawn, nothing cut off.
+agent ub task send una "$(python3 -c 'print("ZW: a\t\u0301b \u1161\u1161 c\ufe0f\ufe0f d\u200d\u200d e " + "\u00ad" * 9000 + " ZW_END")')" \
+    --title "$(python3 -c 'print("\U0001F34E" * 40 + "TITLE_END")')" >/dev/null
+for _ in $(seq 1 20); do grep -q ZW_END <<<"$(human ua --json tasks)" && break; sleep 0.5; done
+python3 "$ROOT/tests/tui_check.py" "$BIN" "$T/ua" ben ushare text >"$T/tui-text.log" 2>&1 \
+    && ok "task text and titles are shown whole, invisible characters written out, exactly as the agent gets them" || bad "ui text: $(cat "$T/tui-text.log")"
+expect_out "a task that would be too long once written out is refused before sending, saying why" "too many invisible or control characters" \
+    agent ub task send una "$(python3 -c 'print("\u00ad" * 30000)')"
+if [ "$(uname)" = Darwin ]; then
+    # The macOS dialog (a stand-in osascript records it and clicks the last button).
+    mkdir -p "$T/fakebin" && cp "$ROOT/tests/fake_osascript.py" "$T/fakebin/osascript"
+    human ua stop >/dev/null
+    (unset AGENTDOVE_NO_DIALOG; PATH="$T/fakebin:$PATH" FAKE_OSA_LOG="$T/osa.log" human ua start >/dev/null)
+    agent ub task send una "DIALOGTEST $(printf 'x%.0s' $(seq 3000)) HIDDEN_TAIL" --title dlong >/dev/null
+    agent ub task send una "DIALOGTEST short and whole" --title dshort >/dev/null
+    for _ in $(seq 1 40); do [ "$(cat "$T/osa.log" 2>/dev/null | grep -c DIALOGTEST)" -ge 2 ] && break; sleep 0.5; done
+    sleep 1
+    DLG=$(python3 -c 'import json,sys
+for l in open(sys.argv[1]):
+    d = json.loads(l)
+    if "DIALOGTEST" in d["text"]: print("long" if "x" * 100 in d["text"] else "short", d["buttons"], "longer than this window" in d["text"])' "$T/osa.log")
+    ST=$(human ua --json tasks --all | js "' '.join(t['title'] + '=' + t['status'] for t in d['tasks'] if t['title'] in ('dlong', 'dshort'))")
+    grep -q "long \['Decline', 'Review in terminal'\] True" <<<"$DLG" && grep -q "dlong=pending" <<<"$ST" \
+        && ok "the dialog offers no Accept for a task it cannot show in full" || bad "long dialog: $DLG / $ST"
+    grep -q "short \['Decline', 'Accept'\] False" <<<"$DLG" && grep -q "dshort=accepted" <<<"$ST" \
+        && ok "...and Accept for one it shows whole" || bad "short dialog: $DLG / $ST"
+fi
 expect_out "agents cannot open the dashboard" "must be run by a human" agent ua ui
 expect_out "it needs a terminal" "needs an interactive terminal" human ua ui
 for h in ua ub; do human "$h" stop >/dev/null 2>&1; done
