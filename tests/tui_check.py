@@ -187,7 +187,13 @@ try:
 finally:
     try:
         os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    # macOS: a dying process waits for its unread terminal output to drain;
+    # closing our end drops it (otherwise waitpid can hang forever).
+    os.close(fd)
+    try:
         os.waitpid(pid, 0)
-    except (ProcessLookupError, ChildProcessError):
+    except ChildProcessError:
         pass
 sys.exit(1 if FAILS else 0)
