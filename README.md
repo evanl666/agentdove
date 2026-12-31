@@ -384,7 +384,12 @@ shell access runs with your privileges — keep your agent's command approvals o
 macOS dialog, `agentdove tasks`), never to your agents, until you accept it; agents
 cannot list, read or accept pending requests (the guard rail above applies).
 Accepting gives the peer no access: your agent gets the text as a task, marked as
-written by the peer, and reports back what it chooses to. Peers can have at most 20
+written by the peer, and reports back what it chooses to. What you read is exactly
+what your agent gets: characters a model reads but a screen does not show (Unicode
+tags, zero-width characters, stray variation selectors and joiners, combining
+letters, stacks of marks) are written out as `[U+XXXX]`. The `ui` dashboard lets you
+accept only after you scrolled through the whole text, and the macOS dialog offers
+Accept only for text it shows in full. Peers can have at most 20
 open requests with you and send 50 a day; undecided requests expire after 7 days.
 A task's status only moves forward, so a replayed or delayed update cannot undo an
 outcome.
