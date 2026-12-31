@@ -379,12 +379,13 @@ fn err(e: anyhow::Error) -> String {
 
 /// Wraps peer-controlled content. The random tag means the content cannot
 /// forge the end marker and smuggle text out of the untrusted block.
-/// Terminal escapes, other control characters and bidi overrides shown as
-/// visible codes (MCP clients may print tool output).
+/// Terminal escapes, other control characters, bidi overrides and invisible
+/// characters (e.g. Unicode tags) shown as visible codes, the same way people
+/// see them (MCP clients may print tool output).
 fn visible(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if (c.is_control() && c != '\n' && c != '\t') || crate::proto::is_bidi_control(c) {
+            if (c.is_control() && c != '\n' && c != '\t') || crate::proto::is_bidi_control(c) || crate::proto::is_invisible(c) {
                 format!("[U+{:04X}]", c as u32)
             } else {
                 c.to_string()
