@@ -293,6 +293,15 @@ pub struct FetchTarget {
     pub rel: Vec<String>,
 }
 
+/// Extra settings for a folder download.
+#[derive(Default)]
+pub struct FetchOpts {
+    /// Skip files larger than this (they can be fetched on their own).
+    pub max_file: Option<u64>,
+    /// A whole-share listing the caller already has (skips listing again).
+    pub listing: Option<(Vec<Entry>, bool, Vec<crate::proto::Skip>)>,
+}
+
 impl FetchTarget {
     pub fn display(&self) -> String {
         let mut p = self.root.clone();
@@ -333,6 +342,15 @@ pub struct Node {
     /// Queued messages the outbox is delivering now ("peer/id"), so a
     /// sender withdrawing one can stop the upload.
     delivering: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Wakes the loop keeping local copies of peers' shares (mirror.rs).
+    pub mirror_kick: Notify,
+    /// Counts finished copy passes (to wait for one).
+    mirror_done: tokio::sync::watch::Sender<u64>,
+    /// The (peer, share) being copied right now.
+    mirror_busy: Mutex<Option<(String, String)>>,
+    mirror_running: std::sync::atomic::AtomicBool,
+    /// Owners that did not answer a stamp request (before 0.9), and when.
+    mirror_no_stamp: Mutex<HashMap<String, i64>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -368,6 +386,11 @@ impl Node {
             fetching: Default::default(),
             capacity_notices: Default::default(),
             delivering: Default::default(),
+            mirror_kick: Notify::new(),
+            mirror_done: tokio::sync::watch::channel(0).0,
+            mirror_busy: Default::default(),
+            mirror_running: Default::default(),
+            mirror_no_stamp: Default::default(),
         }
     }
 
@@ -610,6 +633,11 @@ impl Node {
                 let sh = self.check_access(peer_s, &share, Mode::Read)?;
                 let r = sh.resolve_existing(&path)?;
                 Ok(Resp::Stat { entry: r.entry() })
+            }
+            Req::Stamp { share } => {
+                let sh = self.check_access(peer_s, &share, Mode::Read)?;
+                let l = sh.list("", true, MAX_LIST_ENTRIES)?;
+                Ok(Resp::Stamp { stamp: crate::proto::listing_stamp(&l.entries, l.truncated, &l.skipped) })
             }
             Req::Read { .. } | Req::Write { .. } | Req::SendFile { .. } | Req::Search { .. } => {
                 Err(PErr::new("bad_request", "unexpected request"))
@@ -855,6 +883,12 @@ impl Node {
                 // They removed us: they cannot receive our rooms' messages.
                 if data.as_ref().is_some_and(|d| d["type"] == "peer_removed") {
                     let _ = self.leave_own_rooms(peer, "is no longer in");
+                }
+                // Access changed: bring the local copies in line now.
+                if data.as_ref().is_some_and(|d| {
+                    matches!(d["type"].as_str(), Some("access_decision" | "grant_issued" | "grant_revoked" | "peer_removed"))
+                }) {
+                    self.mirror_kick.notify_one();
                 }
             }
             self.inbox_notify.notify_waiters();
@@ -1825,17 +1859,22 @@ impl Node {
         overwrite: bool,
         sync: bool,
         max_total: u64,
+        opts: FetchOpts,
     ) -> Result<Value> {
         let (id, name) = self.resolve_peer(who)?;
-        let entry = self.remote_stat(who, share, path).await?;
+        let entry = match &opts.listing {
+            Some(_) if path.is_empty() => Entry { path: String::new(), kind: "dir".into(), size: 0, mtime: 0 },
+            _ => self.remote_stat(who, share, path).await?,
+        };
         let mut unchanged = 0u64;
         let root = Dir::open(&target.root, target.follow_root)
             .with_context(|| format!("opening {}", target.root.display()))?;
         let shown = target.display();
         if entry.kind == "dir" {
-            let (entries, truncated, left_out) = self
-                .remote_list(who, share, path, true, MAX_LIST_ENTRIES)
-                .await?;
+            let (entries, truncated, left_out) = match opts.listing {
+                Some(l) if path.is_empty() => l,
+                _ => self.remote_list(who, share, path, true, MAX_LIST_ENTRIES).await?,
+            };
             let base = crate::sandbox::normalize_rel(path)
                 .map_err(|e| anyhow!("{e}"))?
                 .join("/");
@@ -1930,6 +1969,10 @@ impl Node {
                     })
                 {
                     skipped.push(format!("{sub}: looks like git repository internals (refused)"));
+                    continue;
+                }
+                if opts.max_file.is_some_and(|m| e.size > m) {
+                    skipped.push(format!("{sub}: larger than {} MiB, not copied (read or fetch it when needed)", opts.max_file.unwrap_or(0) >> 20));
                     continue;
                 }
                 if bytes + e.size > max_total {
@@ -2968,6 +3011,7 @@ impl Node {
             }
             Resp::AlreadyGranted { grant } => {
                 db.set_held(&id_s, share, grant.mode, grant.expires_at)?;
+                self.mirror_kick.notify_one();
                 Ok(json!({"status": "already_granted", "peer": name,
                           "grant": {"share": share, "mode": grant.mode, "expires_at": grant.expires_at}}))
             }
@@ -3512,6 +3556,9 @@ impl Node {
             c
         };
         info!("paired with {} ({})", contact.name, id);
+        if grant.is_some() {
+            self.mirror_kick.notify_one();
+        }
         Ok(json!({"peer": contact.name, "id": id.to_string(), "their_name": remote_name, "grant": grant}))
     }
 }
@@ -3829,6 +3876,7 @@ fn op_name(req: &Req) -> &'static str {
         Req::RequestAccess { .. } => "request_access",
         Req::ListShares => "list_shares",
         Req::List { .. } => "list",
+        Req::Stamp { .. } => "stamp",
         Req::Stat { .. } => "stat",
         Req::Read { .. } => "read",
         Req::Write { .. } => "write",
@@ -3882,6 +3930,7 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
     }
 }
 
+pub mod mirror;
 mod rooms;
 pub mod tasks;
 pub use rooms::{MAX_MEMBERS, room_label};

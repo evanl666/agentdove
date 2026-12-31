@@ -91,6 +91,25 @@ pub struct GrantRow {
     pub created_at: i64,
 }
 
+/// A local copy of a peer's share (see node/mirror.rs).
+#[derive(Debug, Clone, Default)]
+pub struct MirrorRow {
+    pub peer: String,
+    pub share: String,
+    pub dir: String,
+    pub enabled: bool,
+    pub stamp: Option<String>,
+    pub synced_at: Option<i64>,
+    pub checked_at: Option<i64>,
+    pub files: i64,
+    pub bytes: i64,
+    pub skipped: Vec<String>,
+    pub error: Option<String>,
+    /// What the copy looked like on disk right after the last copy (JSON),
+    /// to notice anything changed in it since.
+    pub manifest: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HeldRow {
     pub peer: String,
@@ -279,6 +298,14 @@ impl Store {
                 title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
                 result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
                 PRIMARY KEY(direction, peer, id));
+            -- Local copies of peers' shares (0.9). `dir` is the folder under
+            -- mirror/ holding the copy ('' = none yet); enabled 0 = the user
+            -- turned this copy off.
+            CREATE TABLE IF NOT EXISTS mirrors(
+                peer TEXT NOT NULL, share TEXT NOT NULL, dir TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1, stamp TEXT, synced_at INTEGER, checked_at INTEGER,
+                files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+                skipped TEXT NOT NULL DEFAULT '[]', error TEXT, manifest TEXT, PRIMARY KEY(peer, share));
             "#,
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -616,6 +643,81 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- local copies of peers' shares ----
+
+    pub fn mirrors(&self) -> Result<Vec<MirrorRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT peer,share,dir,enabled,stamp,synced_at,checked_at,files,bytes,skipped,error,manifest FROM mirrors ORDER BY peer, share",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(MirrorRow {
+                peer: r.get(0)?,
+                share: r.get(1)?,
+                dir: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                stamp: r.get(4)?,
+                synced_at: r.get(5)?,
+                checked_at: r.get(6)?,
+                files: r.get(7)?,
+                bytes: r.get(8)?,
+                skipped: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                error: r.get(10)?,
+                manifest: r.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mirror_set_enabled(&self, peer: &str, share: &str, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO mirrors(peer,share,enabled) VALUES(?1,?2,?3)
+             ON CONFLICT(peer,share) DO UPDATE SET enabled=?3",
+            params![peer, share, enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn mirror_set_dir(&self, peer: &str, share: &str, dir: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO mirrors(peer,share,dir) VALUES(?1,?2,?3)
+             ON CONFLICT(peer,share) DO UPDATE SET dir=?3",
+            params![peer, share, dir],
+        )?;
+        Ok(())
+    }
+
+    /// The outcome of checking (and, if it changed, copying) a share.
+    pub fn mirror_record(&self, r: &MirrorRow) -> Result<()> {
+        self.conn.execute(
+            "UPDATE mirrors SET stamp=?3, synced_at=?4, checked_at=?5, files=?6, bytes=?7, skipped=?8, error=?9, manifest=?10
+             WHERE peer=?1 AND share=?2",
+            params![
+                r.peer,
+                r.share,
+                r.stamp,
+                r.synced_at,
+                r.checked_at,
+                r.files,
+                r.bytes,
+                serde_json::to_string(&r.skipped).unwrap_or_else(|_| "[]".into()),
+                r.error,
+                r.manifest
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets a copy that was removed; keeps the user's choice to turn it off.
+    pub fn mirror_forget(&self, peer: &str, share: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM mirrors WHERE peer=?1 AND share=?2 AND enabled=1", [peer, share])?;
+        self.conn.execute(
+            "UPDATE mirrors SET dir='', stamp=NULL, synced_at=NULL, files=0, bytes=0, skipped='[]', error=NULL, manifest=NULL
+             WHERE peer=?1 AND share=?2",
+            [peer, share],
+        )?;
+        Ok(())
     }
 
     // ---- invites ----

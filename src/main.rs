@@ -389,6 +389,21 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
     },
+    /// Local read-only copies of the folders peers share with you, kept up to date so your agents use them like local files (or: mirror on|off [PEER SHARE] | mirror sync)
+    Mirror {
+        #[command(subcommand)]
+        cmd: Option<MirrorCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MirrorCmd {
+    /// Keep local copies: of every folder peers share with you, or of one.
+    On { peer: Option<String>, share: Option<String> },
+    /// Stop keeping copies and delete them: all, or one folder's.
+    Off { peer: Option<String>, share: Option<String> },
+    /// Bring the copies up to date now.
+    Sync,
 }
 
 #[derive(clap::Args)]
@@ -567,6 +582,56 @@ fn require_human(action: &str) -> Result<()> {
 fn parse_duration(s: &str) -> Result<i64> {
     let d = humantime::parse_duration(s).with_context(|| format!("invalid duration {s:?}"))?;
     i64::try_from(d.as_secs()).ok().filter(|&n| n < i64::MAX / 4).with_context(|| format!("duration {s:?} is too long"))
+}
+
+fn fmt_bytes(n: i64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
+    }
+}
+
+fn print_mirrors(v: &Value) {
+    let cli = setup::cli();
+    let copies = v["copies"].as_array().cloned().unwrap_or_default();
+    if v["enabled"] == json!(false) {
+        println!("Local copies are off. Turn them on with: {cli} mirror on");
+        return;
+    }
+    if copies.is_empty() {
+        println!("No peer shares a folder with you yet. When one does, a read-only copy appears under {}.", s(&v["root"]));
+        return;
+    }
+    println!("Read-only local copies of what peers share with you (kept up to date; your agents can read them like local files):");
+    for c in &copies {
+        let name = format!("{}/{}", s(&c["peer"]), s(&c["share"]));
+        match c["state"].as_str() {
+            Some("off") => println!("  {name}: off (turn on: {cli} mirror on {} {})", s(&c["peer"]), s(&c["share"])),
+            Some("copying") => println!("  {name}: copying now…"),
+            Some("waiting") => println!("  {name}: not copied yet ({} is offline, or the copy starts in a moment)", s(&c["peer"])),
+            _ => {
+                let when = c["synced_at"].as_i64().map(|t| format!(", updated {}", ago(t))).unwrap_or_default();
+                println!(
+                    "  {name}  →  {}  ({} files, {}{when})",
+                    s(&c["path"]),
+                    c["files"].as_i64().unwrap_or(0),
+                    fmt_bytes(c["bytes"].as_i64().unwrap_or(0))
+                );
+            }
+        }
+        if let Some(e) = c["error"].as_str() {
+            println!("      last attempt failed: {e}");
+        }
+        let left: Vec<String> = c["left_out"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        for l in left.iter().take(5) {
+            println!("      left out: {l}");
+        }
+        if left.len() > 5 {
+            println!("      … and {} more left out", left.len() - 5);
+        }
+    }
 }
 
 fn ago(ts: i64) -> String {
@@ -2402,6 +2467,19 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                     s(&v["peer"]),
                     setup::cli()
                 );
+            }
+        }
+        Cmd::Mirror { cmd } => {
+            let v = match cmd {
+                None => call(Ctl::Mirrors).await?,
+                Some(MirrorCmd::On { peer, share }) => call(Ctl::MirrorSet { peer, share, on: true }).await?,
+                Some(MirrorCmd::Off { peer, share }) => call(Ctl::MirrorSet { peer, share, on: false }).await?,
+                Some(MirrorCmd::Sync) => call(Ctl::MirrorSync { wait_secs: 600 }).await?,
+            };
+            if json_out {
+                print_json(&v);
+            } else {
+                print_mirrors(&v);
             }
         }
         Cmd::Log { limit } => {

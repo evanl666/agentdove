@@ -113,6 +113,13 @@ pub enum Req {
         #[serde(default)]
         reply_to: Option<String>,
     },
+    /// A fingerprint of everything listed in a share (names, sizes, times;
+    /// no contents), so a peer keeping a copy (0.9+) can tell cheaply
+    /// whether anything changed. Not logged: the listing and reads that
+    /// follow a change are.
+    Stamp {
+        share: String,
+    },
     /// Searches file names and text contents inside a share.
     Search {
         share: String,
@@ -159,6 +166,24 @@ pub struct Entry {
     pub mtime: i64,
 }
 
+/// The fingerprint of a whole-share listing (see `Req::Stamp`): the owner
+/// computes it from its listing, a peer from the listing it received.
+pub fn listing_stamp(entries: &[Entry], truncated: bool, skipped: &[Skip]) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut sorted: Vec<&Entry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    for e in sorted {
+        h.update(format!("{}\0{}\0{}\0{}\n", e.path, e.kind, e.size, e.mtime).as_bytes());
+    }
+    let mut left: Vec<&str> = skipped.iter().map(|s| s.path.as_str()).collect();
+    left.sort();
+    for p in left {
+        h.update(format!("skipped\0{p}\n").as_bytes());
+    }
+    h.update(if truncated { b"truncated" } else { b"complete" });
+    h.finalize().to_hex()[..32].to_string()
+}
+
 /// An entry a listing had to leave out, and why.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Skip {
@@ -182,6 +207,9 @@ pub enum Resp {
     },
     Shares {
         shares: Vec<RemoteShare>,
+    },
+    Stamp {
+        stamp: String,
     },
     Entries {
         entries: Vec<Entry>,

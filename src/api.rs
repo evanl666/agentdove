@@ -374,6 +374,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 overwrite,
                 sync,
                 max_bytes.unwrap_or(DEFAULT_FETCH_LIMIT),
+                Default::default(),
             )
             .await
         }
@@ -713,6 +714,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             node.disconnect(id).await;
             node.db()
                 .audit(&id.to_string(), "peer_remove", None, None, true, None);
+            node.mirror_kick.notify_one();
             Ok(json!({"removed": name}))
         }
         Ctl::PeerRename { peer, new_name } => {
@@ -725,6 +727,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 bail!("a peer named '{new_name}' already exists");
             }
             db.rename_contact(&id.to_string(), &new_name)?;
+            drop(db);
+            node.mirror_kick.notify_one();
             Ok(json!({"renamed": new_name}))
         }
         Ctl::Log { limit } => {
@@ -748,6 +752,37 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 })
                 .collect();
             Ok(json!(rows))
+        }
+        Ctl::Mirrors => Ok(node.mirror_view()),
+        Ctl::MirrorSet { peer, share, on } => {
+            match (peer, share) {
+                (None, None) => {
+                    let mut cfg = crate::config::load_config(&node.paths)?;
+                    cfg.mirror = if on { None } else { Some(false) };
+                    crate::config::save_config(&node.paths, &cfg)?;
+                }
+                (Some(peer), Some(share)) => {
+                    let (id, name) = node.resolve_peer(&peer)?;
+                    let id = id.to_string();
+                    let db = node.db();
+                    if !db.held()?.iter().any(|h| h.peer == id && h.share == share) {
+                        bail!("you have no access to {name}'s '{share}' (see `{} shares {name}`)", crate::setup::cli());
+                    }
+                    db.mirror_set_enabled(&id, &share, on)?;
+                }
+                _ => bail!("name both the peer and the share, or neither (for all copies)"),
+            }
+            node.mirror_kick.notify_one();
+            Ok(node.mirror_view())
+        }
+        Ctl::MirrorSync { wait_secs } => {
+            if !node.mirror_enabled() {
+                bail!("local copies are off (turn them on with `{} mirror on`)", crate::setup::cli());
+            }
+            let finished = node.mirror_sync_now(wait_secs.clamp(1, 900)).await;
+            let mut v = node.mirror_view();
+            v["finished"] = json!(finished);
+            Ok(v)
         }
         Ctl::Shutdown => {
             node.shutdown.notify_waiters();

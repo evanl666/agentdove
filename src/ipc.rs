@@ -283,6 +283,21 @@ pub enum Ctl {
     Log {
         limit: usize,
     },
+    /// Local copies of peers' shares: where they are and how fresh.
+    Mirrors,
+    /// Turns copies on or off: one share's, or all of them.
+    MirrorSet {
+        #[serde(default)]
+        peer: Option<String>,
+        #[serde(default)]
+        share: Option<String>,
+        on: bool,
+    },
+    /// Brings the copies up to date now; waits up to `wait_secs` for it.
+    MirrorSync {
+        #[serde(default)]
+        wait_secs: u64,
+    },
     Shutdown,
 }
 
@@ -293,7 +308,7 @@ impl Ctl {
         matches!(
             self,
             Ctl::Ls { .. } | Ctl::Read { .. } | Ctl::Fetch { .. } | Ctl::Write { .. } | Ctl::Wait { .. }
-                | Ctl::SendFile { .. } | Ctl::Search { .. }
+                | Ctl::SendFile { .. } | Ctl::Search { .. } | Ctl::MirrorSync { .. }
         )
     }
 }

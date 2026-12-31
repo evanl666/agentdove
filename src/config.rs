@@ -90,6 +90,9 @@ pub struct Config {
     /// false: agent hooks do not show new messages (`setup --no-hooks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<bool>,
+    /// false: no local copies of peers' shares (`agentdove mirror off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<bool>,
 }
 
 /// The proxy to reach relays through and where it was configured, plus

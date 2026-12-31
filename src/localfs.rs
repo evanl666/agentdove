@@ -152,6 +152,37 @@ impl Dir {
         Ok(Some((kind, st.st_size as u64, st.st_mtime as i64, st.st_mtime_nsec as i64)))
     }
 
+    /// What identifies this exact version of an entry on this disk: (kind,
+    /// size, inode, mtime ns, ctime ns). Any write, rename, link or chmod
+    /// changes it; ctime cannot be set back by an ordinary process.
+    pub fn identity(&self, name: &str) -> io::Result<Option<(Kind, u64, u64, i128, i128)>> {
+        let c = name_c(name)?;
+        // SAFETY: zeroed stat is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid dirfd, C string and out pointer.
+        let rc = unsafe {
+            libc::fstatat(self.fd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(e) };
+        }
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => Kind::File,
+            libc::S_IFDIR => Kind::Dir,
+            libc::S_IFLNK => Kind::Symlink,
+            _ => Kind::Other,
+        };
+        let ns = |s: i64, n: i64| s as i128 * 1_000_000_000 + n as i128;
+        Ok(Some((
+            kind,
+            st.st_size as u64,
+            st.st_ino as u64,
+            ns(st.st_mtime as i64, st.st_mtime_nsec as i64),
+            ns(st.st_ctime as i64, st.st_ctime_nsec as i64),
+        )))
+    }
+
     /// Permission bits of a regular file (None if missing or not a regular file).
     pub fn file_mode(&self, name: &str) -> io::Result<Option<u32>> {
         let c = name_c(name)?;
@@ -245,6 +276,73 @@ impl Dir {
         check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) })?;
         Ok(())
     }
+
+    /// Removes an empty subdirectory.
+    pub fn remove_dir(&self, name: &str) -> io::Result<()> {
+        let c = name_c(name)?;
+        // SAFETY: valid dirfd and C string.
+        check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })?;
+        Ok(())
+    }
+
+    /// The names in this directory (without "." and "..").
+    pub fn names(&self) -> io::Result<Vec<String>> {
+        // fdopendir takes ownership of the descriptor: give it a copy.
+        let dup = self.fd.try_clone()?;
+        let raw = std::os::fd::IntoRawFd::into_raw_fd(dup);
+        // SAFETY: raw is an owned, open directory descriptor; on success the
+        // DIR owns it and closedir closes it.
+        let dirp = unsafe { libc::fdopendir(raw) };
+        if dirp.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: still ours when fdopendir failed.
+            unsafe { libc::close(raw) };
+            return Err(e);
+        }
+        // SAFETY: dirp is valid; rewind in case the descriptor was read before.
+        unsafe { libc::rewinddir(dirp) };
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: dirp is valid until closedir.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: d_name is NUL-terminated within the dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let name = String::from_utf8_lossy(name.to_bytes()).into_owned();
+            if name != "." && name != ".." {
+                out.push(name);
+            }
+        }
+        // SAFETY: dirp came from fdopendir.
+        unsafe { libc::closedir(dirp) };
+        Ok(out)
+    }
+
+    /// Deletes `name` and, if it is a directory, everything below it, never
+    /// following symlinks (a link is removed, not what it points to).
+    pub fn remove_tree(&self, name: &str) -> io::Result<()> {
+        match self.stat(name)? {
+            None => Ok(()),
+            Some((Kind::Dir, ..)) => {
+                let sub = self.sub(name, false)?;
+                for n in sub.names()? {
+                    sub.remove_tree(&n)?;
+                }
+                drop(sub);
+                self.remove_dir(name)
+            }
+            Some(_) => self.remove(name),
+        }
+    }
+
+    /// Sets a regular file's permission bits (not through a symlink).
+    pub fn set_file_mode(&self, name: &str, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let f = self.open_file(name, libc::O_RDONLY, 0)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +378,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(base.join("victim")).unwrap(), "keep");
         assert!(r.real_path().unwrap().ends_with("root/real"));
         assert!(d.sub("..", false).is_err());
+        // remove_tree removes links, never what they point to.
+        symlink(base.join("outside"), root.join("real/new/out")).unwrap();
+        std::fs::write(base.join("outside/keep.txt"), "keep").unwrap();
+        d.remove_tree("real").unwrap();
+        assert!(!root.join("real").exists());
+        assert_eq!(std::fs::read_to_string(base.join("outside/keep.txt")).unwrap(), "keep");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
