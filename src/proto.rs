@@ -283,14 +283,22 @@ pub fn clean_text(s: &str, max_bytes: usize) -> String {
 
 /// A peer's text as people see it AND as agents get it when a person decides
 /// on it (task requests): every grapheme is drawn as itself, and whatever
-/// would not be (controls, bidi, invisible and zero-width characters,
-/// variation selectors and joiners that hang on nothing or on letters) is
-/// written as [U+XXXX]. Tabs become spaces, line ends `\n`. So a person who
-/// saw all of it on screen saw everything the agent will read. Idempotent.
+/// would not be, or could not be read on screen, is written as [U+XXXX]:
+/// controls, bidi, invisible and zero-width characters, variation selectors
+/// other than an emoji's, joiners that join nothing (or more than an emoji
+/// has), combining letters (which spell words above a base) and more than a
+/// few characters stacked on one. Tabs become spaces, line ends `\n`. So a
+/// person who saw all of it on screen saw everything the agent will read.
+/// Idempotent; linear in the length of `s`.
 pub fn display_safe(s: &str) -> String {
     use ratatui::buffer::CellWidth;
     use std::fmt::Write;
     use unicode_segmentation::UnicodeSegmentation;
+    const ZWJ: char = '\u{200D}';
+    // The longest emoji (families, couples) have three joiners and five
+    // characters on the first; real text puts a few marks on a letter.
+    const MAX_JOINS: usize = 3;
+    const MAX_ATTACHED: usize = 8;
     fn mark(out: &mut String, c: char) {
         let _ = write!(out, "[U+{:04X}]", c as u32);
     }
@@ -307,8 +315,13 @@ pub fn display_safe(s: &str) -> String {
         }
         piece.clear();
     }
+    /// Whether `c` begins a new grapheme after `ctx`.
+    fn starts_new(ctx: &str, c: char) -> bool {
+        format!("{ctx}{c}").graphemes(true).next_back().is_some_and(|g| g.chars().nth(1).is_none())
+    }
     let mut out = String::with_capacity(s.len());
-    for g in s.graphemes(true) {
+    let mut graphemes = s.graphemes(true).peekable();
+    while let Some(g) = graphemes.next() {
         match g {
             "\n" | "\r\n" => {
                 out.push('\n');
@@ -321,32 +334,95 @@ pub fn display_safe(s: &str) -> String {
             _ => {}
         }
         let chars: Vec<char> = g.chars().collect();
+        // What is kept since the last mark (or the grapheme's start). A
+        // second pass sees it after "]" when something before was marked,
+        // so every decision below looks only at what is kept.
         let mut piece = String::new();
+        let mut after_mark = false;
+        let (mut joins, mut attached) = (0, 0);
+        // A joiner is decided with the character after it.
+        let mut zwj = false;
         for (i, &c) in chars.iter().enumerate() {
-            let prev = i.checked_sub(1).map(|j| chars[j]);
-            let joiner = matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{200D}');
-            let hangs = match c {
-                // Text/emoji presentation: only right after a non-letter base.
-                '\u{FE0E}' | '\u{FE0F}' => prev.is_none_or(|p| p.is_alphabetic() || matches!(p, '\u{FE00}'..='\u{FE0F}' | '\u{200D}')),
-                '\u{FE00}'..='\u{FE0D}' => true,
-                // Zero-width joiner: only where it joins (one emoji of two):
-                // without it the grapheme would split.
-                '\u{200D}' => {
-                    let without: String = chars[..i].iter().chain(&chars[i + 1..]).collect();
-                    prev.is_none() || i + 1 == chars.len() || without.graphemes(true).count() == 1
+            let base = piece.chars().next_back();
+            if c == ZWJ {
+                if zwj {
+                    flush(&mut out, &mut piece);
+                    mark(&mut out, ZWJ);
+                    after_mark = true;
                 }
-                _ => false,
-            };
-            if c.is_control() || is_bidi_control(c) || is_invisible(c) || (joiner && hangs) {
+                zwj = true;
+                continue;
+            }
+            let prev = if zwj { Some(ZWJ) } else { base };
+            let keep = !(c.is_control() || is_bidi_control(c) || is_invisible(c) || is_combining_letter(c))
+                && match c {
+                    '\u{FE0E}' | '\u{FE0F}' => prev.is_some_and(|b| has_presentation(b, chars.get(i + 1).copied())),
+                    '\u{FE00}'..='\u{FE0D}' => false,
+                    _ if i == 0 => true,
+                    _ => {
+                        attached += 1;
+                        attached <= MAX_ATTACHED
+                    }
+                };
+            if zwj {
+                zwj = false;
+                let ctx = if after_mark { format!("]{piece}") } else { piece.clone() };
+                let joins_here = keep
+                    && joins < MAX_JOINS
+                    && base.is_some_and(|b| indic_pair(b, c) || (starts_new(&ctx, c) && !starts_new(&format!("{ctx}{ZWJ}"), c)));
+                if joins_here {
+                    piece.push(ZWJ);
+                    joins += 1;
+                } else {
+                    flush(&mut out, &mut piece);
+                    mark(&mut out, ZWJ);
+                    after_mark = true;
+                }
+            }
+            if keep {
+                piece.push(c);
+            } else {
                 flush(&mut out, &mut piece);
                 mark(&mut out, c);
-            } else {
-                piece.push(c);
+                after_mark = true;
+            }
+        }
+        if zwj {
+            // At the end of a grapheme a joiner joins only letters of an
+            // Indic script (as in Sinhala "ශ්‍රී").
+            let next = graphemes.peek().and_then(|n| n.chars().next());
+            match (piece.chars().next_back(), next) {
+                (Some(b), Some(n)) if joins < MAX_JOINS && indic_pair(b, n) && n.encode_utf8(&mut [0; 4]).cell_width() > 0 => piece.push(ZWJ),
+                _ => {
+                    flush(&mut out, &mut piece);
+                    mark(&mut out, ZWJ);
+                }
             }
         }
         flush(&mut out, &mut piece);
     }
     out
+}
+
+/// Characters with an emoji or text presentation (U+FE0F / U+FE0E after
+/// them): emoji and the symbols that have one. Keycaps (#, *, digits) only
+/// as keycaps.
+fn has_presentation(b: char, next: Option<char>) -> bool {
+    match b {
+        '#' | '*' | '0'..='9' => next == Some('\u{20E3}'),
+        '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}' | '\u{2194}'..='\u{2199}' | '\u{21A9}' | '\u{21AA}'
+        | '\u{231A}' | '\u{231B}' | '\u{2328}' | '\u{23CF}' | '\u{23E9}'..='\u{23F3}' | '\u{23F8}'..='\u{23FA}' | '\u{24C2}'
+        | '\u{25AA}' | '\u{25AB}' | '\u{25B6}' | '\u{25C0}' | '\u{25FB}'..='\u{25FE}' | '\u{2600}'..='\u{27BF}' | '\u{2934}'
+        | '\u{2935}' | '\u{2B05}'..='\u{2B07}' | '\u{2B1B}' | '\u{2B1C}' | '\u{2B50}' | '\u{2B55}' | '\u{3030}' | '\u{303D}'
+        | '\u{3297}' | '\u{3299}' | '\u{1F000}'..='\u{1FAFF}' => true,
+        _ => false,
+    }
+}
+
+/// Two characters of the same Indic script (Devanagari to Sinhala), where a
+/// joiner selects a letter form.
+fn indic_pair(a: char, b: char) -> bool {
+    (0x900..=0xDFF).contains(&(a as u32)) && a as u32 >> 7 == b as u32 >> 7
 }
 
 /// Characters that take no room on screen but can carry meaning for a
@@ -359,6 +435,12 @@ pub fn is_invisible(c: char) -> bool {
         | '\u{200B}' | '\u{200C}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
         | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
         | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Combining Latin and Cyrillic letters: drawn small above a character, they
+/// spell words a model reads but a person does not ("x\u{368}\u{363}\u{36D}").
+fn is_combining_letter(c: char) -> bool {
+    matches!(c, '\u{0363}'..='\u{036F}' | '\u{1DCA}' | '\u{1DD3}'..='\u{1DF4}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A674}'..='\u{A67B}' | '\u{A69E}' | '\u{A69F}')
 }
 
 pub fn is_bidi_control(c: char) -> bool {
@@ -391,11 +473,74 @@ mod tests {
             }
         }
         // Ordinary text and emoji stay as they are.
-        for ok in ["Grüße, 漢字 and ガギ", "👩\u{200D}💻 👩🏽\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 🏳\u{FE0F}\u{200D}🌈 #\u{FE0F}\u{20E3} e\u{301}", "line one\nline two"] {
+        for ok in [
+            "Grüße, 漢字 and ガギ",
+            "👩\u{200D}💻 👩🏽\u{200D}💻 ❤\u{FE0F}\u{200D}🔥 🏳\u{FE0F}\u{200D}🌈 #\u{FE0F}\u{20E3} e\u{301}",
+            "ℹ\u{FE0F} 🅿\u{FE0F} Ⓜ\u{FE0F} ↔\u{FE0E} 👨\u{200D}👩\u{200D}👧\u{200D}👦 👩🏽\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}👨🏻",
+            // Joiners in Sinhala, Bengali and Devanagari words.
+            "ශ්\u{200D}රී র\u{200D}্যালি क्\u{200D}ष",
+            "line one\nline two",
+        ] {
             assert_eq!(display_safe(ok), ok);
         }
         assert_eq!(display_safe("a\tb"), "a    b");
         assert_eq!(display_safe("z\u{200D}\u{200D}"), "z[U+200D][U+200D]");
+        assert_eq!(display_safe(".\u{368}\u{363}\u{36D}"), ".[U+0368][U+0363][U+036D]");
+        let w = "\u{1F469}";
+        assert_eq!(display_safe(&format!("{w}\u{200D}{w}\u{200D}{w}\u{200D}{w}\u{200D}{w}")), format!("{w}\u{200D}{w}\u{200D}{w}\u{200D}{w}[U+200D]{w}"));
+        let stack = format!("a{}", "\u{301}".repeat(10));
+        assert_eq!(display_safe(&stack), format!("a{}[U+0301][U+0301]", "\u{301}".repeat(8)));
+        let wide = format!("r{}", "\u{FF9E}".repeat(10));
+        assert_eq!(display_safe(&wide), format!("r{}[U+FF9E][U+FF9E]", "\u{FF9E}".repeat(8)));
+        // Presentation selectors only on emoji and symbols that have them.
+        assert_eq!(display_safe("a \u{FE0F}b x.\u{FE0E} 1\u{FE0F} 2"), "a [U+FE0F]b x.[U+FE0E] 1[U+FE0F] 2");
+        // A joiner after something written out joins nothing.
+        assert_eq!(display_safe("\u{1F34E}\u{E0041}\u{200D}\u{1F34E}"), "\u{1F34E}[U+E0041][U+200D]\u{1F34E}");
+        assert_eq!(display_safe("\u{1F469}\u{200C}\u{200D}\u{1F4BB}"), "\u{1F469}[U+200C][U+200D]\u{1F4BB}");
+    }
+
+    #[test]
+    fn display_safe_holds_for_any_mix_and_stays_linear() {
+        use ratatui::buffer::CellWidth;
+        use unicode_segmentation::UnicodeSegmentation;
+        let alphabet = [
+            'a', '1', '#', '.', ' ', '\t', '\n', '\r', '\u{1b}', '\u{202E}', '\u{301}', '\u{368}', '\u{20E3}', '\u{200D}', '\u{200C}',
+            '\u{FE0F}', '\u{FE0E}', '\u{FE00}', '\u{00AD}', '\u{E0041}', '\u{1F469}', '\u{1F4BB}', '\u{1F3FD}', '\u{2764}', '\u{1F1FA}',
+            '\u{1100}', '\u{1161}', '\u{11A8}', '\u{915}', '\u{94D}', '\u{937}', '\u{E01}', '\u{E31}', '\u{5D0}', '\u{5B8}', '漢',
+            '\u{FF9E}', '\u{9B0}', '\u{9CD}', '\u{9AF}', '\u{DC1}', '\u{DCA}', '\u{DBB}', '\u{A9}', '\u{2139}', '\u{1F17F}', '\u{34F}',
+            '\u{1F525}', '\u{93E}', '\u{600}',
+        ];
+        let mut seed: u64 = 0x2545F4914F6CDD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for _ in 0..100_000 {
+            let len = 1 + next() % 24;
+            let t: String = (0..len).map(|_| alphabet[next() % alphabet.len()]).collect();
+            let d = display_safe(&t);
+            assert_eq!(display_safe(&d), d, "idempotent for {t:?}");
+            for line in d.split('\n') {
+                for g in line.graphemes(true) {
+                    assert!(!g.contains(char::is_control) && g.cell_width() > 0, "{g:?} would not be drawn, from {t:?}");
+                }
+            }
+        }
+        // A peer controls up to 64 KiB of it: no quadratic cases.
+        let w = "\u{1F469}";
+        for big in [
+            format!("{w}{}", format!("\u{200D}{w}").repeat(9000)),
+            format!("a{}", "\u{301}".repeat(30_000)),
+            format!("\u{1100}{}", "\u{1161}".repeat(20_000)),
+            "\u{A9}\u{200D}".repeat(16_000),
+            "\u{200D}".repeat(21_845),
+        ] {
+            let t0 = std::time::Instant::now();
+            display_safe(&big);
+            assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?} for {} bytes", t0.elapsed(), big.len());
+        }
     }
 
     #[test]

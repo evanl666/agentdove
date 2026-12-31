@@ -94,13 +94,6 @@ impl Node {
         if body.trim().is_empty() {
             return Err(PErr::new("bad_request", "a task needs a description"));
         }
-        // Stored as people will see it and agents will get it.
-        let body = display_safe(body);
-        if body.len() > MAX_SHOWN_BYTES {
-            return Err(PErr::new("too_large", "the task text is too long once its invisible characters are written out"));
-        }
-        let body = body.as_str();
-        let title = task_title(d["title"].as_str(), body);
         {
             let db = self.db();
             if db.task("in", peer, id)?.is_some() {
@@ -115,6 +108,12 @@ impl Node {
             if today >= MAX_PER_DAY {
                 return Err(PErr::new("too_many_tasks_today", "too many task requests today"));
             }
+            // Stored as people will see it and agents will get it.
+            let body = display_safe(body);
+            if body.len() > MAX_SHOWN_BYTES {
+                return Err(PErr::new("too_large", "the task text is too long once its invisible characters are written out"));
+            }
+            let title = task_title(d["title"].as_str(), &body);
             db.add_task(&TaskRow {
                 direction: "in".into(),
                 peer: peer.into(),

@@ -131,6 +131,23 @@ impl Doc {
     }
 }
 
+/// Columns a grapheme takes, measured the way ratatui draws it. Controls are
+/// never drawn (ratatui filters them, and asserts on them in `cell_width`).
+fn cells(g: &str) -> usize {
+    if g.contains(char::is_control) { 0 } else { g.cell_width() as usize }
+}
+
+/// Whether the pane would not show some of `doc` at this width: a grapheme
+/// ratatui skips (too wide for the pane, or drawn as nothing).
+fn hides_text(doc: &Doc, width: usize) -> bool {
+    doc.0.iter().any(|(t, _)| {
+        t.graphemes(true).any(|g| {
+            let w = cells(g);
+            w > width || (w == 0 && !g.contains(char::is_control))
+        })
+    })
+}
+
 /// Splits a line into pieces at most `width` columns wide, measured the way
 /// ratatui draws them (by grapheme), so nothing runs past the edge unseen.
 fn wrap(line: &str, width: usize) -> Vec<String> {
@@ -140,9 +157,7 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let (mut cur, mut w) = (String::new(), 0);
     for g in line.graphemes(true) {
-        // Controls are never drawn (ratatui filters them); display_safe
-        // leaves none, this is only a guard.
-        let gw = if g.contains(char::is_control) { 0 } else { g.cell_width() as usize };
+        let gw = cells(g);
         if w + gw > width && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
             w = 0;
@@ -678,10 +693,9 @@ impl App {
         let total = lines.len();
         let scroll = self.scroll.min(total.saturating_sub(visible));
         self.shown.set((total, visible));
-        // Guards: a line wider than the pane, or something that would not be
-        // drawn, means the pane may not show everything.
-        let undrawn = doc.0.iter().any(|(t, _)| t.graphemes(true).any(|g| !g.contains(char::is_control) && g.cell_width() == 0));
-        self.overflow.set(undrawn || lines.iter().any(|l| l.width() > inner_w));
+        // A guard: display_safe leaves nothing undrawn, but a grapheme wider
+        // than the pane would not be shown either.
+        self.overflow.set(hides_text(&doc, inner_w));
         let more = total.saturating_sub(scroll + visible);
         let mut block = Block::default().borders(Borders::ALL).title(" Details ");
         if more > 0 {
@@ -858,5 +872,16 @@ mod tests {
         }
         // Controls are measured without ratatui (it asserts on them in debug).
         assert_eq!(wrap("col1\tcol2\u{7}", 5).concat(), "col1\tcol2\u{7}");
+    }
+
+    #[test]
+    fn text_the_pane_would_not_draw_blocks_accepting() {
+        // ratatui counts U+FF9E twice: 1 + 8 * 2 columns in one grapheme.
+        let mut doc = Doc::default();
+        doc.text(&agentdove::proto::display_safe(&format!("Fix the typo.\nr{}", "\u{FF9E}".repeat(45))));
+        assert!(hides_text(&doc, 16) && !hides_text(&doc, 17));
+        let mut plain = Doc::default();
+        plain.text("Fix the typo 漢字 👩\u{200D}💻");
+        assert!(!hides_text(&plain, 10));
     }
 }
