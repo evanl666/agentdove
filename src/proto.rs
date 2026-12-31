@@ -310,7 +310,7 @@ pub fn display_safe(s: &str) -> String {
         // What would glue the next character (the "[" of a mark) onto it
         // (Prepend, as U+0600) is written out too.
         let mut tail = Vec::new();
-        while let Some(c) = piece.chars().next_back().filter(|&c| !starts_new(c.encode_utf8(&mut [0; 4]), '[')) {
+        while let Some(c) = piece.chars().next_back().filter(|&c| !c.is_ascii() && !starts_new(c.encode_utf8(&mut [0; 4]), '[')) {
             piece.pop();
             tail.push(c);
         }
@@ -335,6 +335,11 @@ pub fn display_safe(s: &str) -> String {
             }
             "\t" => {
                 out.push_str("    ");
+                continue;
+            }
+            // Most text: one printable ASCII character, drawn as itself.
+            _ if g.len() == 1 && (g.as_bytes()[0].is_ascii_graphic() || g == " ") => {
+                out.push_str(g);
                 continue;
             }
             _ => {}
@@ -366,7 +371,7 @@ pub fn display_safe(s: &str) -> String {
                     '\u{FE00}'..='\u{FE0D}' => false,
                     // A mark starting a grapheme (after a control or tab)
                     // sits on the "]" or space they become: counted.
-                    _ if i == 0 && starts_new("]", c) => true,
+                    _ if i == 0 && (c.is_ascii() || starts_new("]", c)) => true,
                     _ => {
                         attached += 1;
                         attached <= MAX_ATTACHED
@@ -614,3 +619,4 @@ mod tests {
         assert!(err.to_string().contains("oversized"));
     }
 }
+
