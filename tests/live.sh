@@ -1420,7 +1420,9 @@ agent kb task send kim "accepted one" --title "a1" >/dev/null; T4=$(tid kb a1)
 human ka task accept "$T4" >/dev/null; sleep 2; agent ka inbox >/dev/null
 agent kb task cancel "$T4" >/dev/null; sleep 2
 expect_out "cancelling an accepted task asks the owner's agent to stop" "request to stop a task from ken" agent ka inbox
-expect_out "the owner's agent can still report it" "as failed to ken" agent ka task fail "$T4" -m "stopped"
+OUT=$(agent ka --json task fail "$T4" -m "stopped")
+grep -q '"status": "failed"' <<<"$OUT" && ! grep -q '"title"' <<<"$OUT" \
+    && ok "the owner's agent can still report it (no peer-written text in the answer)" || bad "fail after cancel: $OUT"
 sleep 2
 expect_out "...and the requester gets that" 'a1" — failed' human kb tasks --all
 human ka stop >/dev/null
@@ -1441,6 +1443,15 @@ grep -q 'later" — done' <<<"$(human kb tasks --all)" && ok "a result sent whil
 agent ka task send ken "for ken only" --title "fk" >/dev/null; T7=$(tid ka fk)
 "$ADV" tasks "$(human ka --json invite | js "d['code']")" "$T7" >"$T/adv-tasks.log" 2>&1 \
     && ok "spoofed task updates and request floods are refused" || bad "adversary tasks: $(cat "$T/adv-tasks.log")"
+"$ADV" task-cancels "$(human ka --json invite | js "d['code']")" 10 >"$T/adv-cancels.log" 2>&1
+N=$(sq "$T/ka/state.db" "select count(*) from messages where direction='out' and kind='task' and peer=(select id from contacts where name like 'canceller%')")
+[ "$N" -le 2 ] && ok "repeated cancels do not make the owner answer each one ($N)" || bad "updates queued for repeated cancels: $N $(cat "$T/adv-cancels.log")"
+for i in $(seq 1 25); do
+    OUT=$(agent kb task send kim "limit $i" 2>&1)
+    grep -q "too_many_tasks" <<<"$OUT" && break
+done
+grep -q "too many of your task requests are waiting there" <<<"$OUT" && ok "requests beyond the limit are refused at once" || bad "limit: $OUT"
+expect_out "...without holding up other messages to that peer" "Delivered to kim" agent kb send kim "still here"
 human ka stop >/dev/null
 python3 -c "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute(\"update tasks set created_at=? where direction='in' and status='pending'\", (int(time.time())-8*86400,)); c.commit()" "$T/ka/state.db"
 human ka start >/dev/null; sleep 2

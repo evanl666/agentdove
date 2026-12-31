@@ -1130,6 +1130,27 @@ impl Store {
         Ok(true)
     }
 
+    /// Moves a task to `status` only if it is still in one of `from` (so two
+    /// decisions racing cannot both apply). Returns whether it changed.
+    pub fn set_task_status_if(&self, direction: &str, peer: &str, id: &str, from: &[&str], status: &str, result: Option<&str>) -> Result<bool> {
+        let from = serde_json::to_string(from)?;
+        Ok(self.conn.execute(
+            "UPDATE tasks SET status=?4, result=COALESCE(?5, result), updated_at=?6
+             WHERE direction=?1 AND peer=?2 AND id=?3 AND status IN (SELECT value FROM json_each(?7))",
+            params![direction, peer, id, status, result, now(), from],
+        )? > 0)
+    }
+
+    /// How many times this task's final status was queued for the peer.
+    pub fn task_updates_sent(&self, peer: &str, task_id: &str, status: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE direction='out' AND peer=?1 AND kind='task'
+             AND json_extract(data,'$.task_id')=?2 AND json_extract(data,'$.status')=?3",
+            params![peer, task_id, status],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Requests from this peer still open here, and how many it sent since `since`.
     pub fn task_load(&self, peer: &str, since: i64) -> Result<(i64, i64)> {
         Ok(self.conn.query_row(
@@ -1504,7 +1525,18 @@ mod tests {
         assert!(!s.set_task_status("out", "p", "t2", "cancel_pending", None, false).unwrap());
         assert!(s.set_task_status("out", "p", "t2", "cancel_pending", None, true).unwrap());
         assert_eq!(s.tasks(None, false, 10).unwrap().len(), 1, "only open tasks unless all");
-        assert_eq!(s.tasks(None, true, 10).unwrap().len(), 2);
+        // Decisions only apply from the state they expect: accept and decline
+        // racing, the second finds the task no longer pending.
+        let mut p = u.clone();
+        p.id = "t3".into();
+        p.direction = "in".into();
+        p.status = "pending".into();
+        s.add_task(&p).unwrap();
+        assert!(s.set_task_status_if("in", "p", "t3", &["pending"], "accepted", None).unwrap());
+        assert!(!s.set_task_status_if("in", "p", "t3", &["pending"], "declined", None).unwrap());
+        assert!(!s.set_task_status_if("in", "p", "t3", &["pending"], "cancelled", None).unwrap());
+        assert_eq!(s.task("in", "p", "t3").unwrap().unwrap().status, "accepted");
+        assert_eq!(s.tasks(None, true, 10).unwrap().len(), 3);
     }
 
     #[test]

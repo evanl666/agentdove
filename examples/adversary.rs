@@ -585,7 +585,7 @@ async fn tasks(code: &str, other: &str) -> Result<()> {
     let mut limited = None;
     for i in 0..25 {
         let r = rpc(&conn, &msg(&format!("flood{i:02}"), "do something", serde_json::json!({"op": "request", "title": "flood"}))).await;
-        if is_err(&r, "rate_limited") {
+        if is_err(&r, "too_many_tasks") {
             limited = Some(i);
             break;
         }
@@ -593,6 +593,28 @@ async fn tasks(code: &str, other: &str) -> Result<()> {
     check("tasks: more than 20 open requests are refused", limited == Some(20), &limited);
     let r = rpc(&conn, &msg("flood00", "do something", serde_json::json!({"op": "request", "title": "flood"}))).await;
     check("tasks: a replayed request is acknowledged (and not added again)", matches!(r, Ok(Resp::Ok)), &r);
+    Ok(())
+}
+
+/// Sends a request, cancels it, then repeats the cancel `n` times (each
+/// with a new message id); prints the request id. The target should not
+/// answer every repeat.
+async fn task_cancels(code: &str, n: usize) -> Result<()> {
+    let ep = endpoint(SecretKey::generate()).await?;
+    let (addr, token) = agentdove::node::decode_invite(code)?;
+    let conn = connect(&ep, addr.clone()).await?;
+    let r = rpc(&conn, &Req::RedeemInvite { token, name: "canceller".into(), addr: Some(ep.addr()) }).await;
+    check("task-cancels: paired", matches!(r, Ok(Resp::Invited { .. })), &r);
+    conn.close(0u32.into(), b"");
+    let conn = connect(&ep, addr).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    let msg = |id: String, body: &str, data: serde_json::Value| Req::Message { id, kind: "task".into(), body: body.into(), data: Some(data), sent_at: now };
+    let r = rpc(&conn, &msg("cancelme01".into(), "a task", serde_json::json!({"op": "request", "title": "c"}))).await;
+    check("task-cancels: request taken", matches!(r, Ok(Resp::Ok)), &r);
+    for i in 0..=n {
+        let r = rpc(&conn, &msg(format!("cancel{i:04}"), "", serde_json::json!({"op": "cancel", "task_id": "cancelme01"}))).await;
+        check(&format!("task-cancels: cancel {i} acknowledged"), matches!(r, Ok(Resp::Ok)), &r);
+    }
     Ok(())
 }
 
@@ -652,6 +674,7 @@ async fn main() -> Result<()> {
         Some("contact") => contact(&args[2], PathBuf::from(&args[3])).await?,
         Some("evil-owner") => evil_owner(PathBuf::from(&args[2])).await?,
         Some("tasks") => tasks(&args[2], &args[3]).await?,
+        Some("task-cancels") => task_cancels(&args[2], args[3].parse()?).await?,
         Some("pair-joiner") => pair_joiner(&args[2], &args[3], args.get(4).map_or("", |s| s.as_str())).await?,
         _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | tasks <code> <task-id> | pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>"),
     }

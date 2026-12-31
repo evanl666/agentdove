@@ -94,11 +94,13 @@ impl Node {
                 return Ok(Resp::Ok);
             }
             let (open, today) = db.task_load(peer, now() - 86400)?;
+            // A refusal the requester does not retry: retrying would hold up
+            // everything else it sends here.
             if open >= MAX_OPEN_PER_PEER {
-                return Err(PErr::new("rate_limited", "too many of your tasks are open there; wait until some are finished"));
+                return Err(PErr::new("too_many_tasks", "too many of your tasks are open there; wait until some are finished"));
             }
             if today >= MAX_PER_DAY {
-                return Err(PErr::new("rate_limited", "too many task requests today; try again tomorrow"));
+                return Err(PErr::new("too_many_tasks", "too many task requests today; try again tomorrow"));
             }
             db.add_task(&TaskRow {
                 direction: "in".into(),
@@ -147,18 +149,23 @@ impl Node {
     }
 
     fn on_task_cancel(&self, peer: &str, task_id: &str) -> PResult<Resp> {
-        let t = self.db().task("in", peer, task_id)?;
-        // Unknown (never arrived, or long forgotten): nothing to stop.
-        let Some(t) = t else { return Ok(Resp::Ok) };
         {
+            // Read and change under one guard: an accept racing this cancel
+            // must not be overtaken by a decision made on a stale status.
             let db = self.db();
+            let t = db.task("in", peer, task_id)?;
+            // Unknown (never arrived, or long forgotten): nothing to stop.
+            let Some(t) = t else { return Ok(Resp::Ok) };
             match t.status.as_str() {
                 "pending" => {
-                    db.set_task_status("in", peer, task_id, "cancelled", None, false)?;
-                    Self::queue_out(&db, peer, &new_id(), "task", "", update(task_id, "cancelled"))?;
+                    if db.set_task_status_if("in", peer, task_id, &["pending"], "cancelled", None)? {
+                        Self::queue_out(&db, peer, &new_id(), "task", "", update(task_id, "cancelled"))?;
+                    }
                 }
                 "accepted" => {
-                    db.set_task_status("in", peer, task_id, "cancel_requested", None, true)?;
+                    if !db.set_task_status_if("in", peer, task_id, &["accepted"], "cancel_requested", None)? {
+                        return Ok(Resp::Ok);
+                    }
                     db.add_message(&MessageRow {
                         id: new_id(),
                         direction: "in".into(),
@@ -172,8 +179,13 @@ impl Node {
                     })?;
                 }
                 "cancel_requested" => {}
-                // Already over: tell them how it ended (their copy may be stale).
-                s => Self::queue_out(&db, peer, &new_id(), "task", t.result.as_deref().unwrap_or(""), update(task_id, s))?,
+                // Already over: tell them how it ended (their copy may be
+                // stale), but only once more, however often they ask.
+                s => {
+                    if db.task_updates_sent(peer, task_id, s)? < 2 {
+                        Self::queue_out(&db, peer, &new_id(), "task", t.result.as_deref().unwrap_or(""), update(task_id, s))?;
+                    }
+                }
             }
         }
         self.outbox_kick.notify_one();
@@ -252,7 +264,7 @@ impl Node {
         }
         {
             let db = self.db();
-            if !db.set_task_status("in", &t.peer, &t.id, "accepted", None, false)? {
+            if !db.set_task_status_if("in", &t.peer, &t.id, &["pending"], "accepted", None)? {
                 bail!("task {} changed meanwhile; see `{} tasks`", t.id, crate::setup::cli());
             }
             Self::queue_out(&db, &t.peer, &new_id(), "task", "", update(&t.id, "accepted"))?;
@@ -281,7 +293,7 @@ impl Node {
         let reason = reason.map(|r| clean_text(&r, MAX_MESSAGE_BYTES)).unwrap_or_default();
         {
             let db = self.db();
-            if !db.set_task_status("in", &t.peer, &t.id, "declined", Some(&reason).filter(|r| !r.is_empty()).map(|r| r.as_str()), false)? {
+            if !db.set_task_status_if("in", &t.peer, &t.id, &["pending"], "declined", Some(&reason).filter(|r| !r.is_empty()).map(|r| r.as_str()))? {
                 bail!("task {} changed meanwhile; see `{} tasks`", t.id, crate::setup::cli());
             }
             Self::queue_out(&db, &t.peer, &new_id(), "task", &reason, update(&t.id, "declined"))?;
@@ -308,13 +320,14 @@ impl Node {
         }
         {
             let db = self.db();
-            if !db.set_task_status("in", &t.peer, &t.id, status, Some(result), false)? {
+            if !db.set_task_status_if("in", &t.peer, &t.id, &["accepted", "cancel_requested"], status, Some(result))? {
                 bail!("task {} changed meanwhile; see `{} tasks`", t.id, crate::setup::cli());
             }
             Self::queue_out(&db, &t.peer, &new_id(), "task", result, update(&t.id, status))?;
         }
         self.outbox_kick.notify_one();
-        Ok(json!({"task_id": t.id, "status": status, "peer": self.peer_label(&t.peer), "title": t.title,
+        // No title here: it was written by the peer, and this goes to an agent as is.
+        Ok(json!({"task_id": t.id, "status": status, "peer": self.peer_label(&t.peer),
                   "note": "sent to them (delivered automatically if they are offline)"}))
     }
 
@@ -464,7 +477,7 @@ impl Node {
         let stale = self.db().stale_pending_tasks(now() - PENDING_SECS).unwrap_or_default();
         for t in stale {
             let db = self.db();
-            if db.set_task_status("in", &t.peer, &t.id, "expired", None, false).unwrap_or(false) {
+            if db.set_task_status_if("in", &t.peer, &t.id, &["pending"], "expired", None).unwrap_or(false) {
                 let _ = Self::queue_out(&db, &t.peer, &new_id(), "task", "nobody decided on it within 7 days", update(&t.id, "expired"));
             }
         }
