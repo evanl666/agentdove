@@ -7,7 +7,8 @@ server from magic-wormhole-mailbox-server, patched).
                   (magic-wormhole 0.8.1 hits a todo!() on it)
   MODE=hashcash   demands an impossible hashcash stamp (200 bits) in `welcome`
 
-  MODE=… PORT=… uv run --with magic-wormhole-mailbox-server python tests/evil_mailbox.py
+  uv venv V && uv pip install --python V/bin/python magic-wormhole-mailbox-server
+  MODE=… PORT=… V/bin/python tests/evil_mailbox.py
 """
 import os
 

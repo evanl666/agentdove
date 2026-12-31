@@ -1341,12 +1341,13 @@ offer_result
 [ "$PAIR_RC" != 0 ] && grep -q "cancelled" "$PAIR_OUT" && ! grep -q pcancel <<<"$(human pa share ls)" \
     && ok "Ctrl-C while waiting: cancelled, and the folder shared for it is not left shared" || bad "pair cancel: rc=$PAIR_RC $(cat "$PAIR_OUT") $(human pa share ls)"
 evil_up() { python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793, 4794)]" 2>/dev/null; }
-if command -v uv >/dev/null 2>&1; then
-    # Install once, so the four servers do not all fetch packages at once.
-    uv run -q --with magic-wormhole-mailbox-server python -c "import wormhole_mailbox_server" >"$T/evil-setup.log" 2>&1
+# A venv of its own: `uv run --with` sees the system Python's packages, and an
+# old apt zope.interface there breaks Twisted (as on GitHub's Ubuntu runners).
+if command -v uv >/dev/null 2>&1 && uv venv -q "$T/evil-venv" >"$T/evil-setup.log" 2>&1 \
+    && uv pip install -q --python "$T/evil-venv/bin/python" magic-wormhole-mailbox-server >>"$T/evil-setup.log" 2>&1; then
     EVIL_PORTS="4791 4792 4793 4794"
     for m in nameplate:4791 noclosed:4792 xphase:4793 hashcash:4794; do
-        MODE=${m%%:*} PORT=${m##*:} uv run -q --with magic-wormhole-mailbox-server python "$ROOT/tests/evil_mailbox.py" >"$T/evil-${m%%:*}.log" 2>&1 &
+        MODE=${m%%:*} PORT=${m##*:} "$T/evil-venv/bin/python" "$ROOT/tests/evil_mailbox.py" >"$T/evil-${m%%:*}.log" 2>&1 &
     done
     for _ in $(seq 1 120); do evil_up && break; sleep 1; done
 fi
