@@ -1448,9 +1448,9 @@ N=$(sq "$T/ka/state.db" "select count(*) from messages where direction='out' and
 [ "$N" -le 2 ] && ok "repeated cancels do not make the owner answer each one ($N)" || bad "updates queued for repeated cancels: $N $(cat "$T/adv-cancels.log")"
 for i in $(seq 1 25); do
     OUT=$(agent kb task send kim "limit $i" 2>&1)
-    grep -q "too_many_tasks" <<<"$OUT" && break
+    grep -q "too_many_open_tasks" <<<"$OUT" && break
 done
-grep -q "too many of your task requests are waiting there" <<<"$OUT" && ok "requests beyond the limit are refused at once" || bad "limit: $OUT"
+grep -q "20 of your tasks are open there" <<<"$OUT" && ok "requests beyond the limit are refused at once, saying why" || bad "limit: $OUT"
 expect_out "...without holding up other messages to that peer" "Delivered to kim" agent kb send kim "still here"
 human ka stop >/dev/null
 python3 -c "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute(\"update tasks set created_at=? where direction='in' and status='pending'\", (int(time.time())-8*86400,)); c.commit()" "$T/ka/state.db"

@@ -585,7 +585,7 @@ async fn tasks(code: &str, other: &str) -> Result<()> {
     let mut limited = None;
     for i in 0..25 {
         let r = rpc(&conn, &msg(&format!("flood{i:02}"), "do something", serde_json::json!({"op": "request", "title": "flood"}))).await;
-        if is_err(&r, "too_many_tasks") {
+        if is_err(&r, "too_many_open_tasks") {
             limited = Some(i);
             break;
         }

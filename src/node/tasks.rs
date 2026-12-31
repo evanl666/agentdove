@@ -97,10 +97,10 @@ impl Node {
             // A refusal the requester does not retry: retrying would hold up
             // everything else it sends here.
             if open >= MAX_OPEN_PER_PEER {
-                return Err(PErr::new("too_many_tasks", "too many of your tasks are open there; wait until some are finished"));
+                return Err(PErr::new("too_many_open_tasks", "too many of your tasks are open there"));
             }
             if today >= MAX_PER_DAY {
-                return Err(PErr::new("too_many_tasks", "too many task requests today; try again tomorrow"));
+                return Err(PErr::new("too_many_tasks_today", "too many task requests today"));
             }
             db.add_task(&TaskRow {
                 direction: "in".into(),

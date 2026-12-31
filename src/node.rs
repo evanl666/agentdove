@@ -3776,7 +3776,11 @@ fn describe_code(code: &str) -> (&'static str, &'static str) {
         "read_only" => ("read_only", "the file is read-only on the owner's machine"),
         "permission_denied" => ("permission_denied", "the owner's file permissions do not allow this (on their machine)"),
         "rate_limited" => ("rate_limited", "rate limited; try again later"),
-        "too_many_tasks" => ("too_many_tasks", "too many of your task requests are waiting there; wait until they decide on some"),
+        "too_many_open_tasks" => (
+            "too_many_open_tasks",
+            "20 of your tasks are open there (awaiting a decision or being worked on); wait until some are finished or declined",
+        ),
+        "too_many_tasks_today" => ("too_many_tasks_today", "you sent 50 task requests there today; try again tomorrow"),
         "too_large" => ("too_large", "too large"),
         "incomplete" => ("incomplete", "the transfer was incomplete"),
         "busy" => ("busy", "the peer is busy; try again"),
@@ -3802,7 +3806,7 @@ fn is_capacity(e: &anyhow::Error) -> bool {
 
 fn is_permanent(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}");
-    ["(not_paired)", "(bad_request)", "(too_large)", "(not_member)", "(too_many_tasks)"]
+    ["(not_paired)", "(bad_request)", "(too_large)", "(not_member)", "(too_many_open_tasks)", "(too_many_tasks_today)"]
         .iter()
         .any(|c| s.contains(c))
 }
