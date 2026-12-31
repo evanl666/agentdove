@@ -417,9 +417,7 @@ fn render_messages(v: &Value, empty: &str) -> String {
         let token = |v: &Value| v.as_str().filter(|t| crate::node::valid_msg_id(t)).unwrap_or("?").to_string();
         let id = token(&m["id"]);
         let at = m["at"].as_i64().unwrap_or(0);
-        let when = humantime::format_rfc3339_seconds(
-            std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64),
-        );
+        let when = crate::store::rfc3339(at);
         let body = m["body"].as_str().unwrap_or("");
         if m["trusted"] == json!(true) {
             out.push_str(&format!("[{when}] notice about {from}: {body}\n"));
@@ -1081,7 +1079,7 @@ impl AgentDoveMcp {
         }
         for m in msgs {
             let at = m["at"].as_i64().unwrap_or(0);
-            let when = humantime::format_rfc3339_seconds(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64));
+            let when = crate::store::rfc3339(at);
             let token = |v: &Value| v.as_str().filter(|t| crate::node::valid_msg_id(t)).unwrap_or("?").to_string();
             let reply = if m["reply_to"].is_string() { format!(", replying to {}", token(&m["reply_to"])) } else { String::new() };
             let from = m["from"].as_str().unwrap_or("?");
@@ -1144,9 +1142,7 @@ impl AgentDoveMcp {
         let mut out = String::new();
         for m in msgs {
             let at = m["at"].as_i64().unwrap_or(0);
-            let when = humantime::format_rfc3339_seconds(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64),
-            );
+            let when = crate::store::rfc3339(at);
             let token = |v: &Value| v.as_str().filter(|t| crate::node::valid_msg_id(t)).unwrap_or("?").to_string();
             let id = token(&m["id"]);
             let reply = if m["reply_to"].is_string() { format!(", replying to {}", token(&m["reply_to"])) } else { String::new() };

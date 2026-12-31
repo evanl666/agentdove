@@ -2414,10 +2414,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 for a in v.as_array().cloned().unwrap_or_default() {
                     println!(
                         "{}  {:<12} {:<14} {} {}{}{}",
-                        humantime::format_rfc3339_seconds(
-                            std::time::UNIX_EPOCH
-                                + Duration::from_secs(a["ts"].as_i64().unwrap_or(0).max(0) as u64)
-                        ),
+                        agentdove::store::rfc3339(a["ts"].as_i64().unwrap_or(0)),
                         s(&a["peer"]),
                         s(&a["op"]),
                         if a["ok"] == json!(true) { "ok  " } else { "DENY" },

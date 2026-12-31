@@ -3815,9 +3815,7 @@ fn expiry_text(expires_at: Option<i64>) -> String {
     match expires_at {
         Some(t) => format!(
             " until {}",
-            humantime::format_rfc3339_seconds(
-                std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64)
-            )
+            crate::store::rfc3339(t)
         ),
         None => String::new(),
     }

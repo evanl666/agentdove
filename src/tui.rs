@@ -5,9 +5,16 @@
 //! Text written by peers (reasons, task text, names of things) is shown as
 //! such and stripped of control characters, so it cannot move the cursor or
 //! change the terminal. Anything that gives a peer more (access, a task for
-//! your agents) asks for confirmation, saying what it does.
+//! your agents) asks for confirmation, saying what it does; a task can only
+//! be accepted after its whole text was on screen. The selection follows an
+//! item, not a row, so a list that changes underneath cannot swap what a key
+//! acts on. The daemon is asked in the background, so a stuck daemon never
+//! freezes the keys.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use agentdove::{
     config::Paths,
@@ -21,13 +28,18 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style, Stylize},
-    text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs},
 };
 use serde_json::Value;
+use tokio::sync::oneshot;
+use unicode_width::UnicodeWidthChar;
 
 const REFRESH: Duration = Duration::from_secs(3);
-const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Each question to the daemon while refreshing (asked together).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// A decision (may wait on the network, e.g. telling the peer).
+const ACT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -59,7 +71,7 @@ enum Action {
 }
 
 struct Confirm {
-    lines: Vec<Line<'static>>,
+    lines: Vec<(String, Style)>,
     action: Action,
 }
 
@@ -75,14 +87,67 @@ struct Data {
     invites: Vec<Value>,
 }
 
-struct App {
-    paths: Paths,
-    tab: Tab,
-    selected: [usize; 5],
-    data: Data,
-    message: String,
-    confirm: Option<Confirm>,
-    last_refresh: Option<Instant>,
+/// Lines of text with a style each, wrapped to the width they are shown in.
+#[derive(Default)]
+struct Doc(Vec<(String, Style)>);
+
+impl Doc {
+    fn add(&mut self, text: impl Into<String>, style: Style) {
+        self.0.push((text.into(), style));
+    }
+    fn blank(&mut self) {
+        self.add("", Style::new());
+    }
+    /// Peer-written text, indented, with long runs of blank lines folded (so
+    /// nothing can hide far below a wall of empty lines).
+    fn text(&mut self, text: &str) {
+        let mut blanks = 0;
+        let flush = |doc: &mut Doc, n: usize| {
+            if n > 2 {
+                doc.add(format!("  ⋮ ({n} blank lines)"), Style::new().dim());
+            } else {
+                for _ in 0..n {
+                    doc.blank();
+                }
+            }
+        };
+        for l in text.lines() {
+            if l.trim().is_empty() {
+                blanks += 1;
+                continue;
+            }
+            flush(self, blanks);
+            blanks = 0;
+            self.add(format!("  {l}"), Style::new());
+        }
+        flush(self, blanks);
+    }
+    fn wrapped(&self, width: usize) -> Vec<Line<'static>> {
+        self.0
+            .iter()
+            .flat_map(|(t, s)| wrap(t, width).into_iter().map(move |l| Line::styled(l, *s)))
+            .collect()
+    }
+}
+
+/// Splits a line into pieces at most `width` columns wide.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let (mut cur, mut w) = (String::new(), 0);
+    for ch in line.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    out.push(cur);
+    out
 }
 
 /// Peer-written or otherwise untrusted text, made safe to print.
@@ -92,6 +157,10 @@ fn safe(v: &Value, max: usize) -> String {
 
 fn one_line(v: &Value, max: usize) -> String {
     safe(v, max).replace(['\n', '\r', '\t'], " ")
+}
+
+fn num(v: &Value) -> String {
+    v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "?".into())
 }
 
 fn ago(t: &Value) -> String {
@@ -112,6 +181,69 @@ fn until(t: &Value) -> String {
     }
 }
 
+/// Asks the daemon everything the screens show, all at once.
+async fn fetch(paths: Paths) -> (Data, Option<String>) {
+    let ask = |ctl: Ctl| {
+        let paths = paths.clone();
+        async move {
+            match tokio::time::timeout(FETCH_TIMEOUT, ipc::call(&paths, &ctl)).await {
+                Ok(r) => r,
+                Err(_) => bail!("agentdove does not answer"),
+            }
+        }
+    };
+    let (status, req, pending, grants, shares, peers, tasks, invites) = tokio::join!(
+        ask(Ctl::Status),
+        ask(Ctl::Requests { all: false }),
+        ask(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: true }),
+        ask(Ctl::Grants),
+        ask(Ctl::MyShares),
+        ask(Ctl::Peers),
+        ask(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: false }),
+        ask(Ctl::Invites),
+    );
+    let mut err = None;
+    let mut take = |r: Result<Value>| match r {
+        Ok(v) => v,
+        Err(e) => {
+            err.get_or_insert_with(|| clean_text(&format!("{e:#}"), 200));
+            Value::Null
+        }
+    };
+    let arr = |v: Value| v.as_array().cloned().unwrap_or_default();
+    let d = Data {
+        status: take(status),
+        requests: arr(take(req)["incoming"].clone()),
+        pending_tasks: arr(take(pending)["tasks"].clone()),
+        grants: take(grants),
+        shares: arr(take(shares)),
+        peers: arr(take(peers)),
+        tasks: arr(take(tasks)["tasks"].clone())
+            .into_iter()
+            .filter(|t| !(t["direction"] == "received" && t["status"] == "pending"))
+            .collect(),
+        invites: arr(take(invites)),
+    };
+    (d, err)
+}
+
+struct App {
+    paths: Paths,
+    tab: Tab,
+    /// The selected item per tab: its key (it follows the item) and row.
+    selected: [(Option<String>, usize); 5],
+    data: Data,
+    message: String,
+    trouble: Option<String>,
+    confirm: Option<Confirm>,
+    last_refresh: Option<Instant>,
+    inflight: Option<oneshot::Receiver<(Data, Option<String>)>>,
+    /// Details pane: first shown line, and (total lines, lines visible) as
+    /// last drawn.
+    scroll: usize,
+    shown: Cell<(usize, usize)>,
+}
+
 pub async fn run(paths: Paths) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -123,11 +255,15 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut app = App {
         paths,
         tab: Tab::Review,
-        selected: [0; 5],
+        selected: Default::default(),
         data: Data::default(),
         message: String::new(),
+        trouble: None,
         confirm: None,
         last_refresh: None,
+        inflight: None,
+        scroll: 0,
+        shown: Cell::new((0, 0)),
     };
     let result = app.run(&mut terminal).await;
     ratatui::restore();
@@ -135,59 +271,58 @@ pub async fn run(paths: Paths) -> Result<()> {
 }
 
 impl App {
-    async fn call(&self, ctl: Ctl) -> Result<Value> {
-        match tokio::time::timeout(CALL_TIMEOUT, ipc::call(&self.paths, &ctl)).await {
-            Ok(r) => r,
-            Err(_) => bail!("agentdove did not answer in time"),
+    fn start_refresh(&mut self) {
+        if self.inflight.is_some() {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        let paths = self.paths.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(fetch(paths).await);
+        });
+        self.inflight = Some(rx);
+    }
+
+    fn take_refresh(&mut self) {
+        let Some(rx) = self.inflight.as_mut() else { return };
+        match rx.try_recv() {
+            Ok((data, err)) => {
+                self.inflight = None;
+                self.last_refresh = Some(Instant::now());
+                self.trouble = err;
+                // Keep the previous picture when the daemon did not answer.
+                if self.trouble.is_none() {
+                    self.data = data;
+                    self.reselect();
+                }
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Err(oneshot::error::TryRecvError::Closed) => self.inflight = None,
         }
     }
 
-    async fn refresh(&mut self) {
-        let mut d = Data::default();
-        let mut err = None;
-        let mut take = |r: Result<Value>| match r {
-            Ok(v) => v,
-            Err(e) => {
-                err.get_or_insert_with(|| format!("{e:#}"));
-                Value::Null
-            }
-        };
-        d.status = take(self.call(Ctl::Status).await);
-        let req = take(self.call(Ctl::Requests { all: false }).await);
-        d.requests = req["incoming"].as_array().cloned().unwrap_or_default();
-        let pending = take(self.call(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: true }).await);
-        d.pending_tasks = pending["tasks"].as_array().cloned().unwrap_or_default();
-        d.grants = take(self.call(Ctl::Grants).await);
-        d.shares = take(self.call(Ctl::MyShares).await).as_array().cloned().unwrap_or_default();
-        d.peers = take(self.call(Ctl::Peers).await).as_array().cloned().unwrap_or_default();
-        let tasks = take(self.call(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: false }).await);
-        d.tasks = tasks["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| !(t["direction"] == "received" && t["status"] == "pending"))
-            .cloned()
-            .collect();
-        d.invites = take(self.call(Ctl::Invites).await).as_array().cloned().unwrap_or_default();
-        self.data = d;
-        if let Some(e) = err {
-            self.message = clean_text(&e, 200);
-        }
-        self.last_refresh = Some(Instant::now());
+    /// After a refresh, find each tab's selected item again (rows move).
+    fn reselect(&mut self) {
         for t in TABS {
             let n = self.len(t);
-            let s = &mut self.selected[t.index()];
-            *s = (*s).min(n.saturating_sub(1));
+            let (key, row) = self.selected[t.index()].clone();
+            let found = key.as_ref().and_then(|k| (0..n).find(|&i| self.key_at(t, i).as_ref() == Some(k)));
+            let row = found.unwrap_or(row.min(n.saturating_sub(1)));
+            if found.is_none() && t == self.tab {
+                self.scroll = 0;
+            }
+            self.selected[t.index()] = (self.key_at(t, row), row);
         }
     }
 
     async fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
+            self.take_refresh();
             if self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
-                self.refresh().await;
+                self.start_refresh();
             }
             terminal.draw(|f| self.draw(f))?;
-            if !event::poll(Duration::from_millis(250))? {
+            if !event::poll(Duration::from_millis(200))? {
                 continue;
             }
             let Event::Key(key) = event::read()? else { continue };
@@ -205,17 +340,27 @@ impl App {
                 }
                 continue;
             }
+            self.message.clear();
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char(c @ '1'..='5') => self.tab = TABS[(c as u8 - b'1') as usize],
-                KeyCode::Tab | KeyCode::Right => self.tab = TABS[(self.tab.index() + 1) % TABS.len()],
-                KeyCode::BackTab | KeyCode::Left => self.tab = TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()],
+                KeyCode::Char(c @ '1'..='5') => self.switch(TABS[(c as u8 - b'1') as usize]),
+                KeyCode::Tab | KeyCode::Right => self.switch(TABS[(self.tab.index() + 1) % TABS.len()]),
+                KeyCode::BackTab | KeyCode::Left => self.switch(TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()]),
                 KeyCode::Down | KeyCode::Char('j') => self.step(1),
                 KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+                KeyCode::PageDown | KeyCode::Char(' ') => self.page(1),
+                KeyCode::PageUp => self.page(-1),
                 KeyCode::Char('g') => self.last_refresh = None,
                 KeyCode::Char(c) => self.key(c),
                 _ => {}
             }
+        }
+    }
+
+    fn switch(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.tab = tab;
+            self.scroll = 0;
         }
     }
 
@@ -229,16 +374,43 @@ impl App {
         }
     }
 
-    fn step(&mut self, d: i64) {
-        let n = self.len(self.tab) as i64;
-        let s = &mut self.selected[self.tab.index()];
-        if n > 0 {
-            *s = ((*s as i64 + d).rem_euclid(n)) as usize;
+    /// What identifies the item in row `i` of a tab.
+    fn key_at(&self, tab: Tab, i: usize) -> Option<String> {
+        let id = |v: Option<&Value>, f: &str| v.and_then(|v| v[f].as_str()).map(str::to_string);
+        match tab {
+            Tab::Review => {
+                let r = &self.data.requests;
+                if i < r.len() {
+                    id(r.get(i), "id").map(|k| format!("request:{k}"))
+                } else {
+                    id(self.data.pending_tasks.get(i - r.len()), "task_id").map(|k| format!("task:{k}"))
+                }
+            }
+            Tab::Access => id(self.grants_issued().get(i), "id"),
+            Tab::Peers => id(self.data.peers.get(i), "id"),
+            Tab::Tasks => id(self.data.tasks.get(i), "task_id"),
+            Tab::Invites => id(self.data.invites.get(i), "id"),
         }
     }
 
+    fn step(&mut self, d: i64) {
+        let n = self.len(self.tab) as i64;
+        if n == 0 {
+            return;
+        }
+        let row = ((self.sel() as i64 + d).rem_euclid(n)) as usize;
+        self.selected[self.tab.index()] = (self.key_at(self.tab, row), row);
+        self.scroll = 0;
+    }
+
+    fn page(&mut self, d: i64) {
+        let (total, visible) = self.shown.get();
+        let jump = visible.saturating_sub(1).max(1);
+        self.scroll = if d > 0 { (self.scroll + jump).min(total.saturating_sub(visible)) } else { self.scroll.saturating_sub(jump) };
+    }
+
     fn sel(&self) -> usize {
-        self.selected[self.tab.index()]
+        self.selected[self.tab.index()].1
     }
 
     fn grants_issued(&self) -> Vec<Value> {
@@ -264,11 +436,13 @@ impl App {
         self.data.pending_tasks.get(i - r.len()).map(|t| (false, t.clone()))
     }
 
-    fn ask(&mut self, lines: Vec<Line<'static>>, action: Action) {
+    fn ask(&mut self, lines: Vec<(String, Style)>, action: Action) {
         self.confirm = Some(Confirm { lines, action });
     }
 
     fn key(&mut self, c: char) {
+        let plain = Style::new();
+        let strong = Style::new().bold();
         match self.tab {
             Tab::Review => {
                 let Some((is_access, item)) = self.review_item() else { return };
@@ -281,35 +455,47 @@ impl App {
                     match c {
                         'r' => self.ask(
                             vec![
-                                Line::from(format!("Give {peer} READ access to your share '{share}'?")),
-                                Line::from(format!("  {path}")),
-                                Line::from("They can list, search and download its files (secret files stay hidden)."),
+                                (format!("Give {peer} READ access to your share '{share}'?"), strong),
+                                (format!("  {path}"), plain),
+                                ("They can list, search and download its files (secret files stay hidden).".into(), plain),
                             ],
                             Action::Approve { id, mode: Mode::Read },
                         ),
                         'w' if wants_write => self.ask(
                             vec![
-                                Line::from(format!("Give {peer} WRITE access to your share '{share}'?")).bold(),
-                                Line::from(format!("  {path}")),
-                                Line::from("They can read it, and add or change files in it (overwritten files are backed up)."),
+                                (format!("Give {peer} WRITE access to your share '{share}'?"), strong),
+                                (format!("  {path}"), plain),
+                                ("They can read it, and add or change files in it (overwritten files are backed up).".into(), plain),
                             ],
                             Action::Approve { id, mode: Mode::Write },
                         ),
-                        'd' => self.ask(vec![Line::from(format!("Deny {peer}'s request for '{share}'?"))], Action::Deny { id }),
+                        'd' => self.ask(vec![(format!("Deny {peer}'s request for '{share}'?"), plain)], Action::Deny { id }),
                         _ => {}
                     }
                 } else {
                     let title = one_line(&item["title"], 100);
                     match c {
-                        'a' => self.ask(
-                            vec![
-                                Line::from(format!("Accept {peer}'s task \"{title}\"?")),
-                                Line::from("Its text goes to your AI agents as a task (marked as written by them)."),
-                                Line::from("It gives them no access to this machine."),
-                            ],
-                            Action::Accept { id },
-                        ),
-                        'd' => self.ask(vec![Line::from(format!("Decline {peer}'s task \"{title}\"?"))], Action::Decline { id }),
+                        'a' => {
+                            let (total, visible) = self.shown.get();
+                            if self.scroll + visible < total {
+                                self.message = format!(
+                                    "Read the whole task first: {} more line(s) below (PgDn / space).",
+                                    total - self.scroll - visible
+                                );
+                                return;
+                            }
+                            let start = safe(&item["task"], 2000);
+                            let start = start.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(70).collect::<String>();
+                            self.ask(
+                                vec![
+                                    (format!("Accept {peer}'s task \"{title}\"?"), strong),
+                                    (format!("  sent {}; it starts: {start}", ago(&item["created_at"])), plain),
+                                    ("Its text goes to your AI agents as a task (marked as written by them). It gives them no access.".into(), plain),
+                                ],
+                                Action::Accept { id },
+                            )
+                        }
+                        'd' => self.ask(vec![(format!("Decline {peer}'s task \"{title}\"?"), plain)], Action::Decline { id }),
                         _ => {}
                     }
                 }
@@ -318,23 +504,23 @@ impl App {
                 let Some(g) = self.grants_issued().get(self.sel()).cloned() else { return };
                 let (peer, share, mode) = (one_line(&g["peer"], 64), one_line(&g["share"], 64), one_line(&g["mode"], 8));
                 let id = g["id"].as_str().unwrap_or("").to_string();
-                self.ask(vec![Line::from(format!("Revoke {peer}'s {mode} access to '{share}'? It ends at once."))], Action::Revoke { id });
+                self.ask(vec![(format!("Revoke {peer}'s {mode} access to '{share}'? It ends at once."), plain)], Action::Revoke { id });
             }
             Tab::Peers if c == 'x' => {
                 let Some(p) = self.data.peers.get(self.sel()).cloned() else { return };
                 let name = one_line(&p["name"], 64);
                 self.ask(
                     vec![
-                        Line::from(format!("Remove {name}?")).bold(),
-                        Line::from("All their access ends, they can no longer reach this machine, and they leave your rooms."),
+                        (format!("Remove {name}?"), strong),
+                        ("All their access ends, they can no longer reach this machine, and they leave your rooms.".into(), plain),
                     ],
                     Action::RemovePeer { peer: name },
                 );
             }
             Tab::Invites if c == 'x' => {
                 let Some(i) = self.data.invites.get(self.sel()).cloned() else { return };
-                let id = i["id"].as_str().unwrap_or("").to_string();
-                self.ask(vec![Line::from(format!("Cancel invite {id}? Its code stops working."))], Action::RemoveInvite { id });
+                let id = one_line(&i["id"], 16);
+                self.ask(vec![(format!("Cancel invite {id}? Its code stops working."), plain)], Action::RemoveInvite { id });
             }
             _ => {}
         }
@@ -353,10 +539,11 @@ impl App {
             Action::RemovePeer { peer } => (Ctl::PeerRemove { peer }, "Removed.".into()),
             Action::RemoveInvite { id } => (Ctl::InviteRemove { id }, "Invite cancelled.".into()),
         };
-        self.message = match self.call(ctl).await {
-            Ok(_) => done,
+        self.message = match tokio::time::timeout(ACT_TIMEOUT, ipc::call(&self.paths, &ctl)).await {
+            Ok(Ok(_)) => done,
+            Ok(Err(e)) => clean_text(&format!("{e:#}"), 200),
             // It may have gone through anyway: show what is true now.
-            Err(e) => format!("{}  (the list below shows what is true now)", clean_text(&format!("{e:#}"), 200)),
+            Err(_) => "agentdove did not answer in time; the lists show what is true now.".into(),
         };
         self.last_refresh = None;
     }
@@ -367,13 +554,17 @@ impl App {
         let [head, tabs, body, foot] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(5), Constraint::Length(2)]).areas(f.area());
         let s = &self.data.status;
-        let online = if s["online"] == true { "online".green() } else { "offline".red() };
+        let online = match (&self.trouble, s["online"] == true) {
+            (Some(_), _) => "no answer from agentdove".red(),
+            (None, true) => "online".green(),
+            (None, false) => "offline".red(),
+        };
         f.render_widget(
             Line::from(vec![
                 " agentdove ".bold().reversed(),
                 Span::raw(format!(" {} · ", one_line(&s["name"], 64))),
                 online,
-                Span::raw(format!(" · {} peer(s) · {} share(s) · v{}", s["peers"], s["shares"], one_line(&s["version"], 20))),
+                Span::raw(format!(" · {} peer(s) · {} share(s) · v{}", num(&s["peers"]), num(&s["shares"]), one_line(&s["version"], 20))),
             ]),
             head,
         );
@@ -389,42 +580,52 @@ impl App {
             Tabs::new(titles).select(self.tab.index()).highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
             tabs,
         );
-        match self.tab {
-            Tab::Review => self.draw_review(f, body),
-            Tab::Access => self.draw_access(f, body),
-            Tab::Peers => self.draw_peers(f, body),
-            Tab::Tasks => self.draw_tasks(f, body),
-            Tab::Invites => self.draw_invites(f, body),
-        }
+        let [left, right] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body);
+        let (items, title, empty, detail) = match self.tab {
+            Tab::Review => self.review(),
+            Tab::Access => self.access(),
+            Tab::Peers => self.peers(),
+            Tab::Tasks => self.tasks(),
+            Tab::Invites => self.invites(),
+        };
+        self.list(f, left, title, items, &empty);
+        self.detail(f, right, detail);
         let keys = match self.tab {
             Tab::Review => match self.review_item() {
-                Some((true, r)) if r["mode"] == "write" => "r allow read · w allow write · d deny",
-                Some((true, _)) => "r allow read · d deny",
-                Some((false, _)) => "a accept · d decline",
+                Some((true, r)) if r["mode"] == "write" => "r allow read · w allow write · d deny · ",
+                Some((true, _)) => "r allow read · d deny · ",
+                Some((false, _)) => "a accept · d decline · PgDn/space read on · ",
                 None => "",
             },
-            Tab::Access => "x revoke",
-            Tab::Peers => "x remove peer",
-            Tab::Invites => "x cancel invite",
-            Tab::Tasks => "",
+            Tab::Access => "x revoke · ",
+            Tab::Peers => "x remove peer · ",
+            Tab::Invites => "x cancel invite · ",
+            Tab::Tasks => "PgDn/space read on · ",
+        };
+        let message = match (&self.message, &self.trouble) {
+            (m, _) if !m.is_empty() => m.clone(),
+            (_, Some(t)) => t.clone(),
+            _ => String::new(),
         };
         f.render_widget(
             Paragraph::new(vec![
-                Line::from(self.message.clone()).yellow(),
-                Line::from(format!("{keys}{}↑↓ select · 1-5/Tab switch · g refresh · q quit", if keys.is_empty() { "" } else { " · " })).dim(),
+                Line::from(message).yellow(),
+                Line::from(format!("{keys}↑↓ select · 1-5/Tab switch · g refresh · q quit")).dim(),
             ]),
             foot,
         );
         if let Some(c) = &self.confirm {
-            let w = 76.min(f.area().width.saturating_sub(4));
-            let h = (c.lines.len() as u16 + 4).min(f.area().height);
-            let area = Rect::new((f.area().width.saturating_sub(w)) / 2, (f.area().height.saturating_sub(h)) / 2, w, h);
-            let mut lines = c.lines.clone();
-            lines.push(Line::from(""));
-            lines.push(Line::from("y yes · any other key: no").bold());
+            let w = 80.min(f.area().width.saturating_sub(2)).max(10);
+            let inner = w.saturating_sub(2) as usize;
+            let doc = Doc(c.lines.clone());
+            let lines = doc.wrapped(inner);
+            let h = (lines.len() as u16 + 2).min(f.area().height);
+            let area = Rect::new(f.area().width.saturating_sub(w) / 2, f.area().height.saturating_sub(h) / 2, w.min(f.area().width), h);
             f.render_widget(Clear, area);
             f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" Confirm ")),
+                Paragraph::new(lines).block(
+                    Block::default().borders(Borders::ALL).title(" Confirm ").title_bottom(Line::from(" y yes · any other key: no ").bold()),
+                ),
                 area,
             );
         }
@@ -433,7 +634,12 @@ impl App {
     fn list(&self, f: &mut Frame, area: Rect, title: &str, items: Vec<String>, empty: &str) {
         let block = Block::default().borders(Borders::ALL).title(format!(" {title} "));
         if items.is_empty() {
-            f.render_widget(Paragraph::new(empty.to_string()).wrap(Wrap { trim: false }).block(block), area);
+            let inner = area.width.saturating_sub(2) as usize;
+            let mut doc = Doc::default();
+            for l in empty.lines() {
+                doc.add(l, Style::new());
+            }
+            f.render_widget(Paragraph::new(doc.wrapped(inner)).block(block), area);
             return;
         }
         let mut state = ListState::default().with_selected(Some(self.sel()));
@@ -443,16 +649,26 @@ impl App {
         f.render_stateful_widget(list, area, &mut state);
     }
 
-    fn split(area: Rect) -> [Rect; 2] {
-        Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(area)
+    /// The details pane, scrollable; says how much more there is.
+    fn detail(&self, f: &mut Frame, area: Rect, doc: Doc) {
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let visible = area.height.saturating_sub(2) as usize;
+        let lines = doc.wrapped(inner_w);
+        let total = lines.len();
+        let scroll = self.scroll.min(total.saturating_sub(visible));
+        self.shown.set((total, visible));
+        let more = total.saturating_sub(scroll + visible);
+        let mut block = Block::default().borders(Borders::ALL).title(" Details ");
+        if more > 0 {
+            block = block.title_bottom(Line::from(format!(" ↓ {more} more line(s): PgDn / space ")).bold().yellow());
+        } else if scroll > 0 {
+            block = block.title_bottom(Line::from(" end (PgUp to go back) ").dim());
+        }
+        let shown: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
+        f.render_widget(Paragraph::new(shown).block(block), area);
     }
 
-    fn detail(f: &mut Frame, area: Rect, text: Text<'static>) {
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" Details ")), area);
-    }
-
-    fn draw_review(&self, f: &mut Frame, area: Rect) {
-        let [left, right] = Self::split(area);
+    fn review(&self) -> (Vec<String>, &'static str, String, Doc) {
         let mut items: Vec<String> = self
             .data
             .requests
@@ -466,102 +682,88 @@ impl App {
                 .map(|t| format!("task from {}: {}", one_line(&t["peer"], 32), one_line(&t["title"], 60))),
         );
         let cli = setup::cli();
-        self.list(
-            f,
-            left,
-            "Needs your decision",
-            items,
-            &format!("Nothing waits for you.\n\nPeers ask for access with `{cli} request`, and for tasks with `{cli} task send`; their requests show up here."),
-        );
-        let Some((is_access, item)) = self.review_item() else { return };
-        let peer = one_line(&item["peer"], 64);
-        let mut t: Vec<Line<'static>> = Vec::new();
-        if is_access {
-            let share = one_line(&item["share"], 64);
-            t.push(Line::from(format!("{peer} asks for {} access", one_line(&item["mode"], 8).to_uppercase())).bold());
-            t.push(Line::from(format!("to your share '{share}'  {}", self.share_path(&share))));
-            t.push(Line::from(format!("asked {}", ago(&item["created_at"]))).dim());
-            t.push(Line::from(""));
-            t.push(Line::from("Their reason (written by them, may be misleading):").dim());
-            for l in safe(&item["reason"], 2000).lines() {
-                t.push(Line::from(format!("  {l}")));
+        let empty = format!("Nothing waits for you.\n\nPeers ask for access with `{cli} request`, and for tasks with `{cli} task send`; their requests show up here.");
+        let mut d = Doc::default();
+        let dim = Style::new().dim();
+        if let Some((is_access, item)) = self.review_item() {
+            let peer = one_line(&item["peer"], 64);
+            if is_access {
+                let share = one_line(&item["share"], 64);
+                d.add(format!("{peer} asks for {} access", one_line(&item["mode"], 8).to_uppercase()), Style::new().bold());
+                d.add(format!("to your share '{share}'  {}", self.share_path(&share)), Style::new());
+                d.add(format!("asked {}", ago(&item["created_at"])), dim);
+                d.blank();
+                d.add("Their reason (written by them, may be misleading):", dim);
+                d.text(&safe(&item["reason"], 4000));
+            } else {
+                d.add(format!("{peer} asks your AI agents to do a task"), Style::new().bold());
+                d.add(format!("sent {}", ago(&item["created_at"])), dim);
+                d.blank();
+                d.add("Written by them, may be misleading:", dim);
+                d.add(format!("  {}", one_line(&item["title"], 100)), Style::new().bold());
+                d.text(&safe(&item["task"], 70_000));
+                d.blank();
+                d.add("If you accept, your agents get this whole text as a task. It gives them no access.", dim);
             }
-        } else {
-            t.push(Line::from(format!("{peer} asks your AI agents to do a task")).bold());
-            t.push(Line::from(format!("sent {}", ago(&item["created_at"]))).dim());
-            t.push(Line::from(""));
-            t.push(Line::from("Written by them, may be misleading:").dim());
-            t.push(Line::from(format!("  {}", one_line(&item["title"], 100))).bold());
-            for l in safe(&item["task"], 8000).lines() {
-                t.push(Line::from(format!("  {l}")));
-            }
-            t.push(Line::from(""));
-            t.push(Line::from("If you accept, your agents get this text as a task. It gives them no access.").dim());
         }
-        Self::detail(f, right, Text::from(t));
+        (items, "Needs your decision", empty, d)
     }
 
-    fn draw_access(&self, f: &mut Frame, area: Rect) {
-        let [left, right] = Self::split(area);
+    fn access(&self) -> (Vec<String>, &'static str, String, Doc) {
         let issued = self.grants_issued();
         let items = issued
             .iter()
             .map(|g| format!("{} can {} '{}'{}", one_line(&g["peer"], 32), one_line(&g["mode"], 8), one_line(&g["share"], 32), until(&g["expires_at"])))
             .collect();
-        self.list(f, left, "Who can access your shares", items, "Nobody has access to your shares.");
-        let mut t: Vec<Line<'static>> = Vec::new();
+        let mut d = Doc::default();
+        let dim = Style::new().dim();
         if let Some(g) = issued.get(self.sel()) {
             let share = one_line(&g["share"], 64);
-            t.push(Line::from(format!("'{share}'  {}", self.share_path(&share))).bold());
-            t.push(Line::from(format!("{} can {}{}", one_line(&g["peer"], 64), one_line(&g["mode"], 8), until(&g["expires_at"]))));
-            t.push(Line::from(""));
+            d.add(format!("'{share}'  {}", self.share_path(&share)), Style::new().bold());
+            d.add(format!("{} can {}{}", one_line(&g["peer"], 64), one_line(&g["mode"], 8), until(&g["expires_at"])), Style::new());
+            d.blank();
         }
-        t.push(Line::from("Your shares:").dim());
+        d.add("Your shares:", dim);
         for s in &self.data.shares {
-            t.push(Line::from(format!("  {}  {}", one_line(&s["name"], 64), safe(&s["path"], 300))));
+            d.add(format!("  {}  {}", one_line(&s["name"], 64), safe(&s["path"], 300)), Style::new());
         }
         let held = self.data.grants["held"].as_array().cloned().unwrap_or_default();
         if !held.is_empty() {
-            t.push(Line::from(""));
-            t.push(Line::from("What you can access:").dim());
+            d.blank();
+            d.add("What you can access:", dim);
             for h in held {
-                t.push(Line::from(format!(
-                    "  {}'s '{}': {}{}",
-                    one_line(&h["peer"], 64),
-                    one_line(&h["share"], 64),
-                    one_line(&h["mode"], 8),
-                    until(&h["expires_at"])
-                )));
+                d.add(
+                    format!("  {}'s '{}': {}{}", one_line(&h["peer"], 64), one_line(&h["share"], 64), one_line(&h["mode"], 8), until(&h["expires_at"])),
+                    Style::new(),
+                );
             }
         }
-        Self::detail(f, right, Text::from(t));
+        (items, "Who can access your shares", "Nobody has access to your shares.".into(), d)
     }
 
-    fn draw_peers(&self, f: &mut Frame, area: Rect) {
-        let [left, right] = Self::split(area);
+    fn peers(&self) -> (Vec<String>, &'static str, String, Doc) {
         let items = self.data.peers.iter().map(|p| format!("{}  (seen {})", one_line(&p["name"], 32), ago(&p["last_seen"]))).collect();
         let cli = setup::cli();
-        self.list(f, left, "Peers", items, &format!("No peers yet. Pair with `{cli} pair` (or `{cli} invite` / `{cli} join`)."));
-        let Some(p) = self.data.peers.get(self.sel()) else { return };
-        let mut t = vec![
-            Line::from(one_line(&p["name"], 64)).bold(),
-            Line::from(format!("key {}", one_line(&p["id"], 64))).dim(),
-            Line::from(format!("last seen {}", ago(&p["last_seen"]))),
-            Line::from(""),
-            Line::from("They can access:").dim(),
-        ];
-        for g in p["they_can_access"].as_array().into_iter().flatten() {
-            t.push(Line::from(format!("  '{}': {}{}", one_line(&g["share"], 64), one_line(&g["mode"], 8), until(&g["expires_at"]))));
+        let mut d = Doc::default();
+        let dim = Style::new().dim();
+        if let Some(p) = self.data.peers.get(self.sel()) {
+            d.add(one_line(&p["name"], 64), Style::new().bold());
+            d.add(format!("key {}", one_line(&p["id"], 64)), dim);
+            d.add(format!("last seen {}", ago(&p["last_seen"])), Style::new());
+            d.blank();
+            d.add("They can access:", dim);
+            for g in p["they_can_access"].as_array().into_iter().flatten() {
+                d.add(format!("  '{}': {}{}", one_line(&g["share"], 64), one_line(&g["mode"], 8), until(&g["expires_at"])), Style::new());
+            }
+            d.add("You can access:", dim);
+            for g in p["you_can_access"].as_array().into_iter().flatten() {
+                d.add(format!("  '{}': {}{}", one_line(&g["share"], 64), one_line(&g["mode"], 8), until(&g["expires_at"])), Style::new());
+            }
         }
-        t.push(Line::from("You can access:").dim());
-        for g in p["you_can_access"].as_array().into_iter().flatten() {
-            t.push(Line::from(format!("  '{}': {}{}", one_line(&g["share"], 64), one_line(&g["mode"], 8), until(&g["expires_at"]))));
-        }
-        Self::detail(f, right, Text::from(t));
+        (items, "Peers", format!("No peers yet. Pair with `{cli} pair` (or `{cli} invite` / `{cli} join`)."), d)
     }
 
-    fn draw_tasks(&self, f: &mut Frame, area: Rect) {
-        let [left, right] = Self::split(area);
+    fn tasks(&self) -> (Vec<String>, &'static str, String, Doc) {
         let items = self
             .data
             .tasks
@@ -571,28 +773,23 @@ impl App {
                 format!("{dir} {}: {} — {}", one_line(&t["peer"], 24), one_line(&t["title"], 48), one_line(&t["status"], 20))
             })
             .collect();
-        self.list(f, left, "Open tasks", items, "No open tasks.");
-        let Some(task) = self.data.tasks.get(self.sel()) else { return };
-        let mut t = vec![
-            Line::from(one_line(&task["title"], 100)).bold(),
-            Line::from(format!("{} · {}", one_line(&task["status"], 20), ago(&task["updated_at"]))).dim(),
-            Line::from(""),
-        ];
-        for l in safe(&task["task"], 8000).lines() {
-            t.push(Line::from(format!("  {l}")));
-        }
-        if task["result"].is_string() {
-            t.push(Line::from(""));
-            t.push(Line::from("Result:").dim());
-            for l in safe(&task["result"], 8000).lines() {
-                t.push(Line::from(format!("  {l}")));
+        let mut d = Doc::default();
+        let dim = Style::new().dim();
+        if let Some(task) = self.data.tasks.get(self.sel()) {
+            d.add(one_line(&task["title"], 100), Style::new().bold());
+            d.add(format!("{} · {}", one_line(&task["status"], 20), ago(&task["updated_at"])), dim);
+            d.blank();
+            d.text(&safe(&task["task"], 70_000));
+            if task["result"].is_string() {
+                d.blank();
+                d.add("Result:", dim);
+                d.text(&safe(&task["result"], 70_000));
             }
         }
-        Self::detail(f, right, Text::from(t));
+        (items, "Open tasks", "No open tasks.".into(), d)
     }
 
-    fn draw_invites(&self, f: &mut Frame, area: Rect) {
-        let [left, right] = Self::split(area);
+    fn invites(&self) -> (Vec<String>, &'static str, String, Doc) {
         let items = self
             .data
             .invites
@@ -606,12 +803,14 @@ impl App {
             })
             .collect();
         let cli = setup::cli();
-        self.list(f, left, "Invites not used yet", items, &format!("No open invites. Create one with `{cli} invite` or `{cli} share <folder>`."));
-        let Some(i) = self.data.invites.get(self.sel()) else { return };
-        let t = vec![
-            Line::from(format!("invite {}", one_line(&i["id"], 12))).bold(),
-            Line::from(format!("{} use(s) left, expires {}", i["uses_left"], agentdove::store::day(i["expires_at"].as_i64().unwrap_or(0)))),
-        ];
-        Self::detail(f, right, Text::from(t));
+        let mut d = Doc::default();
+        if let Some(i) = self.data.invites.get(self.sel()) {
+            d.add(format!("invite {}", one_line(&i["id"], 12)), Style::new().bold());
+            d.add(
+                format!("{} use(s) left, expires {}", num(&i["uses_left"]), agentdove::store::day(i["expires_at"].as_i64().unwrap_or(0))),
+                Style::new(),
+            );
+        }
+        (items, "Invites not used yet", format!("No open invites. Create one with `{cli} invite` or `{cli} share <folder>`."), d)
     }
 }

@@ -4,15 +4,19 @@ what changed through the CLI. Used by tests/live.sh.
 
   tui_check.py <agentdove> <home> <peer> <share>
 
-<home> must have one pending WRITE access request from <peer> for <share>, and
-one pending task request from <peer> whose text contains terminal escapes.
+<home> must have, from <peer>: a pending WRITE access request for <share>, and
+three pending task requests, oldest first: one whose text contains terminal
+escapes, one 80 lines long (ending in "LAST"), and one starting "BBB". It
+should also hold a grant from <peer> that expires after the year 9999.
 Prints PASS/FAIL lines; exits non-zero if any check fails.
 """
-import json, os, pty, re, select, struct, subprocess, sys, time, fcntl, termios
+import json, os, pty, re, select, signal, struct, subprocess, sys, threading, time, fcntl, termios
 
 BIN, HOME, PEER, SHARE = sys.argv[1:5]
-AGENT_VARS = ("COPILOT_CLI", "COPILOT_AGENT_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
-              "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI", "COPILOT_HOME")
+# Must match AGENT_ENV_VARS in src/main.rs: the dashboard refuses to run in agent shells.
+AGENT_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID",
+              "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_MANAGED_BY_NPM", "COPILOT_CLI",
+              "COPILOT_AGENT_SESSION_ID", "CURSOR_AGENT", "GEMINI_CLI", "COPILOT_HOME")
 ENV = {k: v for k, v in os.environ.items() if k not in AGENT_VARS}
 ENV.update(AGENTDOVE_HOME=HOME, TERM="xterm-256color")
 FAILS = 0
@@ -20,7 +24,7 @@ FAILS = 0
 
 def check(name, ok, detail=""):
     global FAILS
-    print(("PASS  " if ok else "FAIL  ") + name + ("" if ok else f": {detail!r}"[:600]))
+    print(("PASS  " if ok else "FAIL  ") + name + ("" if ok else f": {detail!r}"[:700]))
     FAILS += 0 if ok else 1
 
 
@@ -29,10 +33,18 @@ def cli(*args):
     return json.loads(out.stdout or "null")
 
 
+def task_id(prefix):
+    return next(t["task_id"] for t in cli("tasks", "--all")["tasks"] if t["task"].startswith(prefix))
+
+
+def task_status(prefix):
+    return next(t["status"] for t in cli("tasks", "--all")["tasks"] if t["task"].startswith(prefix))
+
+
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(BIN, [BIN, "ui"], ENV)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 150, 0, 0))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
 raw = b""
 
 
@@ -71,37 +83,75 @@ def wait_for(pattern, secs=15):
     return False
 
 
-check("the dashboard opens with what needs a decision", wait_for(r"Needs you \(2\)"), text_since(0)[-800:])
-first = text_since(0)
-check("an access request shows who, what and their reason", "asks for WRITE access" in first and "Their reason" in first, first[-1500:])
-out = press("w")
-check("allowing write asks for confirmation, saying what it does", f"Give {PEER} WRITE access" in out and "add or change files" in out, out)
-out = press("n")
-check("anything but y cancels", "Cancelled" in out, out)
-req = cli("requests")
-check("...and nothing changed", any(r["status"] == "pending" for r in req["incoming"]), req)
-press("w")
-press("y", 3)
-grants = cli("grants")["issued"]
-check("y allows it: the peer has write access", any(g["peer"] == PEER and g["share"] == SHARE and g["mode"] == "write" for g in grants), grants)
-pump(4)
-out = press("a")
-check("a task request asks before its text goes to the agents", "Accept" in out and "goes to your AI agents" in out, out)
-press("y", 3)
-tasks = cli("tasks", "--all")["tasks"]
-check("y accepts the task", any(t["direction"] == "received" and t["status"] == "accepted" for t in tasks), tasks)
-check("escape sequences in peer text never reach the terminal",
-      b"\x1b]0;PWNED" not in raw and b"\x1b[2J\x1b[HFAKE" not in raw, raw[-300:])
-before = cli("grants")["issued"]
-press("2")
-out = press("x")
-check("revoking asks first", "Revoke" in out and "ends at once" in out, out)
-press("y", 3)
-after = cli("grants")["issued"]
-check("y revokes the selected grant", before and before[0]["id"] not in [g["id"] for g in after] and len(after) == len(before) - 1, (before, after))
-mark = len(raw)
-os.write(fd, b"q")
-pump(2)
-_, status = os.waitpid(pid, 0)
-check("q quits cleanly and restores the terminal", os.WEXITSTATUS(status) == 0 and b"\x1b[?1049l" in raw[mark:], (status, raw[mark:][-200:]))
+try:
+    # Only changed cells are redrawn: the count arrives after the first frame.
+    check("the dashboard opens with what needs a decision", wait_for(r"Needs you") and wait_for(r"\(4\) │ 2 Access"), text_since(0)[-800:])
+    first = text_since(0)
+    check("an access request shows who, what and their reason", "asks for WRITE access" in first and "Their reason" in first, first[-1500:])
+    out = press("w")
+    check("allowing write asks first, saying what it does, with the answer keys",
+          f"Give {PEER} WRITE access" in out and "add or change files" in out and "y yes" in out, out)
+    out = press("n")
+    check("anything but y cancels", "Cancelled" in out, out)
+    check("...and nothing changed", any(r["status"] == "pending" for r in cli("requests")["incoming"]), cli("requests"))
+    press("w")
+    press("y", 3)
+    grants = cli("grants")["issued"]
+    check("y allows it: the peer has write access", any(g["peer"] == PEER and g["share"] == SHARE and g["mode"] == "write" for g in grants), grants)
+    pump(4)
+    check("escape sequences in peer text never reach the terminal",
+          b"\x1b]0;PWNED" not in raw and b"\x1b[2J\x1b[HFAKE" not in raw, raw[-300:])
+    press("j")
+    out = press("a")
+    check("a long task cannot be accepted before all of it was on screen", "Read the whole task first" in out, out)
+    for _ in range(8):
+        press(" ", 0.5)
+    out = press("a")
+    check("...after reading to the end it can", "Accept" in out and "LAST" in text_since(0), out)
+    press("n")
+    press("j")
+    # The list changes underneath (a request above is decided elsewhere):
+    # the selection stays on the same task.
+    threading.Thread(target=lambda: subprocess.run([BIN, "task", "decline", task_id("check it")], env=ENV, capture_output=True)).start()
+    pump(6)
+    out = press("a")
+    check("the selection follows the task when the list changes", "it starts: BBB" in out, out)
+    press("y", 3)
+    check("y accepts exactly that task", task_status("BBB") == "accepted" and task_status("line 1") == "pending",
+          (task_status("BBB"), task_status("line 1")))
+    before = cli("grants")["issued"]
+    out = press("2")
+    check("a peer's far-future expiry is shown, not a crash", "9999-12-31" in out, out[-600:])
+    out = press("x")
+    check("revoking asks first", "Revoke" in out and "ends at once" in out, out)
+    press("y", 3)
+    after = cli("grants")["issued"]
+    check("y revokes the selected grant", before and before[0]["id"] not in [g["id"] for g in after] and len(after) == len(before) - 1, (before, after))
+    # A daemon that does not answer must not freeze the keys.
+    dpid = int(open(os.path.join(HOME, "daemon.lock")).read().strip())
+    os.kill(dpid, signal.SIGSTOP)
+    try:
+        pump(4)
+        mark = len(raw)
+        t0 = time.time()
+        os.write(fd, b"q")
+        status = None
+        while time.time() - t0 < 10:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
+            pump(0.3)
+        else:
+            status = None
+    finally:
+        os.kill(dpid, signal.SIGCONT)
+    pump(0.5)
+    check("q quits at once (even with the daemon stuck) and restores the terminal",
+          status is not None and os.WEXITSTATUS(status) == 0 and b"\x1b[?1049l" in raw[mark:], (status, raw[mark:][-200:]))
+finally:
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
+        pass
 sys.exit(1 if FAILS else 0)

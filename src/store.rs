@@ -12,10 +12,22 @@ pub const SCHEMA_VERSION: i64 = 3;
 /// after they arrived.
 pub const KEEP_READ_SECS: i64 = 30 * 86400;
 
+/// A timestamp as RFC 3339 (UTC, seconds). Any i64 works: times from peers
+/// are clamped to 1970..=9999 (humantime cannot format later years).
+pub fn rfc3339(ts: i64) -> String {
+    let ts = ts.clamp(0, 253_402_300_799) as u64;
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts);
+    let mut out = String::new();
+    use std::fmt::Write;
+    if write!(out, "{}", humantime::format_rfc3339_seconds(t)).is_err() {
+        return ts.to_string();
+    }
+    out
+}
+
 /// A timestamp as a UTC date (YYYY-MM-DD).
 pub fn day(ts: i64) -> String {
-    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts.max(0) as u64);
-    humantime::format_rfc3339_seconds(t).to_string()[..10].to_string()
+    rfc3339(ts).chars().take(10).collect()
 }
 
 pub fn now() -> i64 {
