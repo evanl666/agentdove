@@ -134,6 +134,7 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 | `handoff`, `open_handoff` | hand your work to a peer's agent (summary + where the code is + changes only you have); open one you received | yes |
 | `send_file`, `save_file` | push a document to a peer's inbox (queued if they're offline); save one you received | yes |
 | `rooms`, `room_send`, `room_history` | group conversations your user set up: list them, post, catch up | `room_send` only |
+| `task_request`, `tasks`, `task_finish`, `task_cancel` | ask a peer's agent to do a task and get the result back (their user accepts it first); report a task your user accepted | all but `tasks` |
 | `request_access` | ask an owner for read/write access | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
@@ -197,6 +198,13 @@ Claude tells you what arrived and asks before acting on it or answering.
   who are offline. `room add` / `room rm` / `room close` manage it, `room leave`
   leaves one someone else runs. Only people (not agents) create rooms and add
   members. Everyone in a room needs agentdove 0.5 or later.
+* **Delegate a task** — your agent (or you: `agentdove task send bob "…"`) asks
+  bob's agent to do something and send back the result. Bob sees the request
+  first (a notification, a dialog on macOS, `agentdove tasks`) and accepts or
+  declines it; only an accepted task reaches his agent, which reports back with
+  `task_finish`. Updates arrive in your inbox (`wait_for_message(task=…)`), also
+  when one of you was offline; `task cancel` withdraws a task or asks to stop
+  it. Both machines need agentdove 0.7 or later.
 * **Shared knowledge base** — share a notes/docs folder; peers' agents
   `search_files` and `read_file` it on demand, or `fetch_file(sync=true)` to keep a
   local copy current (files edited locally are kept, never overwritten). Anything a
@@ -310,7 +318,8 @@ agentdove send <peer> <text> [--reply-to ID] | send-file <peer> <file> [--note �
 agentdove handoff <peer> -m "…" | -F summary.md [--title T] [--no-changes] [-o file.md]
 agentdove room [ls] | room create <name> <peer>… | room add|rm <name> <peer>… | room close|leave <name>
 agentdove room send <name> <text> [--reply-to ID] | room history <name> [-n 30]
-agentdove inbox [--all] [--wait [SECS]] [--from PEER] | history <peer> [-n 30]
+agentdove task send <peer> "…" [--title T] | tasks [--all] | task show|accept|decline|done|fail|cancel <id> [-m …]
+agentdove inbox [--all] [--wait [SECS]] [--from PEER] [--room R] [--task ID] | history <peer> [-n 30]
 agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
@@ -361,10 +370,19 @@ next start; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
 **Human in the loop.** Access-expanding commands (`share`, `invite`, `join`, `pair`,
-`approve`, `grant`) refuse to run inside a detected AI-agent shell (Claude Code,
+`approve`, `grant`) and accepting task requests (`task accept`/`decline`) refuse to run inside a detected AI-agent shell (Claude Code,
 Codex, Copilot CLI, Cursor, Gemini CLI) and are not available as MCP tools. This is
 a guard rail against a manipulated agent, not a sandbox: an agent with unrestricted
 shell access runs with your privileges — keep your agent's command approvals on.
+
+**Task requests.** A peer's task request is shown only to you (a notification, the
+macOS dialog, `agentdove tasks`), never to your agents, until you accept it; agents
+cannot list, read or accept pending requests (the guard rail above applies).
+Accepting gives the peer no access: your agent gets the text as a task, marked as
+written by the peer, and reports back what it chooses to. Peers can have at most 20
+open requests with you and send 50 a day; undecided requests expire after 7 days.
+A task's status only moves forward, so a replayed or delayed update cannot undo an
+outcome.
 
 **Protecting the downloader.** A malicious owner cannot plant files: remote names are
 validated (same secret/auto-run rules as above, plus git repository internals), all

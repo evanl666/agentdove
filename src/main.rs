@@ -211,6 +211,21 @@ enum Cmd {
         #[arg(long)]
         reply_to: Option<String>,
     },
+    /// Ask a peer to have their agent do something, and get the result back.
+    /// Their user accepts the request first; only then does their agent see it.
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// List tasks: requests to you (accept or decline them), and tasks you sent.
+    Tasks {
+        /// Also finished ones.
+        #[arg(long)]
+        all: bool,
+        /// Only tasks with this peer.
+        #[arg(long)]
+        peer: Option<String>,
+    },
     /// Group conversations: rooms you run relay messages to all members, so
     /// members only need to be paired with you.
     Room {
@@ -275,6 +290,9 @@ enum Cmd {
         /// Only messages in this room (others stay unread).
         #[arg(long)]
         room: Option<String>,
+        /// Only updates about this task (others stay unread).
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Show the conversation with a peer (both directions).
     History {
@@ -424,6 +442,45 @@ enum ShareCmd {
 }
 
 #[derive(Subcommand)]
+enum TaskCmd {
+    /// Ask a peer's agent to do a task (their user accepts it first).
+    Send {
+        peer: String,
+        /// What to do, the context they need, and what to send back.
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+        /// Short title (default: the start of the text).
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Show one task in full.
+    Show { id: String },
+    /// Accept a request: your agent gets the task (you decide, not your agent).
+    Accept { id: String },
+    /// Decline a request.
+    Decline {
+        id: String,
+        /// Why (sent to them).
+        #[arg(short = 'm', long = "message", allow_hyphen_values = true)]
+        message: Option<String>,
+    },
+    /// Report a task you accepted as done, with the result.
+    Done {
+        id: String,
+        #[arg(short = 'm', long = "message", allow_hyphen_values = true)]
+        message: String,
+    },
+    /// Report a task you accepted as failed.
+    Fail {
+        id: String,
+        #[arg(short = 'm', long = "message", allow_hyphen_values = true)]
+        message: String,
+    },
+    /// Withdraw a task you sent, or ask them to stop it.
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
 enum RoomCmd {
     /// List your rooms and their members.
     Ls,
@@ -495,7 +552,7 @@ const AGENT_ENV_VARS: &[&str] = &[
 fn require_human(action: &str) -> Result<()> {
     if let Some(v) = AGENT_ENV_VARS.iter().find(|v| std::env::var_os(v).is_some()) {
         bail!(
-            "`{cli} {action}` decides who can access this machine or its messages, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it.",
+            "`{cli} {action}` decides who can access this machine, its messages or its agent, so it must be run by a human in their own terminal, not by an AI agent (detected {v}). If you are an agent: ask your user to run it.",
             cli = setup::cli()
         );
     }
@@ -624,7 +681,7 @@ async fn hook(paths: &Paths) {
     // Hooks can run at the same time (a plugin's and a user-level one, or
     // several sessions).
     let _lock = mcp::hook_lock(paths);
-    let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None, room: None };
+    let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None, room: None, task: None };
     let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &peek)).await else { return };
     let Some((text, fits)) = mcp::hook_context(&v) else { return };
     if fits {
@@ -635,7 +692,7 @@ async fn hook(paths: &Paths) {
         match tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &Ctl::MarkRead { ids })).await {
             // A daemon from before MarkRead: the same (oldest) items.
             Ok(Err(e)) if format!("{e:#}").contains("unknown variant") => {
-                let take = Ctl::Inbox { include_read: false, limit: n, mark_read: true, from: None, room: None };
+                let take = Ctl::Inbox { include_read: false, limit: n, mark_read: true, from: None, room: None, task: None };
                 let _ = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &take)).await;
             }
             // Otherwise never mark anything else: the daemon may still finish
@@ -1050,6 +1107,49 @@ async fn pair_accept(paths: &Paths, code: &str, as_name: Option<String>) -> Resu
     let _ = guarded(10, hole.send_json(&reply)).await;
     let _ = guarded(5, hole.close()).await;
     result
+}
+
+/// `tasks` / `task show`: requests to you first (they need a decision).
+fn print_tasks(v: &Value, full: bool) {
+    let tasks = v["tasks"].as_array().cloned().unwrap_or_default();
+    let cli = setup::cli();
+    if tasks.is_empty() {
+        println!("No open tasks. (`{cli} tasks --all` also shows finished ones.)");
+    }
+    let mut sorted = tasks.clone();
+    sorted.sort_by_key(|t| (t["status"] != json!("pending")) as u8);
+    for t in sorted {
+        let id = s(&t["task_id"]);
+        let peer = s(&t["peer"]);
+        let status = s(&t["status"]);
+        let title = clean_text(t["title"].as_str().unwrap_or(""), 120);
+        if t["direction"] == json!("received") {
+            println!("[{id}] from {peer}: \"{title}\" — {status}  ({})", ago(t["created_at"].as_i64().unwrap_or(0)));
+        } else {
+            println!("[{id}] to {peer}: \"{title}\" — {status}  ({})", ago(t["created_at"].as_i64().unwrap_or(0)));
+        }
+        let pending = t["direction"] == json!("received") && status == "pending";
+        if full || pending {
+            println!("    Written by {peer}:");
+            for line in body(&t["task"]).lines() {
+                println!("    | {line}");
+            }
+        }
+        if let Some(r) = t["result"].as_str().filter(|r| !r.is_empty()) {
+            if full || t["direction"] == json!("sent") {
+                println!("    Result:");
+                for line in body(&json!(r)).lines() {
+                    println!("    | {line}");
+                }
+            }
+        }
+        if pending {
+            println!("    Accept (your agent gets it): {cli} task accept {id}    Decline: {cli} task decline {id}");
+        }
+    }
+    if let Some(n) = v["hidden_requests"].as_u64().filter(|n| *n > 0) {
+        println!("({n} request(s) your user has not accepted are hidden here; they review them in their own terminal.)");
+    }
 }
 
 /// What `join` and `pair` print once paired.
@@ -1649,6 +1749,77 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Queued: {}", s(&v["note"]));
             }
         }
+        Cmd::Tasks { all, peer } => {
+            let in_agent = AGENT_ENV_VARS.iter().any(|v| std::env::var_os(v).is_some());
+            let v = call(Ctl::Tasks { peer, all, for_agent: in_agent }).await?;
+            if json_out {
+                print_json(&v);
+            } else {
+                print_tasks(&v, false);
+            }
+        }
+        Cmd::Task { cmd } => {
+            let v = match cmd {
+                TaskCmd::Send { peer, text, title } => call(Ctl::TaskRequest { peer, title, task: text }).await?,
+                TaskCmd::Show { id } => {
+                    let in_agent = AGENT_ENV_VARS.iter().any(|v| std::env::var_os(v).is_some());
+                    let all = call(Ctl::Tasks { peer: None, all: true, for_agent: in_agent }).await?;
+                    let found: Vec<Value> = all["tasks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|t| t["task_id"].as_str().is_some_and(|t| t.starts_with(id.trim())))
+                        .cloned()
+                        .collect();
+                    match found.len() {
+                        1 => {
+                            let v = json!({"tasks": found});
+                            if json_out {
+                                print_json(&v);
+                            } else {
+                                print_tasks(&v, true);
+                            }
+                            return Ok(());
+                        }
+                        0 => bail!("no task {id} (see `{} tasks --all`)", setup::cli()),
+                        _ => bail!("task id {id} is ambiguous; use more characters"),
+                    }
+                }
+                TaskCmd::Accept { id } => {
+                    require_human("task accept")?;
+                    call(Ctl::TaskAccept { id }).await?
+                }
+                TaskCmd::Decline { id, message } => {
+                    require_human("task decline")?;
+                    call(Ctl::TaskDecline { id, reason: message }).await?
+                }
+                TaskCmd::Done { id, message } => call(Ctl::TaskFinish { id, status: "done".into(), result: message }).await?,
+                TaskCmd::Fail { id, message } => call(Ctl::TaskFinish { id, status: "failed".into(), result: message }).await?,
+                TaskCmd::Cancel { id } => call(Ctl::TaskCancel { id }).await?,
+            };
+            if json_out {
+                print_json(&v);
+            } else {
+                let id = s(&v["task_id"]);
+                let peer = s(&v["peer"]);
+                match v["status"].as_str() {
+                    Some("accepted") => println!("✓ Accepted task {id} from {peer}: your agent gets it with its next prompt (or ask it: \"do the task from {peer}\")."),
+                    Some("declined") => println!("✓ Declined task {id} from {peer}."),
+                    Some("done") | Some("failed") => println!("✓ Reported task {id} as {} to {peer}.", s(&v["status"])),
+                    Some("cancelled") => println!("✓ Withdrew task {id}; it had not reached {peer} yet."),
+                    Some("cancel_pending") => println!("✓ Asked {peer} to stop task {id}."),
+                    _ => {
+                        let state = match v["note"].as_str() {
+                            _ if v["status"] == json!("delivered") => "delivered".to_string(),
+                            Some(note) => format!("queued: {}", clean_text(note, 300)),
+                            None => "queued (sent automatically when they are online)".to_string(),
+                        };
+                        println!("✓ Task {id} sent to {}: {state}.", s(&v["to"]));
+                        println!("  Their user accepts or declines it first. Updates arrive in your inbox; check with: {} tasks", setup::cli());
+                    }
+                }
+            }
+        }
         Cmd::Room { cmd } => match cmd.unwrap_or(RoomCmd::Ls) {
             RoomCmd::Ls => {
                 let v = call(Ctl::Rooms).await?;
@@ -1909,9 +2080,9 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 }
             }
         }
-        Cmd::Inbox { all, peek, wait, from, room } => {
+        Cmd::Inbox { all, peek, wait, from, room, task } => {
             let v = match wait {
-                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs, mark_read: !peek, room }).await?,
+                Some(secs) => call(Ctl::Wait { from, timeout_secs: secs, mark_read: !peek, room, task }).await?,
                 None => {
                     call(Ctl::Inbox {
                         include_read: all,
@@ -1919,6 +2090,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         mark_read: !peek,
                         from,
                         room,
+                        task,
                     })
                     .await?
                 }
@@ -1936,7 +2108,15 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         Some("event") => "event",
                         _ => "message",
                     };
-                    let tag = if m["kind"] == json!("file") { "file" } else { tag };
+                    let tag = match m["kind"].as_str() {
+                        Some("file") => "file",
+                        Some("task") => match (m["data"]["op"].as_str(), m["data"]["status"].as_str()) {
+                            (Some("accepted"), _) => "task (accepted by you)",
+                            (Some("cancel"), _) => "request to stop a task",
+                            _ => "task update",
+                        },
+                        _ => tag,
+                    };
                     let room = match (m["kind"].as_str(), m["room"].as_str()) {
                         (Some("room"), Some(r)) => format!(
                             " in room '{}'",
@@ -1955,6 +2135,14 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                         s(&m["id"]),
                         m["reply_to"].as_str().map(|r| format!(", reply to {}", clean_text(r, 64))).unwrap_or_default()
                     );
+                    if m["kind"] == json!("task") {
+                        let status = m["data"]["status"].as_str().map(|st| format!(": {}", clean_text(st, 20))).unwrap_or_default();
+                        println!(
+                            "    task {} \"{}\"{status}",
+                            clean_text(m["data"]["task_id"].as_str().unwrap_or("?"), 64),
+                            clean_text(m["data"]["title"].as_str().unwrap_or(""), 120)
+                        );
+                    }
                     if tag == "file" {
                         println!("    {} ({} bytes) — save with: {} save {}", s(&m["file"]), m["size"], setup::cli(), s(&m["id"]));
                         let name = m["file"].as_str().unwrap_or("");

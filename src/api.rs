@@ -441,7 +441,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::RoomLeave { room } => node.room_leave(&room),
         Ctl::RoomSend { room, text, reply_to } => node.room_send(&room, &text, reply_to).await,
         Ctl::RoomHistory { room, limit } => node.room_history(&room, limit),
-        Ctl::Wait { from, timeout_secs, mark_read, room } => {
+        Ctl::Wait { from, timeout_secs, mark_read, room, task } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
                 None => None,
@@ -455,8 +455,8 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 let notified = node.inbox_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if node.db().unread_matching(peer_id.as_deref(), room_id.as_deref())? > 0 {
-                    let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), false, 100, mark_read)?;
+                if node.db().unread_matching(peer_id.as_deref(), room_id.as_deref(), task.as_deref())? > 0 {
+                    let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), task.as_deref(), false, 100, mark_read)?;
                     return Ok(inbox_json(node, msgs));
                 }
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -538,6 +538,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             mark_read,
             from,
             room,
+            task,
         } => {
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
@@ -547,7 +548,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 Some(r) => Some(node.resolve_room(&r)?.key),
                 None => None,
             };
-            let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), include_read, limit.clamp(1, 500), mark_read)?;
+            let msgs = node.db().inbox_from(peer_id.as_deref(), room_id.as_deref(), task.as_deref(), include_read, limit.clamp(1, 500), mark_read)?;
             Ok(inbox_json(node, msgs))
         }
         Ctl::RequestAccess {
@@ -634,6 +635,12 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!({"name": name, "excludes": excludes, "listed": listed}))
         }
         Ctl::Invites => Ok(json!(node.db().invites()?)),
+        Ctl::TaskRequest { peer, title, task } => node.task_request(&peer, title.as_deref(), &task).await,
+        Ctl::Tasks { peer, all, for_agent } => node.tasks_view(peer.as_deref(), all, for_agent),
+        Ctl::TaskAccept { id } => node.task_accept(&id),
+        Ctl::TaskDecline { id, reason } => node.task_decline(&id, reason),
+        Ctl::TaskFinish { id, status, result } => node.task_finish(&id, &status, &result),
+        Ctl::TaskCancel { id } => node.task_cancel(&id),
         Ctl::InviteClose { id } => {
             let (live, peers) = node.db().close_invite(&id)?;
             let peers: Vec<Value> = peers

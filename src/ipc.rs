@@ -92,6 +92,9 @@ pub enum Ctl {
         /// Only messages in this room.
         #[serde(default)]
         room: Option<String>,
+        /// Only updates about this task.
+        #[serde(default)]
+        task: Option<String>,
     },
     SendFile {
         peer: String,
@@ -132,6 +135,9 @@ pub enum Ctl {
         /// Only messages in this room.
         #[serde(default)]
         room: Option<String>,
+        /// Only updates about this task.
+        #[serde(default)]
+        task: Option<String>,
     },
     /// Marks these received messages read (e.g. once shown to an agent).
     MarkRead {
@@ -194,6 +200,39 @@ pub enum Ctl {
     },
     Invites,
     InviteRemove {
+        id: String,
+    },
+    /// Asks a peer's owner (and, once accepted, their agent) to do a task.
+    TaskRequest {
+        peer: String,
+        #[serde(default)]
+        title: Option<String>,
+        task: String,
+    },
+    /// Tasks both ways; `for_agent` hides requests the owner has not accepted.
+    Tasks {
+        #[serde(default)]
+        peer: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        for_agent: bool,
+    },
+    TaskAccept {
+        id: String,
+    },
+    TaskDecline {
+        id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    TaskFinish {
+        id: String,
+        status: String,
+        #[serde(default)]
+        result: String,
+    },
+    TaskCancel {
         id: String,
     },
     /// Deletes an invite and reports who redeemed it (for `pair`).

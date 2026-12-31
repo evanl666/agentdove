@@ -47,8 +47,8 @@ pub fn notify(title: &str, body: &str) {
 }
 
 /// Shows a modal dialog and returns the label of the clicked button, or None
-/// on timeout / error. `buttons` must be fixed strings chosen by us.
-pub async fn dialog(text: String, buttons: &'static [&'static str], timeout: Duration) -> Option<String> {
+/// on timeout / error. `title` and `buttons` must be fixed strings chosen by us.
+pub async fn dialog(title: &str, text: String, buttons: &'static [&'static str], timeout: Duration) -> Option<String> {
     if !dialogs_enabled() {
         return None;
     }
@@ -58,7 +58,7 @@ pub async fn dialog(text: String, buttons: &'static [&'static str], timeout: Dur
         .collect::<Vec<_>>()
         .join(", ");
     let script = format!(
-        "set r to display dialog (item 1 of argv) with title \"agentdove: access request\" \
+        "set r to display dialog (item 1 of argv) with title \"{title}\" \
          buttons {{{list}}} default button 1 with icon caution giving up after {}",
         timeout.as_secs()
     );

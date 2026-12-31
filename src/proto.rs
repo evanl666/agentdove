@@ -172,6 +172,9 @@ pub enum Resp {
     Ok,
     Hello {
         name: String,
+        /// agentdove version (0.7+; older peers do not send it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     Invited {
         name: String,

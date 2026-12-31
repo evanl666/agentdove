@@ -76,9 +76,10 @@ check("continue prompt", "open_handoff" in json.dumps(got.get("result", {})), go
 tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
 expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
             "write_file", "send_message", "inbox", "request_access", "wait_for_message", "send_file",
-            "save_file", "search_files", "history", "handoff", "open_handoff", "rooms", "room_send", "room_history"}
+            "save_file", "search_files", "history", "handoff", "open_handoff", "rooms", "room_send", "room_history",
+            "task_request", "tasks", "task_finish", "task_cancel"}
 check("tool list", tools == expected, tools)
-forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke"))]
+forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke", "accept", "decline"))]
 check("no owner-only tools exposed", not forbidden, forbidden)
 
 res, text = call("history", peer=PEER, limit=50)
@@ -89,6 +90,11 @@ res, text = call("rooms")
 check("rooms tool", not res.get("isError") and ("no rooms" in text or '"run_by"' in text), text)
 res, text = call("room_send", room="no-such-room", text="x")
 check("room_send to an unknown room explains", res.get("isError") and "no room" in text, text)
+
+res, text = call("tasks")
+check("tasks tool", not res.get("isError") and ("No tasks" in text or "task " in text), text)
+res, text = call("task_finish", task_id="nosuchtask12", status="done", result="x")
+check("task_finish on an unknown task explains", res.get("isError") and "no task" in text, text)
 
 res, text = call("status")
 check("status", not res.get("isError") and '"name"' in text, text)

@@ -64,7 +64,7 @@ stop_evil_mailboxes() {
 }
 cleanup() {
     stop_evil_mailboxes
-    for h in a b c d e f g i m n z r1 r2 pa pb pc pd; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1379,6 +1379,82 @@ wait "$SILENT_PID"; RC=$?; kill "$ADV_SILENT" 2>/dev/null
     && grep -q "PASS  pair: an invite arrives" "$T/adv-silent.log" \
     && ok "a joiner that never answers: nothing is paired and the invite is deleted" || bad "silent joiner: rc=$RC $(cat "$T/pair-silent.out") $(cat "$T/adv-silent.log")"
 for h in pa pb pc pd; do human "$h" stop >/dev/null 2>&1; done
+
+section "tasks: ask a peer's agent to do something"
+human ka init --name kim >/dev/null && human ka start >/dev/null
+human kb init --name ken >/dev/null && human kb start >/dev/null
+human kb join "$(human ka --json invite | js "d['code']")" --peer-name kim >/dev/null
+tid() { human "$1" --json tasks --all | js "[t['task_id'] for t in d['tasks'] if t['title'] == '$2'][0]"; }
+agent ka inbox >/dev/null; agent kb inbox >/dev/null
+expect_out "an agent sends a task" "Task [a-z0-9]{12} sent to kim: delivered" agent kb task send kim "Summarize notes.md in three bullets" --title "summary"
+T1=$(tid kb summary)
+expect_no_out "the owner's agents do not see a request before the owner accepts it" "Summarize|summary" agent ka inbox
+expect_out "the agent's task list hides it" "1 request\(s\) your user has not accepted are hidden" agent ka tasks
+OUT=$(human ka tasks)
+grep -q "Summarize notes.md" <<<"$OUT" && grep -q "task accept $T1" <<<"$OUT" && ok "the owner sees the full request and how to accept it" || bad "owner tasks: $OUT"
+expect_out "an agent cannot accept a task request" "must be run by a human" agent ka task accept "$T1"
+expect_out "a request cannot be finished before it is accepted" "only a task your user accepted" agent ka task done "$T1" -m x
+expect_out "the owner accepts" "Accepted task $T1 from ken" human ka task accept "$T1"
+sleep 2
+OUT=$(agent ka inbox)
+grep -q "task (accepted by you) from ken" <<<"$OUT" && grep -q "Summarize notes.md" <<<"$OUT" && ok "the owner's agent gets the accepted task" || bad "accepted task inbox: $OUT"
+expect_out "the requester hears it was accepted" "task $T1 \"summary\": accepted" agent kb inbox --task "$T1"
+expect_out "the owner's agent reports the result" "Reported task $T1 as done to ken" agent ka task done "$T1" -m "- one
+- two"
+sleep 2
+OUT=$(agent kb inbox --task "$T1")
+grep -q "done" <<<"$OUT" && grep -q -- "- two" <<<"$OUT" && ok "the requester gets the result" || bad "result: $OUT"
+expect_out "a finished task cannot be finished again" "is done" agent ka task done "$T1" -m again
+expect_out "the requester's task list shows the outcome" "summary\" — done" human kb tasks --all
+agent kb task send kim "Delete the logs" --title "cleanup" >/dev/null
+T2=$(tid kb cleanup)
+expect_out "the owner declines with a reason" "Declined task $T2" human ka task decline "$T2" -m "not on my machine"
+sleep 2
+expect_out "the requester hears why" "not on my machine" agent kb inbox --task "$T2"
+agent kb task send kim "pending one" --title "p1" >/dev/null; T3=$(tid kb p1)
+expect_out "the requester cancels a pending task" "Asked kim to stop task $T3" agent kb task cancel "$T3"
+sleep 2
+grep -q 'p1" — cancelled' <<<"$(human ka tasks --all)" && grep -q 'p1" — cancelled' <<<"$(human kb tasks --all)" \
+    && ok "...on both sides" || bad "cancel pending: $(human ka tasks --all) / $(human kb tasks --all)"
+agent kb task send kim "accepted one" --title "a1" >/dev/null; T4=$(tid kb a1)
+human ka task accept "$T4" >/dev/null; sleep 2; agent ka inbox >/dev/null
+agent kb task cancel "$T4" >/dev/null; sleep 2
+expect_out "cancelling an accepted task asks the owner's agent to stop" "request to stop a task from ken" agent ka inbox
+expect_out "the owner's agent can still report it" "as failed to ken" agent ka task fail "$T4" -m "stopped"
+sleep 2
+expect_out "...and the requester gets that" 'a1" — failed' human kb tasks --all
+human ka stop >/dev/null
+agent kb task send kim "while away" --title "away" >/dev/null; T5=$(tid kb away)
+expect_out "a task that has not left can be withdrawn" "Withdrew task $T5" agent kb task cancel "$T5"
+human ka start >/dev/null; sleep 4
+# (A delivery already under way may still land; the cancel follows it.)
+OUT=$(human ka tasks --all; agent ka inbox)
+! grep -q 'away" — pending' <<<"$OUT" && ! grep -q "while away" <<<"$OUT" \
+    && ok "...and never reaches the owner's agents, nor waits for a decision" || bad "withdrawn task: $OUT"
+agent kb task send kim "result later" --title "later" >/dev/null; T6=$(tid kb later)
+for _ in $(seq 1 20); do grep -q later <<<"$(human ka tasks)" && break; sleep 1; done
+human ka task accept "$T6" >/dev/null; human kb stop >/dev/null
+agent ka task done "$T6" -m "finished while you were away" >/dev/null
+human kb start >/dev/null
+for _ in $(seq 1 30); do grep -q 'later" — done' <<<"$(human kb tasks --all)" && break; sleep 1; done
+grep -q 'later" — done' <<<"$(human kb tasks --all)" && ok "a result sent while the requester was offline arrives later" || bad "offline result: $(human kb tasks --all)"
+agent ka task send ken "for ken only" --title "fk" >/dev/null; T7=$(tid ka fk)
+"$ADV" tasks "$(human ka --json invite | js "d['code']")" "$T7" >"$T/adv-tasks.log" 2>&1 \
+    && ok "spoofed task updates and request floods are refused" || bad "adversary tasks: $(cat "$T/adv-tasks.log")"
+human ka stop >/dev/null
+python3 -c "import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute(\"update tasks set created_at=? where direction='in' and status='pending'\", (int(time.time())-8*86400,)); c.commit()" "$T/ka/state.db"
+human ka start >/dev/null; sleep 2
+expect_no_out "requests nobody decided on expire after 7 days" "— pending" human ka tasks
+if [ -n "${AGENTDOVE_OLD_BIN:-}" ]; then
+    env "${UNSET[@]}" AGENTDOVE_HOME="$T/kc" "$AGENTDOVE_OLD_BIN" init --name kai >/dev/null
+    env "${UNSET[@]}" AGENTDOVE_HOME="$T/kc" "$AGENTDOVE_OLD_BIN" start >/dev/null
+    env "${UNSET[@]}" AGENTDOVE_HOME="$T/kc" "$AGENTDOVE_OLD_BIN" join "$(human kb --json invite | js "d['code']")" --peer-name ken --no-setup >/dev/null
+    expect_out "a peer on an older version is named as such" "kai cannot receive tasks yet: they need agentdove 0.7" agent kb task send kai "hi"
+    env "${UNSET[@]}" AGENTDOVE_HOME="$T/kc" "$AGENTDOVE_OLD_BIN" stop >/dev/null
+else
+    echo "SKIP  task to an older peer (set AGENTDOVE_OLD_BIN to a 0.6 binary)"
+fi
+for h in ka kb; do human "$h" stop >/dev/null 2>&1; done
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

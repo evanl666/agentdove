@@ -575,6 +575,7 @@ impl Node {
                 }
                 Ok(Resp::Hello {
                     name: self.name.clone(),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
                 })
             }
             Req::RedeemInvite { token, name, addr } => self.on_redeem(peer, &token, &name, addr),
@@ -768,7 +769,7 @@ impl Node {
     }
 
     fn on_message(
-        &self,
+        self: &Arc<Self>,
         peer: &str,
         id: String,
         kind: String,
@@ -779,7 +780,7 @@ impl Node {
         if !valid_msg_id(&id) {
             return Err(PErr::new("bad_request", "invalid message id"));
         }
-        if kind != "text" && kind != "event" && kind != "room" {
+        if kind != "text" && kind != "event" && kind != "room" && kind != "task" {
             return Err(PErr::new("bad_request", "invalid message kind"));
         }
         if body.len() > MAX_MESSAGE_BYTES {
@@ -790,6 +791,11 @@ impl Node {
         }
         if data.as_ref().map(|d| d.to_string().len()).unwrap_or(0) > 16 * 1024 {
             return Err(PErr::new("too_large", "message data too large"));
+        }
+        // Tasks keep their own books (a request is not shown to agents until
+        // the owner accepts it) and limits (updates bypass the inbox quota).
+        if kind == "task" {
+            return self.on_task_message(peer, &id, &body, data.as_ref());
         }
         let db = self.db();
         // A retry of a message we already have is acknowledged even when
@@ -988,7 +994,7 @@ impl Node {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(600)
                 .clamp(5, 3600);
-            let choice = notify::dialog(text, buttons, Duration::from_secs(secs)).await;
+            let choice = notify::dialog("agentdove: access request", text, buttons, Duration::from_secs(secs)).await;
             let decision = match choice.as_deref() {
                 Some("Allow write") => Some((true, Mode::Write)),
                 Some("Allow read") | Some("Allow read only") => Some((true, Mode::Read)),
@@ -1686,6 +1692,18 @@ impl Node {
                 anyhow!("{peer_name} refused: {text} ({code})")
             }
             _ => anyhow!("unexpected response from {peer_name}"),
+        }
+    }
+
+    /// Whether a peer can take task requests: None if it does not answer
+    /// (versions before 0.7 do not say their version).
+    pub(super) async fn peer_knows_tasks(&self, peer: &str) -> Option<bool> {
+        let id: EndpointId = peer.parse().ok()?;
+        match tokio::time::timeout(Duration::from_secs(15), self.rpc(id, &Req::Hello { addr: None })).await {
+            Ok(Ok(Resp::Hello { version, .. })) => {
+                Some(version.is_some_and(|v| crate::ipc::version_key(&v) >= crate::ipc::version_key("0.7.0")))
+            }
+            _ => None,
         }
     }
 
@@ -3070,6 +3088,7 @@ impl Node {
         // while messages to the same peer stay in order.
         let busy: Arc<Mutex<HashSet<String>>> = Arc::default();
         let mut last_housekeeping = std::time::Instant::now();
+        self.task_housekeeping();
         loop {
             tokio::select! {
                 _ = self.outbox_kick.notified() => {}
@@ -3089,6 +3108,7 @@ impl Node {
                 if let Err(e) = self.db().housekeeping() {
                     warn!("housekeeping: {e:#}");
                 }
+                self.task_housekeeping();
             }
             self.gc_received();
             let mut queues: Vec<(String, Vec<MessageRow>)> = Vec::new();
@@ -3142,6 +3162,9 @@ impl Node {
                 if m.kind == "room" && self.room_relay_expired(&m) {
                     continue;
                 }
+                if m.kind == "task" && self.task_send_failed(&m, "", true).await {
+                    continue;
+                }
                 self.local_notice(&m.peer, format!(
                     "A {} you sent to {} could not be delivered within 7 days and was dropped (id {}).",
                     if m.kind == "file" { "file" } else { "message" },
@@ -3172,6 +3195,9 @@ impl Node {
                     let _ = self.db().mark_failed(&m.peer, &m.id, &reason);
                     self.drop_outbox(&m);
                     if m.kind == "room" && self.room_relay_failed(&m, &reason) {
+                        continue;
+                    }
+                    if m.kind == "task" && self.task_send_failed(&m, &reason, false).await {
                         continue;
                     }
                     self.local_notice(&m.peer, format!(
@@ -3854,6 +3880,7 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
 }
 
 mod rooms;
+pub mod tasks;
 pub use rooms::{MAX_MEMBERS, room_label};
 
 /// iroh protocol handler.

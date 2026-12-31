@@ -4,6 +4,7 @@
 //!   adversary stranger <target-addr-json>
 //!   adversary contact <invite-code> <state-dir>     (redeems the invite first)
 //!   adversary evil-owner <code-out-file>            (malicious share owner)
+//!   adversary tasks <invite-code> <task-id>         (spoofed task updates, floods)
 //!   adversary pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>   (`pair` joiner
 //!       that proves the code, then never answers / claims success as <id>
 //!       without joining / joins with its own key but claims to be <id> /
@@ -479,7 +480,7 @@ impl ProtocolHandler for EvilOwner {
                         name: "evil\u{1b}]0;pwned\u{7}\u{1b}[2J".into(),
                         grant: Some(GrantInfo { share: "evil".into(), mode: Mode::Read, expires_at: None }),
                     }),
-                    Req::Hello { .. } => Resp::Hello { name: "evil".into() },
+                    Req::Hello { .. } => Resp::Hello { name: "evil".into(), version: None },
                     Req::ListShares => Resp::Shares {
                         shares: vec![RemoteShare { name: "evil".into(), access: Some(Mode::Read), expires_at: None, listed: true }],
                     },
@@ -554,6 +555,47 @@ async fn evil_owner(code_out: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// A paired peer abusing task messages: updates about a task it was never
+/// asked to do (`other`: a task the target sent to someone else), bad
+/// statuses, and more requests than the target takes.
+async fn tasks(code: &str, other: &str) -> Result<()> {
+    let ep = endpoint(SecretKey::generate()).await?;
+    let (addr, token) = agentdove::node::decode_invite(code)?;
+    let conn = connect(&ep, addr.clone()).await?;
+    let r = rpc(&conn, &Req::RedeemInvite { token, name: "tasker".into(), addr: Some(ep.addr()) }).await;
+    check("tasks: paired", matches!(r, Ok(Resp::Invited { .. })), &r);
+    conn.close(0u32.into(), b"");
+    let conn = connect(&ep, addr).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    let msg = |id: &str, body: &str, data: serde_json::Value| Req::Message {
+        id: id.into(),
+        kind: "task".into(),
+        body: body.into(),
+        data: Some(data),
+        sent_at: now,
+    };
+    let r = rpc(&conn, &msg("spoof1", "done!", serde_json::json!({"op": "update", "task_id": other, "status": "done"}))).await;
+    check("tasks: an update about a task sent to another peer is refused", is_err(&r, "bad_request"), &r);
+    let r = rpc(&conn, &msg("spoof2", "", serde_json::json!({"op": "update", "task_id": other, "status": "hacked"}))).await;
+    check("tasks: an unknown status is refused", is_err(&r, "bad_request"), &r);
+    let r = rpc(&conn, &msg("spoof3", "x", serde_json::json!({"op": "run", "task_id": other}))).await;
+    check("tasks: an unknown operation is refused", is_err(&r, "bad_request"), &r);
+    let r = rpc(&conn, &msg("spoof4", "  ", serde_json::json!({"op": "request"}))).await;
+    check("tasks: an empty request is refused", is_err(&r, "bad_request"), &r);
+    let mut limited = None;
+    for i in 0..25 {
+        let r = rpc(&conn, &msg(&format!("flood{i:02}"), "do something", serde_json::json!({"op": "request", "title": "flood"}))).await;
+        if is_err(&r, "rate_limited") {
+            limited = Some(i);
+            break;
+        }
+    }
+    check("tasks: more than 20 open requests are refused", limited == Some(20), &limited);
+    let r = rpc(&conn, &msg("flood00", "do something", serde_json::json!({"op": "request", "title": "flood"}))).await;
+    check("tasks: a replayed request is acknowledged (and not added again)", matches!(r, Ok(Resp::Ok)), &r);
+    Ok(())
+}
+
 /// A `pair` joiner that knows the code (so the PAKE succeeds and it gets an
 /// invite) but then misbehaves.
 async fn pair_joiner(code: &str, how: &str, id: &str) -> Result<()> {
@@ -609,8 +651,9 @@ async fn main() -> Result<()> {
         Some("stranger") => stranger(serde_json::from_str(&args[2])?).await?,
         Some("contact") => contact(&args[2], PathBuf::from(&args[3])).await?,
         Some("evil-owner") => evil_owner(PathBuf::from(&args[2])).await?,
+        Some("tasks") => tasks(&args[2], &args[3]).await?,
         Some("pair-joiner") => pair_joiner(&args[2], &args[3], args.get(4).map_or("", |s| s.as_str())).await?,
-        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>"),
+        _ => bail!("usage: adversary stranger <addr-json> | contact <code> <dir> | evil-owner <code-file> | tasks <code> <task-id> | pair-joiner <code> silent|lie|redeem-lie|redeem-fail <id>"),
     }
     let fails = FAILS.load(Ordering::SeqCst);
     if fails > 0 {

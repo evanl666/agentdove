@@ -112,7 +112,7 @@ fn distinct(label: &str, me: &str, peer: &str) -> String {
 }
 
 impl Node {
-    fn queue_out(db: &Store, peer: &str, id: &str, kind: &str, body: &str, data: Value) -> Result<()> {
+    pub(super) fn queue_out(db: &Store, peer: &str, id: &str, kind: &str, body: &str, data: Value) -> Result<()> {
         db.add_message(&MessageRow {
             id: id.into(),
             direction: "out".into(),

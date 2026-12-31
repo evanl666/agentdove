@@ -125,6 +125,33 @@ pub struct MessageRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TaskRow {
+    /// "out": we asked the peer; "in": the peer asked us.
+    pub direction: String,
+    pub peer: String,
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Where a task status stands: an update only ever moves a task forward.
+pub fn task_rank(status: &str) -> u8 {
+    match status {
+        "sent" | "pending" => 0,
+        "accepted" | "cancel_requested" | "cancel_pending" => 1,
+        _ => 2,
+    }
+}
+
+pub fn task_final(status: &str) -> bool {
+    task_rank(status) == 2
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RoomRow {
     /// Local name: `id` for rooms run here, "<id>.<hub>" otherwise.
     pub key: String,
@@ -232,6 +259,14 @@ impl Store {
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, id TEXT NOT NULL,
                 sender TEXT NOT NULL, via TEXT, body TEXT NOT NULL, reply_to TEXT,
                 created_at INTEGER NOT NULL, UNIQUE(room, id));
+            -- Task requests (0.7): 'out' = we asked the peer, 'in' = they
+            -- asked us. Incoming requests live only here until the owner
+            -- accepts them, so agents never see them before that.
+            CREATE TABLE IF NOT EXISTS tasks(
+                direction TEXT NOT NULL, peer TEXT NOT NULL, id TEXT NOT NULL,
+                title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+                result TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                PRIMARY KEY(direction, peer, id));
             "#,
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -892,7 +927,7 @@ impl Store {
 
     /// Incoming messages, oldest first. Marks returned messages as read when asked.
     pub fn inbox(&self, include_read: bool, limit: usize, mark_read: bool) -> Result<Vec<MessageRow>> {
-        self.inbox_from(None, None, include_read, limit, mark_read)
+        self.inbox_from(None, None, None, include_read, limit, mark_read)
     }
 
     /// Received messages, optionally only from one peer or in one room (id).
@@ -900,6 +935,7 @@ impl Store {
         &self,
         peer: Option<&str>,
         room: Option<&str>,
+        task: Option<&str>,
         include_read: bool,
         limit: usize,
         mark_read: bool,
@@ -911,10 +947,11 @@ impl Store {
                 "SELECT seq,{} FROM messages WHERE direction='in' AND (?1=1 OR read=0)
                  AND (?3 IS NULL OR peer=?3)
                  AND (?4 IS NULL OR (kind='room' AND json_extract(data,'$.room')=?4))
+                 AND (?5 IS NULL OR json_extract(data,'$.task_id')=?5)
                  ORDER BY CASE WHEN ?1=1 THEN -seq ELSE seq END LIMIT ?2",
                 Self::MSG_COLS
             ))?;
-            let rows = st.query_map(params![include_read, limit as i64, peer, room], |r| {
+            let rows = st.query_map(params![include_read, limit as i64, peer, room, task], |r| {
                 let seq: i64 = r.get(0)?;
                 let data: Option<String> = r.get(6)?;
                 Ok((
@@ -978,12 +1015,13 @@ impl Store {
 
     /// Unread messages, optionally only those from or about one peer (e.g.
     /// "your message to them was not delivered" ends a wait for their reply).
-    pub fn unread_matching(&self, peer: Option<&str>, room: Option<&str>) -> Result<i64> {
+    pub fn unread_matching(&self, peer: Option<&str>, room: Option<&str>, task: Option<&str>) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0
              AND (?1 IS NULL OR peer=?1)
-             AND (?2 IS NULL OR (kind='room' AND json_extract(data,'$.room')=?2))",
-            params![peer, room],
+             AND (?2 IS NULL OR (kind='room' AND json_extract(data,'$.room')=?2))
+             AND (?3 IS NULL OR json_extract(data,'$.task_id')=?3)",
+            params![peer, room, task],
             |r| r.get(0),
         )?)
     }
@@ -1017,6 +1055,108 @@ impl Store {
     }
 
     const ROOM_COLS: &'static str = "key, id, name, hub, members, created_at, closed";
+
+    // ---- tasks ----
+
+    const TASK_COLS: &'static str = "direction, peer, id, title, body, status, result, created_at, updated_at";
+
+    fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+        Ok(TaskRow {
+            direction: r.get(0)?,
+            peer: r.get(1)?,
+            id: r.get(2)?,
+            title: r.get(3)?,
+            body: r.get(4)?,
+            status: r.get(5)?,
+            result: r.get(6)?,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    }
+
+    /// Adds a task; false if one with that key already exists (a replay).
+    pub fn add_task(&self, t: &TaskRow) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO tasks(direction, peer, id, title, body, status, result, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![t.direction, t.peer, t.id, t.title, t.body, t.status, t.result, t.created_at, t.updated_at],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn task(&self, direction: &str, peer: &str, id: &str) -> Result<Option<TaskRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {} FROM tasks WHERE direction=?1 AND peer=?2 AND id=?3", Self::TASK_COLS),
+                params![direction, peer, id],
+                Self::task_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Tasks with this id (normally one; ids are random).
+    pub fn tasks_with_id(&self, id: &str) -> Result<Vec<TaskRow>> {
+        let mut st = self.conn.prepare(&format!("SELECT {} FROM tasks WHERE id=?1", Self::TASK_COLS))?;
+        let rows = st.query_map([id], Self::task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Newest first. `all`: include finished ones.
+    pub fn tasks(&self, peer: Option<&str>, all: bool, limit: usize) -> Result<Vec<TaskRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM tasks WHERE (?1 IS NULL OR peer=?1)
+             AND (?2 OR status IN ('sent','pending','accepted','cancel_requested','cancel_pending'))
+             ORDER BY updated_at DESC, rowid DESC LIMIT ?3",
+            Self::TASK_COLS
+        ))?;
+        let rows = st.query_map(params![peer, all, limit as i64], Self::task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Moves a task to `status` if that moves it forward (or, with `force`,
+    /// to a status of the same rank, e.g. accepted → cancel_requested).
+    /// Returns whether it changed.
+    pub fn set_task_status(&self, direction: &str, peer: &str, id: &str, status: &str, result: Option<&str>, force: bool) -> Result<bool> {
+        let Some(t) = self.task(direction, peer, id)? else { return Ok(false) };
+        let (from, to) = (task_rank(&t.status), task_rank(status));
+        if !(to > from || (force && to == from && !task_final(&t.status))) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE tasks SET status=?4, result=COALESCE(?5, result), updated_at=?6 WHERE direction=?1 AND peer=?2 AND id=?3",
+            params![direction, peer, id, status, result, now()],
+        )?;
+        Ok(true)
+    }
+
+    /// Requests from this peer still open here, and how many it sent since `since`.
+    pub fn task_load(&self, peer: &str, since: i64) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(status IN ('pending','accepted','cancel_requested')), 0), COALESCE(SUM(created_at >= ?2), 0)
+             FROM tasks WHERE direction='in' AND peer=?1",
+            params![peer, since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Incoming requests nobody decided on since `before`.
+    pub fn stale_pending_tasks(&self, before: i64) -> Result<Vec<TaskRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM tasks WHERE direction='in' AND status='pending' AND created_at < ?1",
+            Self::TASK_COLS
+        ))?;
+        let rows = st.query_map([before], Self::task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets finished tasks last changed before `before`.
+    pub fn prune_tasks(&self, before: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM tasks WHERE status NOT IN ('sent','pending','accepted','cancel_requested','cancel_pending') AND updated_at < ?1",
+            [before],
+        )?)
+    }
 
     pub fn rooms(&self) -> Result<Vec<RoomRow>> {
         let mut st = self.conn.prepare(&format!("SELECT {} FROM rooms ORDER BY closed, name, created_at", Self::ROOM_COLS))?;
@@ -1331,6 +1471,40 @@ mod tests {
         let s = Store::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         s
+    }
+
+    #[test]
+    fn task_status_only_moves_forward() {
+        let s = mem();
+        let t = TaskRow {
+            direction: "out".into(),
+            peer: "p".into(),
+            id: "t1".into(),
+            title: "x".into(),
+            body: "y".into(),
+            status: "sent".into(),
+            result: None,
+            created_at: now(),
+            updated_at: now(),
+        };
+        assert!(s.add_task(&t).unwrap());
+        assert!(!s.add_task(&t).unwrap(), "a replay adds nothing");
+        assert!(s.set_task_status("out", "p", "t1", "done", Some("result"), false).unwrap());
+        // A delayed "accepted" cannot undo "done", nor can another final status.
+        assert!(!s.set_task_status("out", "p", "t1", "accepted", None, false).unwrap());
+        assert!(!s.set_task_status("out", "p", "t1", "failed", Some("no"), true).unwrap());
+        let t = s.task("out", "p", "t1").unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.result.as_deref()), ("done", Some("result")));
+        assert!(!s.set_task_status("out", "other", "t1", "done", None, false).unwrap(), "keyed by peer");
+        // Same rank only when forced (accepted → cancel_requested).
+        let mut u = t.clone();
+        u.id = "t2".into();
+        u.status = "accepted".into();
+        s.add_task(&u).unwrap();
+        assert!(!s.set_task_status("out", "p", "t2", "cancel_pending", None, false).unwrap());
+        assert!(s.set_task_status("out", "p", "t2", "cancel_pending", None, true).unwrap());
+        assert_eq!(s.tasks(None, false, 10).unwrap().len(), 1, "only open tasks unless all");
+        assert_eq!(s.tasks(None, true, 10).unwrap().len(), 2);
     }
 
     #[test]
