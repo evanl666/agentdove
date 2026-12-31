@@ -636,7 +636,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         }
         Ctl::Invites => Ok(json!(node.db().invites()?)),
         Ctl::TaskRequest { peer, title, task } => node.task_request(&peer, title.as_deref(), &task).await,
-        Ctl::Tasks { peer, all, for_agent } => node.tasks_view(peer.as_deref(), all, for_agent),
+        Ctl::Tasks { peer, all, for_agent, pending } => node.tasks_view(peer.as_deref(), all, for_agent, pending),
         Ctl::TaskAccept { id } => node.task_accept(&id),
         Ctl::TaskDecline { id, reason } => node.task_decline(&id, reason),
         Ctl::TaskFinish { id, status, result } => node.task_finish(&id, &status, &result),

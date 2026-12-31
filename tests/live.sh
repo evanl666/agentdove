@@ -64,7 +64,7 @@ stop_evil_mailboxes() {
 }
 cleanup() {
     stop_evil_mailboxes
-    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc ua ub; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1473,6 +1473,20 @@ else
     echo "SKIP  task to an older peer (set AGENTDOVE_OLD_BIN to a 0.6 binary)"
 fi
 for h in ka kb; do human "$h" stop >/dev/null 2>&1; done
+
+section "ui: a terminal dashboard for your decisions"
+human ua init --name una >/dev/null && human ua start >/dev/null
+human ub init --name ben >/dev/null && human ub start >/dev/null
+mkdir -p "$T/work/ushare" && echo x >"$T/work/ushare/x.md"
+human ub join "$(human ua --json share "$T/work/ushare" | js "d['invite']['code']")" --peer-name una >/dev/null
+agent ub request una ushare --write --reason "fix the typo" >/dev/null 2>&1
+agent ub task send una "$(printf 'check it \033]0;PWNED\007 \033[2J\033[HFAKE screen')" --title "check" >/dev/null
+sleep 2
+python3 "$ROOT/tests/tui_check.py" "$BIN" "$T/ua" ben ushare >"$T/tui.log" 2>&1 \
+    && ok "the dashboard: decisions with confirmation, revoking, no terminal escapes from peers" || bad "ui: $(cat "$T/tui.log")"
+expect_out "agents cannot open the dashboard" "must be run by a human" agent ua ui
+expect_out "it needs a terminal" "needs an interactive terminal" human ua ui
+for h in ua ub; do human "$h" stop >/dev/null 2>&1; done
 
 section "removing a peer cuts access immediately"
 expect "alice removes bob" human a peers rm bob

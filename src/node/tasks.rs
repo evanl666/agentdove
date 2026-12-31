@@ -198,7 +198,7 @@ impl Node {
     fn prompt_task(self: &Arc<Self>, peer: &str, id: &str) {
         let name = self.peer_label(peer);
         let cli = crate::setup::cli();
-        let summary = format!("{name} sent you a task request. Review it: {cli} tasks");
+        let summary = format!("{name} sent you a task request. Review it: {cli} ui (or {cli} tasks)");
         if !notify::dialogs_enabled() {
             notify::notify("agentdove: task request", &summary);
             return;
@@ -443,12 +443,12 @@ impl Node {
 
     /// Tasks as shown to people (`for_agent` false) or to agents: agents
     /// never see a request the owner has not accepted.
-    pub fn tasks_view(&self, peer: Option<&str>, all: bool, for_agent: bool) -> Result<Value> {
+    pub fn tasks_view(&self, peer: Option<&str>, all: bool, for_agent: bool, pending: bool) -> Result<Value> {
         let peer = match peer {
             Some(p) => Some(self.resolve_peer(p)?.0.to_string()),
             None => None,
         };
-        let rows = self.db().tasks(peer.as_deref(), all, 100)?;
+        let rows = if pending { self.db().pending_tasks()? } else { self.db().tasks(peer.as_deref(), all, 100)? };
         let mut hidden = 0;
         let mut out = Vec::new();
         for t in rows {

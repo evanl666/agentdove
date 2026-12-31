@@ -217,6 +217,9 @@ pub enum Ctl {
         all: bool,
         #[serde(default)]
         for_agent: bool,
+        /// Only requests to us that wait for the owner (all of them).
+        #[serde(default)]
+        pending: bool,
     },
     TaskAccept {
         id: String,

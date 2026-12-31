@@ -115,7 +115,10 @@ Need write access? The agent (or you) asks: `agentdove request alice my-folder -
 `agentdove requests` / `approve <id>` / `deny <id>`).
 
 `agentdove` with no arguments shows where you are and what to do next;
-`agentdove doctor` checks everything and explains how to fix problems.
+`agentdove ui` opens a dashboard in your terminal: what needs your decision (access
+and task requests, with the requester's text), who can access what (revoke with one
+key), peers, tasks and invites; `agentdove doctor` checks everything and explains how
+to fix problems.
 
 ## What agents can do (MCP tools)
 
@@ -303,6 +306,7 @@ removed in the agent (it prints the commands).
 
 ```
 agentdove                              overview and next steps
+agentdove ui                           dashboard: decide on requests, see and revoke access
 agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
 agentdove share ls | share rm <name>
 agentdove join <code> [--peer-name NAME]
@@ -370,7 +374,8 @@ next start; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
 **Human in the loop.** Access-expanding commands (`share`, `invite`, `join`, `pair`,
-`approve`, `grant`) and accepting task requests (`task accept`/`decline`) refuse to run inside a detected AI-agent shell (Claude Code,
+`approve`, `grant`), accepting task requests (`task accept`/`decline`) and the `ui`
+dashboard refuse to run inside a detected AI-agent shell (Claude Code,
 Codex, Copilot CLI, Cursor, Gemini CLI) and are not available as MCP tools. This is
 a guard rail against a manipulated agent, not a sandbox: an agent with unrestricted
 shell access runs with your privileges — keep your agent's command approvals on.

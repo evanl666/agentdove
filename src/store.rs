@@ -1151,6 +1151,16 @@ impl Store {
         )?)
     }
 
+    /// Every request waiting for the owner, oldest first.
+    pub fn pending_tasks(&self) -> Result<Vec<TaskRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM tasks WHERE direction='in' AND status='pending' ORDER BY created_at, rowid",
+            Self::TASK_COLS
+        ))?;
+        let rows = st.query_map([], Self::task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Requests from this peer still open here, and how many it sent since `since`.
     pub fn task_load(&self, peer: &str, since: i64) -> Result<(i64, i64)> {
         Ok(self.conn.query_row(

@@ -1,3 +1,5 @@
+mod tui;
+
 use std::{io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -211,6 +213,9 @@ enum Cmd {
         #[arg(long)]
         reply_to: Option<String>,
     },
+    /// A dashboard in your terminal: decide on access and task requests, see
+    /// and revoke who can access what, peers, tasks and invites.
+    Ui,
     /// Ask a peer to have their agent do something, and get the result back.
     /// Their user accepts the request first; only then does their agent see it.
     Task {
@@ -1749,9 +1754,13 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("Queued: {}", s(&v["note"]));
             }
         }
+        Cmd::Ui => {
+            require_human("ui")?;
+            tui::run(paths.clone()).await?;
+        }
         Cmd::Tasks { all, peer } => {
             let in_agent = AGENT_ENV_VARS.iter().any(|v| std::env::var_os(v).is_some());
-            let v = call(Ctl::Tasks { peer, all, for_agent: in_agent }).await?;
+            let v = call(Ctl::Tasks { peer, all, for_agent: in_agent, pending: false }).await?;
             if json_out {
                 print_json(&v);
             } else {
@@ -1763,7 +1772,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 TaskCmd::Send { peer, text, title } => call(Ctl::TaskRequest { peer, title, task: text }).await?,
                 TaskCmd::Show { id } => {
                     let in_agent = AGENT_ENV_VARS.iter().any(|v| std::env::var_os(v).is_some());
-                    let all = call(Ctl::Tasks { peer: None, all: true, for_agent: in_agent }).await?;
+                    let all = call(Ctl::Tasks { peer: None, all: true, for_agent: in_agent, pending: false }).await?;
                     let found: Vec<Value> = all["tasks"]
                         .as_array()
                         .into_iter()
