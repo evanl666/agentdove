@@ -1351,7 +1351,7 @@ if command -v uv >/dev/null 2>&1; then
     for _ in $(seq 1 120); do evil_up && break; sleep 1; done
 fi
 if [ -n "$EVIL_PORTS" ] && ! evil_up; then
-    bad "the misbehaving pairing servers did not start: $(tail -3 "$T"/evil-*.log 2>&1 | cut -c1-300)"
+    bad "the misbehaving pairing servers did not start: $(for f in "$T"/evil-*.log; do echo "== $f"; tail -n 4 "$f" | cut -c1-400; done)"
     stop_evil_mailboxes
 fi
 if [ -n "$EVIL_PORTS" ]; then
