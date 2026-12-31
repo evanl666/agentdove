@@ -751,9 +751,30 @@ async fn hook(paths: &Paths) {
     // Hooks can run at the same time (a plugin's and a user-level one, or
     // several sessions).
     let _lock = mcp::hook_lock(paths);
+    // A session starts (or resumes, or was compacted): tell the agent what
+    // it can use. Once per session, even when two hooks fire for it.
+    let starting = event["hook_event_name"] == "SessionStart" || event.get("source").is_some();
+    let session = event["session_id"].as_str().or(event["sessionId"].as_str()).map(String::from);
+    let mut parts: Vec<String> = Vec::new();
+    if starting {
+        let ask = Ctl::AgentContext { session };
+        if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &ask)).await {
+            parts.extend(mcp::session_context(&v));
+        }
+    }
     let peek = Ctl::Inbox { include_read: false, limit: 10, mark_read: false, from: None, room: None, task: None };
-    let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &peek)).await else { return };
-    let Some((text, fits)) = mcp::hook_context(&v) else { return };
+    let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(3), ipc::call(paths, &peek)).await else {
+        if !parts.is_empty() {
+            println!("{}", wrap(parts.join("\n\n")));
+        }
+        return;
+    };
+    let Some((text, fits)) = mcp::hook_context(&v) else {
+        if !parts.is_empty() {
+            println!("{}", wrap(parts.join("\n\n")));
+        }
+        return;
+    };
     if fits {
         // Exactly the items shown: something else (an agent's inbox tool) may
         // have read some meanwhile.
@@ -770,7 +791,8 @@ async fn hook(paths: &Paths) {
             _ => {}
         }
     }
-    println!("{}", wrap(text));
+    parts.push(text);
+    println!("{}", wrap(parts.join("\n\n")));
 }
 
 const PAIR_APP: &str = "agentdove.dev/pair/v1";

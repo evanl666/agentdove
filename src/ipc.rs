@@ -285,6 +285,12 @@ pub enum Ctl {
     },
     /// Local copies of peers' shares: where they are and how fresh.
     Mirrors,
+    /// What an agent session should know when it starts: peers, local copies.
+    /// Empty for a session told so a moment ago (two hooks for one event).
+    AgentContext {
+        #[serde(default)]
+        session: Option<String>,
+    },
     /// Turns copies on or off: one share's, or all of them.
     MirrorSet {
         #[serde(default)]

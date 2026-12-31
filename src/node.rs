@@ -351,6 +351,8 @@ pub struct Node {
     mirror_running: std::sync::atomic::AtomicBool,
     /// Owners that did not answer a stamp request (before 0.9), and when.
     mirror_no_stamp: Mutex<HashMap<String, i64>>,
+    /// Agent sessions told what they can use, and when (see AgentContext).
+    contexts_given: Mutex<HashMap<String, i64>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -391,6 +393,7 @@ impl Node {
             mirror_busy: Default::default(),
             mirror_running: Default::default(),
             mirror_no_stamp: Default::default(),
+            contexts_given: Default::default(),
         }
     }
 
@@ -1739,6 +1742,20 @@ impl Node {
             }
             _ => None,
         }
+    }
+
+    /// Whether this session was not told what it can use in the last 30
+    /// seconds (a plugin's and a user-level hook can both fire for one start;
+    /// a later start, after compaction, gets it again).
+    pub fn first_context(&self, session: &str) -> bool {
+        let mut m = self.contexts_given.lock().unwrap_or_else(|p| p.into_inner());
+        let t = now();
+        m.retain(|_, at| t - *at < 30);
+        if m.contains_key(session) {
+            return false;
+        }
+        m.insert(session.to_string(), t);
+        true
     }
 
     pub async fn ping(&self, who: &str) -> Result<Value> {

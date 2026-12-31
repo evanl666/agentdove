@@ -224,10 +224,12 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 .map(|(u, source)| {
                     format!("{}://{}:{} (from {source})", u.scheme(), u.host_str().unwrap_or(""), u.port_or_known_default().unwrap_or(0))
                 });
+            let copies = local_copies(node);
             let db = node.db();
             Ok(json!({
                 "name": node.name,
                 "id": node.id().to_string(),
+                "local_copies": copies,
                 "relay": relay.as_ref().map(|u| u.to_string()),
                 "online": relay.is_some(),
                 "proxy": proxy,
@@ -292,7 +294,36 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::RemoteShares { peer } => {
             let (_, name) = node.resolve_peer(&peer)?;
             let shares = node.remote_shares(&peer).await?;
+            // Access may have changed: bring the local copies in line.
+            node.mirror_kick.notify_one();
+            let copies = local_copies(node);
+            let shares: Vec<Value> = shares
+                .iter()
+                .map(|sh| {
+                    let mut v = json!(sh);
+                    let path = copies.iter().find(|c| c["peer"] == json!(name) && c["share"] == json!(sh.name)).map(|c| c["path"].clone());
+                    v["local_copy"] = path.unwrap_or(Value::Null);
+                    v
+                })
+                .collect();
             Ok(json!({"peer": name, "shares": shares}))
+        }
+        Ctl::AgentContext { session } => {
+            if let Some(s) = session.filter(|s| !s.is_empty()) {
+                if !node.first_context(&s) {
+                    return Ok(json!({"peers": []}));
+                }
+            }
+            // A session starts: copies should be fresh when the agent looks.
+            node.mirror_kick.notify_one();
+            let copies = node.mirror_view()["copies"].clone();
+            let db = node.db();
+            let peers: Vec<Value> = db
+                .contacts()?
+                .iter()
+                .map(|c| json!({"name": c.name, "last_seen": c.last_seen}))
+                .collect();
+            Ok(json!({"peers": peers, "copies": copies, "mirror_root": node.mirror_root()}))
         }
         Ctl::Ls {
             peer,
@@ -789,6 +820,17 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!({"stopping": true}))
         }
     }
+}
+
+/// Local copies of peers' shares that exist now: peer, share, path, mode.
+fn local_copies(node: &Node) -> Vec<Value> {
+    node.mirror_view()["copies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["path"].is_string())
+        .map(|c| json!({"peer": c["peer"], "share": c["share"], "path": c["path"], "mode": c["mode"], "synced_at": c["synced_at"]}))
+        .collect()
 }
 
 #[cfg(test)]
