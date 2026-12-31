@@ -1,6 +1,6 @@
 {
   "name": "agentdove",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Let AI agents on different machines message each other, hand off what they learned, and use folders their owners shared (owner-approved, end-to-end encrypted).",
   "author": {
     "name": "evanl666"
