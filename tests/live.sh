@@ -1340,15 +1340,21 @@ kill -INT "$(pgrep -f "agentdove pair --share $T/work/pcancel" | tail -1)" 2>/de
 offer_result
 [ "$PAIR_RC" != 0 ] && grep -q "cancelled" "$PAIR_OUT" && ! grep -q pcancel <<<"$(human pa share ls)" \
     && ok "Ctrl-C while waiting: cancelled, and the folder shared for it is not left shared" || bad "pair cancel: rc=$PAIR_RC $(cat "$PAIR_OUT") $(human pa share ls)"
+evil_up() { python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793, 4794)]" 2>/dev/null; }
 if command -v uv >/dev/null 2>&1; then
+    # Install once, so the four servers do not all fetch packages at once.
+    uv run -q --with magic-wormhole-mailbox-server python -c "import wormhole_mailbox_server" >"$T/evil-setup.log" 2>&1
     EVIL_PORTS="4791 4792 4793 4794"
     for m in nameplate:4791 noclosed:4792 xphase:4793 hashcash:4794; do
         MODE=${m%%:*} PORT=${m##*:} uv run -q --with magic-wormhole-mailbox-server python "$ROOT/tests/evil_mailbox.py" >"$T/evil-${m%%:*}.log" 2>&1 &
     done
-    for _ in $(seq 1 120); do
-        python3 -c "import socket,sys; [socket.create_connection(('127.0.0.1', p), 1).close() for p in (4791, 4792, 4793, 4794)]" 2>/dev/null && break
-        sleep 1
-    done
+    for _ in $(seq 1 120); do evil_up && break; sleep 1; done
+fi
+if [ -n "$EVIL_PORTS" ] && ! evil_up; then
+    bad "the misbehaving pairing servers did not start: $(tail -3 "$T"/evil-*.log 2>&1 | cut -c1-300)"
+    stop_evil_mailboxes
+fi
+if [ -n "$EVIL_PORTS" ]; then
     export AGENTDOVE_PAIR_SERVER=ws://127.0.0.1:4791/v1
     OUT=$(human pa pair 2>&1)
     grep -q "malformed code, so it was not shown" <<<"$OUT" && ! grep -q "curl" <<<"$OUT" \
@@ -1372,7 +1378,7 @@ if command -v uv >/dev/null 2>&1; then
     unset AGENTDOVE_PAIR_SERVER
     stop_evil_mailboxes
 else
-    echo "SKIP  misbehaving pairing server checks (need uv)"
+    echo "SKIP  misbehaving pairing server checks (they need uv, and the servers to start)"
 fi
 wait "$SILENT_PID"; RC=$?; kill "$ADV_SILENT" 2>/dev/null
 [ "$RC" != 0 ] && grep -q "did not answer, so nothing was paired" "$T/pair-silent.out" && [ "$(invites pc)" = 0 ] \
