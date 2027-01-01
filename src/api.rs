@@ -520,7 +520,13 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     if m.direction == "out" {
                         j["from"] = json!("you");
                         j["to"] = json!(name);
-                        j["trusted"] = json!(true);
+                        // An automatic reply was drafted from the peer's
+                        // messages (node/responder.rs): not the user's words.
+                        let auto = m.data.as_ref().is_some_and(|d| d["auto"] == json!(true));
+                        j["trusted"] = json!(!auto);
+                        if auto {
+                            j["auto"] = json!(true);
+                        }
                     }
                 }
             }

@@ -1549,7 +1549,30 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 println!("unread messages:         {}", v["unread"]);
             }
         }
-        Cmd::Mcp => mcp::run(paths).await?,
+        Cmd::Mcp => {
+            // A plugin may be all the user installs (everything else goes
+            // through their agent): connect this machine's agents once, as
+            // `share`/`join` do (hooks, local-copy access), in the background
+            // (it runs their CLIs; nothing may reach stdout, the MCP channel).
+            if !env_flag("AGENTDOVE_NO_AUTOSETUP") && config::load_config(&paths).is_ok_and(|c| !c.agents_connected) {
+                let p = paths.clone();
+                std::thread::spawn(move || {
+                    let lock = p.home.join("autosetup.lock");
+                    let fresh = std::fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(300)));
+                    if fresh {
+                        return;
+                    }
+                    let _ = std::fs::remove_file(&lock);
+                    if std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_ok() {
+                        let _ = connect_agents(&p, false);
+                        let _ = std::fs::remove_file(&lock);
+                    }
+                });
+            }
+            mcp::run(paths).await?
+        }
         Cmd::Hook => hook(&paths).await,
         Cmd::Setup { refresh_hooks: true, .. } => {
             for agent in setup::ALL {

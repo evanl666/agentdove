@@ -925,6 +925,16 @@ impl Store {
         )?)
     }
 
+    /// Runs that called the model since `since` (of one peer, or all):
+    /// everything but the skipped ones, failures included.
+    pub fn auto_model_runs_since(&self, peer: Option<&str>, since: i64) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM auto_runs WHERE at >= ?1 AND (?2 IS NULL OR peer=?2) AND outcome NOT LIKE 'skipped%'",
+            params![since, peer],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The latest runs: (at, peer, outcome).
     pub fn auto_recent(&self, limit: usize) -> Result<Vec<(i64, String, String)>> {
         let mut st = self.conn.prepare("SELECT at, peer, outcome FROM auto_runs ORDER BY at DESC, rowid DESC LIMIT ?1")?;

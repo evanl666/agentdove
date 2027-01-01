@@ -146,9 +146,11 @@ impl Node {
         let daily = i64::from(crate::config::load_config(&self.paths).ok().and_then(|c| c.responder_daily).unwrap_or(DAILY));
         for (peer, ids) in due {
             let ids: Vec<String> = ids.into_iter().take(MAX_ITEMS).collect();
+            // Every run that calls the model counts, failed ones too: a peer
+            // must not get unlimited runs by making them fail.
             let (hour, day) = {
                 let db = self.db();
-                (db.auto_runs_since(Some(&peer), t - 3600, "answered")?, db.auto_runs_since(None, t - 86400, "answered")?)
+                (db.auto_model_runs_since(Some(&peer), t - 3600)?, db.auto_model_runs_since(None, t - 86400)?)
             };
             if day >= daily || hour >= PER_PEER_HOUR {
                 self.auto_skip(&peer, &ids, day >= daily, daily)?;
@@ -183,7 +185,9 @@ impl Node {
                     }
                 }
                 Ok(Outcome::Superseded) => {
-                    self.db().auto_finish(&peer, &claimed, "read", None, now())?;
+                    let db = self.db();
+                    db.auto_finish(&peer, &claimed, "read", None, now())?;
+                    db.auto_run_record(&peer, "superseded", now())?;
                 }
                 Err(e) => {
                     let said = {
@@ -246,7 +250,13 @@ impl Node {
             let new: Vec<MessageRow> = all.iter().filter(|m| m.direction == "in" && ids.contains(&m.id)).cloned().collect();
             let history: Vec<MessageRow> = all
                 .into_iter()
-                .filter(|m| m.kind == "text" && !ids.contains(&m.id) && (m.direction == "in" || m.delivered))
+                // Only what the peer received (a refused or expired message is
+                // marked delivered, with data.failed).
+                .filter(|m| {
+                    m.kind == "text"
+                        && !ids.contains(&m.id)
+                        && (m.direction == "in" || (m.delivered && m.data.as_ref().is_none_or(|d| d.get("failed").is_none())))
+                })
                 .collect();
             (new, history)
         };
@@ -397,10 +407,28 @@ impl Node {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        for k in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"] {
-            if let Some(v) = std::env::var_os(k) {
+        // What Claude Code needs to reach its API: login, proxies and
+        // certificates, API keys and cloud providers (settings files are not
+        // read, see above).
+        let keep = |k: &str| {
+            matches!(
+                k,
+                "HOME" | "USER" | "LOGNAME" | "LANG" | "LC_ALL" | "TMPDIR" | "SHELL" | "XDG_CONFIG_HOME" | "CLAUDE_CONFIG_DIR"
+                    | "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR" | "CLOUD_ML_REGION" | "GOOGLE_APPLICATION_CREDENTIALS"
+                    | "CLAUDE_CODE_USE_BEDROCK" | "CLAUDE_CODE_USE_VERTEX" | "CLAUDE_CODE_USE_FOUNDRY"
+            ) || k.to_ascii_uppercase().ends_with("_PROXY")
+                || k.starts_with("ANTHROPIC_")
+                || k.starts_with("AWS_")
+                || k.starts_with("VERTEX_REGION")
+        };
+        for (k, v) in std::env::vars_os() {
+            if k.to_str().is_some_and(keep) {
                 c.env(k, v);
             }
+        }
+        // A proxy set for agentdove itself (config.json) serves Claude too.
+        if let (Some(p), None) = (cfg.proxy.as_deref(), std::env::var_os("HTTPS_PROXY")) {
+            c.env("HTTPS_PROXY", p);
         }
         let mut child = c.spawn().map_err(|_| anyhow!("Claude Code could not be started"))?;
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no input"))?;

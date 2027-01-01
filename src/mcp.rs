@@ -1371,7 +1371,17 @@ impl AgentDoveMcp {
                     None if m["delivered"] == json!(true) => String::new(),
                     None => " [queued, not delivered yet]".to_string(),
                 };
-                out.push_str(&format!("[{when}] you → {} (id {id}{reply}){status}:\n{}\n\n", a.peer, visible(&what)));
+                if m["auto"] == json!(true) {
+                    // Drafted by a model from the peer's messages while the
+                    // user was away: not their words.
+                    out.push_str(&format!(
+                        "[{when}] automatic reply to {} (id {id}{reply}){status}, drafted while no session of yours was reading:\n{}\n\n",
+                        a.peer,
+                        untrusted(&format!("automatic reply to {}, shaped by their messages", a.peer), &what)
+                    ));
+                } else {
+                    out.push_str(&format!("[{when}] you → {} (id {id}{reply}){status}:\n{}\n\n", a.peer, visible(&what)));
+                }
             } else if m["kind"] == json!("notice") {
                 // Written by agentdove on this machine (e.g. an access request and its outcome).
                 out.push_str(&format!("[{when}] note (id {id}):\n{}\n\n", visible(&what)));

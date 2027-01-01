@@ -1818,6 +1818,16 @@ expect_out "...and a notice of the automatic reply" "replied automatically" ry y
 sleep 8
 [ "$(ry ya --json inbox --peek --all | js "len([m for m in d if m['from'] == 'ybob' and m['kind'] == 'text'])")" = 1 ] \
     && ok "an automatic reply gets no automatic reply (no ping-pong)" || bad "responders answered each other"
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ya" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$Y" mcp_check 1 history '{"peer":"ybob"}')
+python3 - "$OUT" <<'PY' && ok "history shows an automatic reply as such, inside the untrusted block (not as the user's words)" || bad "history: $OUT"
+import json, sys
+t = json.loads(sys.argv[1])["text"]
+i = t.find("AUTO-REPLY FILE-SEEN")
+head = t[:i]
+assert i > 0 and "automatic reply to ybob" in head[-900:], t
+assert head.rfind("UNTRUSTED-") > head.rfind("automatic reply to ybob"), t
+assert "you → ybob" not in head[-900:], t
+PY
 ry ya inbox >/dev/null
 ry yb send yalice "quick question" >/dev/null; sleep 1; ry ya inbox >/dev/null; sleep 9
 [ "$(autos)" = 1 ] && ok "a message read within the grace period gets no automatic reply" || bad "answered a read message"
@@ -1844,6 +1854,8 @@ CODE=$(ry ya --json invite --share docs | js "d['code']"); ry yc join "$CODE" >/
 ry yc send yalice "hello from carol" >/dev/null; sleep 10
 expect_out "a broken model: the owner is told, nothing is sent" "could not reply to ycarol automatically" ry ya inbox --peek
 ! ry yc inbox --peek --all 2>&1 | grep -q "automatic reply" && ok "...and carol gets nothing half-made" || bad "broken model sent something"
+for i in 2 3 4 5 6; do ry yc send yalice "hello again $i" >/dev/null; sleep 7; done
+[ "$(wc -l <"$Y/broken.log")" -le 4 ] && ok "failed runs count against the budget (no unlimited model runs)" || bad "model runs while failing: $(wc -l <"$Y/broken.log")"
 ry ya stop >/dev/null 2>&1; ry yb stop >/dev/null 2>&1; ry yc stop >/dev/null 2>&1
 
 echo

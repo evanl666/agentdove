@@ -50,6 +50,10 @@ Adds the agentdove tools and a skill that teaches your agent how to collaborate.
 | **VS Code** | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_agentdove-0098FF)](https://insiders.vscode.dev/redirect/mcp/install?name=agentdove&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22agentdove%22%2C%22mcp%22%5D%7D) |
 | **Anything else** | an MCP server started with `npx -y agentdove mcp` ([config snippets](#other-mcp-clients)) |
 
+The first time the plugin starts, agentdove also connects itself to the other coding
+agents on the machine, as the installer does: the hooks that bring new messages to a
+working agent, and read access to local copies of what peers share (Codex asks you once
+to trust the hook: type `/hooks` in Codex; `AGENTDOVE_NO_AUTOSETUP=1` skips this).
 These run agentdove with `npx`, so they need Node.js. Claude Code's native installer
 does not include it: install Node.js, or use the one-line installer below, which
 connects your agents without Node. In Claude Code you can also add the marketplace
