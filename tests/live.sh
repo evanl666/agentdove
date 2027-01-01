@@ -1681,6 +1681,9 @@ expect_out "home folder refused" "whole home" mcpx xb mcp_check 1 share_folder '
 expect_out "agentdove state refused" "own folder" mcpx xb mcp_check 1 share_folder "{\"folder\":\"$T/xb\",\"about\":\"state\"}"
 OUT=$(mcpx xb claude-code 2.1.199 share_folder "{\"folder\":\"$X/more\",\"peer\":\"xalice\",\"about\":\"more\"}")
 grep -qi "shared" <<<"$OUT" && ! grep -qi "pending" <<<"$OUT" && ok "Claude Code (asks for these tools): shared at once" || bad "claude share: $OUT"
+mkdir -p "$X/more2"
+OUT=$(MCP_STATELESS=1 mcpx xb claude-code 2.1.358 share_folder "{\"folder\":\"$X/more2\",\"peer\":\"xalice\",\"about\":\"more\"}")
+grep -qi "shared" <<<"$OUT" && ! grep -qi "pending" <<<"$OUT" && ok "Claude Code without initialize (MCP 2026-07): recognized, shared at once" || bad "stateless claude: $OUT"
 OUT=$(mcpx xb claude-code 2.1.100 share_folder "{\"folder\":\"$X/bigger\",\"peer\":\"xalice\",\"about\":\"bigger files\"}")
 grep -qi "waits for your user\|pending\|not confirmed" <<<"$OUT" && ok "older Claude Code: waits for the user" || bad "old claude: $OUT"
 LIST=$(mcpx xb claude-code 2.1.199 --list)
@@ -1704,6 +1707,8 @@ grep -q "ad2" <<<"$OUT" && bad "create_invite without a confirmation returned a 
 grep -q "ad2" <<<"$(mcpx xb claude-code 2.1.199 create_invite '{"share":"plans"}')" && ok "create_invite with a confirmation gives a code" || bad "claude invite"
 TID=$(mx xa --json task send xbob "summarize the plans" | js "d['id']")
 for _ in $(seq 1 20); do mx xb --json tasks 2>/dev/null | grep -q "$TID" && break; sleep 0.5; done
+expect_out "the agent learns of a task request" "asks your agent to do a task \\(task $TID" mx xb inbox --peek
+expect_no_out "...but not its text" "summarize the plans" mx xb inbox --peek
 OUT=$(mcpx xb mcp_check 1 accept_task "{\"id\":\"$TID\"}")
 grep -qi "waits for your user\|pending\|not confirmed" <<<"$OUT" && ok "accept_task without a confirmation waits" || bad "accept_task: $OUT"
 OUT=$(mcpx xb claude-code 2.1.199 accept_task "{\"id\":\"$TID\"}")

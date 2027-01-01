@@ -1,10 +1,12 @@
 //! Task requests (0.7): "ask bob's agent to do X and get the result back".
 //!
-//! A request reaches only the owner (the human) first: a notification, the
-//! native dialog, `agentdove tasks`. It is not in `messages`, so no agent sees
-//! it (inbox, push, history) until the owner accepts it; then the full text
-//! goes to the agents as a local "accepted" item, and an agent reports back
-//! with task_finish. Status only moves forward (`store::task_rank`), so
+//! A request reaches the owner (the human): a notification, the native dialog,
+//! `agentdove tasks`. Its text is not in `messages`: agents get only a notice
+//! that it exists, and read the text through the `requests` tool, marked as
+//! the peer's, to ask their user. Once the owner accepts it (in agentdove's
+//! dialog or `ui`, never on an agent's word alone) the full text goes to the
+//! agents as a local "accepted" item, and an agent reports back with
+//! task_finish. Status only moves forward (`store::task_rank`), so
 //! replayed or reordered updates cannot undo an outcome. Updates queue in the
 //! outbox, so they reach a requester that is offline later.
 //!
@@ -210,6 +212,17 @@ impl Node {
     fn prompt_task(self: &Arc<Self>, peer: &str, id: &str) {
         let name = self.peer_label(peer);
         let cli = crate::setup::cli();
+        // Agents learn of it too, so they can ask their user (the text itself
+        // is theirs only through `requests`, marked as the peer's).
+        self.local_notice(
+            peer,
+            format!(
+                "{name} asks your agent to do a task (task {id}; the requests tool shows its text, written by them). \
+                 Your user decides: tell them what it asks, and if they want it done, accept_task (agentdove shows \
+                 them the whole text to confirm) or decline_task."
+            ),
+            Some(json!({"type": "task_request", "task_id": id})),
+        );
         let summary = format!("{name} sent you a task request. Review it: {cli} ui (or {cli} tasks)");
         if !notify::dialogs_enabled() {
             notify::notify("agentdove: task request", &summary);

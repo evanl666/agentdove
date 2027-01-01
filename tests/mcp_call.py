@@ -24,10 +24,21 @@ def send(msg):
     proc.stdin.flush()
 
 
+# MCP_STATELESS=1: no `initialize`; every request names the client in its
+# metadata, as clients of the MCP 2026-07 revision do (Claude Code 2.1.3xx).
+STATELESS = os.environ.get("MCP_STATELESS") == "1"
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": NAME, "version": VERSION},
+        "io.modelcontextprotocol/clientCapabilities": {}}
+
+
 def request(method, params=None):
     global next_id
     next_id += 1
-    send({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}})
+    params = dict(params or {})
+    if STATELESS:
+        params["_meta"] = META
+    send({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params})
     while True:
         line = proc.stdout.readline()
         if not line:
@@ -52,9 +63,12 @@ if os.environ.get("MCP_CALL_TIMEOUT"):
     timer.start()
 
 try:
-    init = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                  "clientInfo": {"name": NAME, "version": VERSION}})
-    send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    if STATELESS:
+        init = request("server/discover")
+    else:
+        init = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                      "clientInfo": {"name": NAME, "version": VERSION}})
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     if WHAT == "--list":
         out = request("tools/list")["result"]["tools"]
     elif WHAT == "--instructions":

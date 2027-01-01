@@ -833,8 +833,9 @@ impl AgentDoveMcp {
         // Claude Code 2.1.199+ asks a person for tools whose tools/list entry
         // requires user interaction, in every permission mode. Other clients'
         // prompts can be skipped (auto-approval, AI reviewers): not relied on.
-        ctx.peer.peer_info().is_some_and(|info| {
-            let c = &info.client_info;
+        // Sessions without `initialize` (MCP 2026-07 and later) name the
+        // client in each request's metadata.
+        ctx.client_info().is_some_and(|c| {
             c.name == "claude-code" && crate::ipc::version_key(&c.version) >= crate::ipc::version_key("2.1.199")
         })
     }
