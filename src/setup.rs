@@ -407,9 +407,18 @@ fn write_config(path: &Path, text: String) -> Result<()> {
 /// Whether a registration (its text) belongs to this agentdove home.
 fn belongs(text: &str, paths: &Paths) -> bool {
     match custom_home(paths) {
-        Some(h) => text.contains(h.as_str()),
+        Some(h) => names_dir(text, &h),
         None => !text.contains("AGENTDOVE_HOME"),
     }
+}
+
+/// Whether `text` names the folder `dir` (not just a longer path starting
+/// with it, such as `dir-test` or `dir/sub`).
+fn names_dir(text: &str, dir: &str) -> bool {
+    !dir.is_empty()
+        && text.match_indices(dir).any(|(i, _)| {
+            !text[i + dir.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        })
 }
 
 /// The agent's current agentdove registration, as text (None if absent).
@@ -493,6 +502,12 @@ fn runs_via_runner(text: &str) -> bool {
 /// Whether the agent is registered for this agentdove home (any binary).
 pub fn registered_here(agent: Agent, paths: &Paths) -> bool {
     registration(agent, paths).is_some_and(|t| belongs(&t, paths))
+}
+
+/// Whether the agent is registered for another agentdove home (one naming
+/// this home's folder explicitly is this home).
+pub fn registered_elsewhere(agent: Agent, paths: &Paths) -> bool {
+    registration(agent, paths).is_some_and(|t| !belongs(&t, paths) && !names_dir(&t, &paths.home.to_string_lossy()))
 }
 
 pub fn state(agent: Agent, paths: &Paths) -> State {
@@ -1146,9 +1161,21 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, runs_via_runner, strip_hooks, with_codex_approvals, without_codex_approvals};
+    use super::{Agent, names_dir, runs_via_runner, strip_hooks, with_codex_approvals, without_codex_approvals};
     use crate::config::Paths;
     use serde_json::json;
+
+    #[test]
+    fn a_home_is_named_only_as_a_whole_folder() {
+        let h = "/u/.agentdove";
+        for t in ["AGENTDOVE_HOME = \"/u/.agentdove\"", "AGENTDOVE_HOME=/u/.agentdove /bin/agentdove hook", "AGENTDOVE_HOME='/u/.agentdove'", "x=/u/.agentdove"] {
+            assert!(names_dir(t, h), "{t}");
+        }
+        for t in ["AGENTDOVE_HOME=/u/.agentdove-test", "AGENTDOVE_HOME=/u/.agentdove2 x", "/u/.agentdove/bin/agentdove mcp", "AGENTDOVE_HOME=/u/.agentdove.old", ""] {
+            assert!(!names_dir(t, h), "{t}");
+        }
+        assert!(!names_dir("anything", ""));
+    }
 
     #[test]
     fn codex_approvals_for_self_confirmed_tools() {

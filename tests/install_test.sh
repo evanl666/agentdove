@@ -22,6 +22,7 @@ cleanup() {
     [ -S "$T/mac/agentdove.sock" ] && AGENTDOVE_HOME="$T/mac" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1
     [ -S "$T/home/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/home/.agentdove" "$T/home/.local/bin/agentdove" stop >/dev/null 2>&1
     [ -S "$T/plughome/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/plughome/.agentdove" "$T/plughome/.local/bin/agentdove" stop >/dev/null 2>&1
+    [ -S "$T/autohome/second/agentdove.sock" ] && AGENTDOVE_HOME="$T/autohome/second" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1
     true
 }
 trap cleanup EXIT
@@ -104,7 +105,7 @@ LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev
 ! grep -q "agentdove" "$H/.codex/config.toml" 2>/dev/null && ok "uninstall removes agentdove from Codex's config" || bad "codex config after uninstall: $(cat "$H/.codex/config.toml")"
 # A plugin left behind starts agentdove again: it must not reconnect the agents
 # the user disconnected.
-(sleep 20) | env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" \
+(sleep 20) | env "${UNSET[@]}" -u AGENTDOVE_HOME HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" \
     AGENTDOVE_NO_AUTOSTART=1 "$T/agentdove-installed" mcp >/dev/null 2>&1
 LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev/null && LEFT+=" ${a%%:*}"; done
 [ -z "$LEFT" ] && ! grep -q "agentdove" "$H/.codex/config.toml" 2>/dev/null && ok "after uninstall, a plugin starting agentdove does not reconnect the agents" || bad "reconnected after uninstall:$LEFT"
@@ -185,6 +186,21 @@ if [ ${#AGENTS[@]} -gt 0 ]; then
     (sleep 20) | PR "$T/agentdove-installed" mcp >/dev/null 2>&1
     ! grep -Eq "agentdove'? hook" "$P/.codex/hooks.json" 2>/dev/null && ok "after uninstall --purge, a plugin starting agentdove does not reconnect the agents" || bad "reconnected after purge"
 fi
+# --- 1c. only the default home connects the agents on its own ---------------
+if command -v codex >/dev/null; then
+    Q="$T/autohome"; mkdir -p "$Q/.codex" "$Q/.copilot" "$Q/proj"
+    QR() { (cd "$Q/proj" && env "${UNSET[@]}" -u AGENTDOVE_HOME -u AGENTDOVE_NO_AUTOSETUP HOME="$Q" CODEX_HOME="$Q/.codex" COPILOT_HOME="$Q/.copilot" \
+        AGENTDOVE_NO_AUTOSTART=1 AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 "$@"); }
+    (sleep 20) | QR env AGENTDOVE_HOME="$Q/other" "$T/agentdove-installed" mcp >/dev/null 2>&1
+    ! grep -q agentdove "$Q/.codex/config.toml" 2>/dev/null && ok "agentdove started with its own AGENTDOVE_HOME leaves the agents alone" || bad "a custom home connected the agents: $(cat "$Q/.codex/config.toml")"
+    (sleep 30) | QR "$T/agentdove-installed" mcp >/dev/null 2>&1
+    grep -q "mcp_servers.agentdove" "$Q/.codex/config.toml" 2>/dev/null && ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && ok "the first start of agentdove's MCP server (as a plugin runs it) connects the agents" || bad "no autosetup: $(cat "$Q/.codex/config.toml" 2>&1)"
+    OUT=$(QR env AGENTDOVE_HOME="$Q/second" "$T/agentdove-installed" share "$Q/proj" --name p --no-invite 2>&1)
+    ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && ! grep -q "$Q/second" "$Q/.codex/hooks.json" 2>/dev/null && grep -q "Codex uses another agentdove home" <<<"$OUT" \
+        && ok "share in a second home does not take the agents from the first" || bad "a second home took Codex: $OUT"
+    QR env AGENTDOVE_HOME="$Q/second" "$T/agentdove-installed" stop >/dev/null 2>&1
+fi
+
 after=""; for f in "${REAL[@]}"; do [ -f "$f" ] && after+="$(sha "$f")"; done
 [ "$before" = "$after" ] && ok "real agent configs untouched" || bad "REAL AGENT CONFIGS CHANGED"
 BAD=$(AGENTDOVE_DOWNLOAD_BASE="$LOCAL/nope" sh "$ROOT/install.sh" 2>&1); [ $? -ne 0 ] && grep -q "download failed" <<<"$BAD" && ok "clear error when download fails" || bad "download failure: $BAD"

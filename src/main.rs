@@ -1555,8 +1555,12 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             // through their agent): connect this machine's agents once, as
             // `share`/`join` do (hooks, local-copy access), in the background
             // (it runs their CLIs; nothing may reach stdout, the MCP channel).
-            // Never after the user disconnected their agents on purpose.
+            // Never after the user disconnected their agents on purpose, and
+            // only for the default home: a server started with its own
+            // AGENTDOVE_HOME (a second identity, a project's config, a test)
+            // must not point the user's agents at that home.
             if !env_flag("AGENTDOVE_NO_AUTOSETUP")
+                && std::env::var_os("AGENTDOVE_HOME").is_none()
                 && config::load_config(&paths).is_ok_and(|c| !c.agents_connected && !c.disconnected)
             {
                 let p = paths.clone();
@@ -2852,6 +2856,17 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
                 found = true;
                 lines.push(format!("✓ {} can use agentdove (through its agentdove plugin)", agent.display()));
                 lines.extend(plugin_hook_line(agent, paths));
+            }
+            // Switching an agent to another agentdove home is for an explicit
+            // `setup`, never a side effect of `share`, `join` or a first start.
+            setup::State::Outdated if !force && setup::registered_elsewhere(agent, paths) => {
+                found = true;
+                lines.push(format!(
+                    "- {} uses another agentdove home; to use this one instead: {} setup {}",
+                    agent.display(),
+                    setup::cli(),
+                    agent.id()
+                ));
             }
             setup::State::NotConfigured | setup::State::Outdated | setup::State::Plugin { duplicate: true } => {
                 found = true;

@@ -1618,6 +1618,7 @@ wait_synced xb docs && [ -e "$M/plan.md" ] && ok "local copy appears after joini
 [ "$(perm "$M/plan.md")" = "444" ] && [ "$(perm "$T/xb/mirror")" = "700" ] && ok "local copy is read-only, root private" || bad "copy perms $(perm "$M/plan.md") $(perm "$T/xb/mirror")"
 expect_out "copy notice in the inbox" "read-only copy of xalice's 'docs' is now at" mx xb inbox --peek
 expect_out "list_shares shows the description and copy" "launch plan and specs" mcpx xb mcp_check 1 list_shares '{"peer":"xalice"}'
+expect_out "own list_shares says secret files are never shared" "peers never see secret files" mcpx xa mcp_check 1 list_shares '{}'
 expect_out "overview shows what is shared with you" "Shared with you" mx xb
 echo "launch moved to March 10" >"$X/docs/plan.md"; rm "$X/docs/sub/deep.txt"
 mx xb mirror sync >/dev/null 2>&1
