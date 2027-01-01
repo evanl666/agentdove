@@ -3725,8 +3725,13 @@ async fn update(paths: &Paths) -> Result<()> {
 
 /// Files and folders agentdove creates in its home.
 fn is_ours(name: &str) -> bool {
-    matches!(name, "secret.key" | "config.json" | "agentdove.sock" | "daemon.lock" | "hook.lock" | "backups" | "received" | "outbox")
-        || ["state.db", "daemon.log"].iter().any(|p| name == *p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}.")))
+    matches!(
+        name,
+        "secret.key" | "config.json" | "agentdove.sock" | "daemon.lock" | "hook.lock" | "backups" | "received" | "outbox"
+            | "mirror" | "responder" | "autosetup.lock"
+    ) || ["state.db", "daemon.log", "hook-stops.json"]
+        .iter()
+        .any(|p| name == *p || name.starts_with(&format!("{p}-")) || name.starts_with(&format!("{p}.")))
 }
 
 /// Refuses to purge a folder that holds anything agentdove did not create
@@ -3765,6 +3770,7 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     if autostart::disable(paths)? {
         println!("✓ Removed the login item");
     }
+    let mut plugin_left = false;
     for agent in setup::ALL {
         if !agent.installed() {
             continue;
@@ -3781,6 +3787,7 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
             Err(e) => println!("! {}: {}", agent.display(), clean_text(&format!("{e:#}"), 600)),
         }
         if let Some(id) = setup::plugin(agent, paths) {
+            plugin_left = true;
             println!(
                 "! {} still has the agentdove plugin, which would start agentdove again; remove it with: {}",
                 agent.display(),
@@ -3788,8 +3795,9 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
             );
         }
     }
-    if let Ok(mut cfg) = config::load_config(paths) {
-        if cfg.agents_connected && !purge {
+    // A plugin starting agentdove again must not reconnect the agents.
+    if !purge {
+        if let Ok(mut cfg) = config::load_config(paths) {
             cfg.agents_connected = false;
             cfg.disconnected = true;
             let _ = config::save_config(paths, &cfg);
@@ -3809,6 +3817,14 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
             }
             std::fs::remove_dir(home)?;
             println!("✓ Deleted {} (identity, peers, settings)", home.display());
+        }
+        // Only a note that the agents were disconnected on purpose, for a
+        // plugin that would start agentdove again.
+        if plugin_left {
+            let cfg = config::Config { name: config::default_name(), disconnected: true, ..Default::default() };
+            if config::save_config(paths, &cfg).is_ok() {
+                println!("  (kept only a note in {} so the remaining plugin does not reconnect your agents)", home.display());
+            }
         }
     } else {
         println!("Your identity and peers are kept in {} (delete with --purge).", paths.home.display());

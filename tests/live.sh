@@ -1769,6 +1769,7 @@ wait_gone "$M" && ok "revoking access removes the local copy" || bad "copy kept 
 mx xb mirror off >/dev/null 2>&1
 wait_gone "$T/xb/mirror/xalice" && ok "turning copies off removes them" || bad "copies kept after off"
 mx xa stop >/dev/null 2>&1; mx xb stop >/dev/null 2>&1
+expect_out "uninstall --purge deletes a home with local copies and hook state" "✓ Deleted" mx xb uninstall --purge
 
 section "automatic replies: an idle agent still answers"
 Y="$T/y"; rm -rf "$Y"; mkdir -p "$Y/docs" "$Y/other"

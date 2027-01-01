@@ -176,6 +176,14 @@ if [ ${#AGENTS[@]} -gt 0 ]; then
     fi
     OUT=$(PR agentdove uninstall 2>&1)
     [ "$(grep -c "still has the agentdove plugin" <<<"$OUT")" = ${#AGENTS[@]} ] && ok "uninstall explains how to remove the plugins" || bad "uninstall with plugins: $OUT"
+    # Purge too (setup made a folder for local copies), with the plugins left.
+    cp "$T/agentdove-installed" "$P/.local/bin/agentdove"
+    PR agentdove setup >/dev/null 2>&1
+    OUT=$(PR agentdove uninstall --purge 2>&1)
+    grep -q "✓ Deleted" <<<"$OUT" && ok "uninstall --purge deletes a home with a local-copies folder" || bad "purge: $OUT"
+    grep -q "kept only a note" <<<"$OUT" && ok "...keeping only a note while a plugin is left" || bad "purge note: $OUT"
+    (sleep 20) | PR "$T/agentdove-installed" mcp >/dev/null 2>&1
+    ! grep -Eq "agentdove'? hook" "$P/.codex/hooks.json" 2>/dev/null && ok "after uninstall --purge, a plugin starting agentdove does not reconnect the agents" || bad "reconnected after purge"
 fi
 after=""; for f in "${REAL[@]}"; do [ -f "$f" ] && after+="$(sha "$f")"; done
 [ "$before" = "$after" ] && ok "real agent configs untouched" || bad "REAL AGENT CONFIGS CHANGED"
