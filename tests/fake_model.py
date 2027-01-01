@@ -26,7 +26,7 @@ import sys
 log, args = sys.argv[1], sys.argv[2:]
 prompt = sys.stdin.read()
 with open(log, "a") as f:
-    f.write(json.dumps({"args": args, "cwd": os.getcwd(), "env": sorted(os.environ), "prompt": prompt}) + "\n")
+    f.write(json.dumps({"args": args, "cwd": os.getcwd(), "files": os.listdir("."), "env": sorted(os.environ), "prompt": prompt}) + "\n")
 # A log named broken*: answer with something that is not Claude Code's JSON.
 if os.path.basename(log).startswith("broken"):
     print("this is not json")

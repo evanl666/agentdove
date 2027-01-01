@@ -472,10 +472,11 @@ A task's status only moves forward, so a replayed or delayed update cannot undo 
 outcome.
 
 **Automatic replies.** The model that drafts them gets no tools, no MCP servers, no
-hooks, no settings and an empty working folder; it sees only that peer's messages (as
-untrusted text), your conversation with that peer and what you share with that peer,
-and files from those shares only as agentdove reads them for that peer (same sandbox,
-exclusions and access checks). A file named as `@path` in a message is not opened
+hooks, no settings and an empty temporary folder; agentdove gives it only that peer's
+messages (as untrusted text), your conversation with that peer and what you share with
+that peer, and files from those shares only as agentdove reads them for that peer (same
+sandbox, exclusions and access checks). Claude Code itself adds the date, its model and
+the kind of system it runs on, which the model is told to keep to itself. A file named as `@path` in a message is not opened
 either: Claude Code would put it into the prompt by itself, so no `@` reaches it and
 its settings deny reading files. agentdove, not the model, sends the reply, and only to
 that peer. Budgets (4 per peer an hour, 20 a day) bound what a peer can make it spend.

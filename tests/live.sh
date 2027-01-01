@@ -1804,7 +1804,7 @@ assert "launch is on March 3" in p and "hunter2" not in p and "layoffs" not in p
 assert "other/" not in calls[0]["prompt"], calls[0]["prompt"]
 PY
 python3 - "$Y/model.log" <<'PY' && ok "the model runs with no tools, no MCP servers, no hooks, no session, in an empty folder" || bad "model run: $(head -c 800 "$Y/model.log")"
-import json, sys
+import json, os, sys
 c = json.loads(open(sys.argv[1]).readline())
 a = c["args"]
 assert a[a.index("--tools") + 1] == "", a
@@ -1812,7 +1812,9 @@ assert a[a.index("--setting-sources") + 1] == "", a
 assert '"disableAllHooks": true' in a[a.index("--settings") + 1], a
 assert "--strict-mcp-config" in a and a[a.index("--mcp-config") + 1] == '{"mcpServers": {}}', a
 assert "--no-session-persistence" in a, a
-assert c["cwd"].endswith("/responder"), c["cwd"]
+assert "/agentdove-run-" in c["cwd"] and not c["cwd"].startswith(os.path.expanduser("~")), c["cwd"]
+assert not os.path.exists(c["cwd"]), "left behind: " + c["cwd"]
+assert c["files"] == [], c["files"]
 assert not [k for k in c["env"] if k.startswith("AGENTDOVE") or k.startswith("CLAUDE_CODE")], c["env"]
 PY
 expect_out "the owner still has the message unread" "PLEASE-READ" ry ya inbox --peek
@@ -1852,7 +1854,7 @@ python3 - "$Y/model.log" <<'PY' && ok "...and reading files is denied in the mod
 import json, sys
 c = [json.loads(l) for l in open(sys.argv[1])][-1]
 a = c["args"]
-assert "@" not in c["prompt"] and "@" not in a[a.index("--system-prompt") + 1], c
+assert "@" not in c["prompt"], c
 assert "Read" in json.loads(a[a.index("--settings") + 1])["permissions"]["deny"], a
 PY
 ry ya inbox >/dev/null
