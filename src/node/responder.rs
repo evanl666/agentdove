@@ -95,7 +95,9 @@ impl Node {
         let cmd = self.responder_cmd();
         let t = now();
         let db = self.db();
-        let today = db.auto_runs_since(None, t - 86400, "answered").unwrap_or(0);
+        // The daily limit counts every run that called the model.
+        let today = db.auto_model_runs_since(None, t - 86400).unwrap_or(0);
+        let answered = db.auto_runs_since(None, t - 86400, "answered").unwrap_or(0);
         let names: std::collections::HashMap<String, String> =
             db.contacts().unwrap_or_default().into_iter().map(|c| (c.id, c.name)).collect();
         let recent: Vec<Value> = db
@@ -110,6 +112,7 @@ impl Node {
             "agent": cmd.map(|c| c.display().to_string()),
             "model": model(&cfg),
             "today": today,
+            "answered_today": answered,
             "daily": cfg.responder_daily.unwrap_or(DAILY),
             "grace_secs": grace(),
             "recent": recent,
@@ -416,6 +419,8 @@ impl Node {
                 "HOME" | "USER" | "LOGNAME" | "LANG" | "LC_ALL" | "TMPDIR" | "SHELL" | "XDG_CONFIG_HOME" | "CLAUDE_CONFIG_DIR"
                     | "NODE_EXTRA_CA_CERTS" | "SSL_CERT_FILE" | "SSL_CERT_DIR" | "CLOUD_ML_REGION" | "GOOGLE_APPLICATION_CREDENTIALS"
                     | "CLAUDE_CODE_USE_BEDROCK" | "CLAUDE_CODE_USE_VERTEX" | "CLAUDE_CODE_USE_FOUNDRY"
+                    | "CLAUDE_CODE_OAUTH_TOKEN" | "CLAUDE_CODE_CLIENT_CERT" | "CLAUDE_CODE_CLIENT_KEY"
+                    | "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE" | "CLAUDE_CODE_SKIP_BEDROCK_AUTH" | "CLAUDE_CODE_SKIP_VERTEX_AUTH"
             ) || k.to_ascii_uppercase().ends_with("_PROXY")
                 || k.starts_with("ANTHROPIC_")
                 || k.starts_with("AWS_")

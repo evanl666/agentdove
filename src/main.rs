@@ -624,9 +624,10 @@ fn print_responder(v: &Value) {
                 clean_text(v["model"].as_str().unwrap_or("haiku"), 60)
             );
             println!(
-                "Today: {} of at most {} (and 4 per peer an hour). Turn them off: {cli} responder off",
+                "Today: {} run(s) of at most {} ({} answered; at most 4 per peer an hour). Turn them off: {cli} responder off",
                 v["today"].as_i64().unwrap_or(0),
-                v["daily"].as_i64().unwrap_or(20)
+                v["daily"].as_i64().unwrap_or(20),
+                v["answered_today"].as_i64().unwrap_or(0)
             );
         }
     }
@@ -1554,7 +1555,10 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
             // through their agent): connect this machine's agents once, as
             // `share`/`join` do (hooks, local-copy access), in the background
             // (it runs their CLIs; nothing may reach stdout, the MCP channel).
-            if !env_flag("AGENTDOVE_NO_AUTOSETUP") && config::load_config(&paths).is_ok_and(|c| !c.agents_connected) {
+            // Never after the user disconnected their agents on purpose.
+            if !env_flag("AGENTDOVE_NO_AUTOSETUP")
+                && config::load_config(&paths).is_ok_and(|c| !c.agents_connected && !c.disconnected)
+            {
                 let p = paths.clone();
                 std::thread::spawn(move || {
                     let lock = p.home.join("autosetup.lock");
@@ -2268,6 +2272,8 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 for m in list {
                     let who = if m["kind"] == json!("notice") {
                         "note".to_string()
+                    } else if m["direction"] == json!("out") && m["auto"] == json!(true) {
+                        format!("automatic reply to {} (drafted by your agent while you were away)", s(&m["to"]))
                     } else if m["direction"] == json!("out") {
                         format!("you → {}", s(&m["to"]))
                     } else {
@@ -2880,6 +2886,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     }
     if let Ok(mut cfg) = config::load_config(paths) {
         cfg.agents_connected = true;
+        cfg.disconnected = false;
         // Automatic replies run Claude Code from the daemon, whose PATH at
         // login is minimal: remember where it is.
         if let Some(claude) = agentdove::node::responder::find_claude() {
@@ -3046,6 +3053,7 @@ fn cmd_setup(paths: &Paths, agents: Vec<String>, remove: bool, dry_run: bool, ho
         // `share`/`join` connect agents automatically until this is set.
         let mut cfg = config::load_config(paths)?;
         cfg.agents_connected = !remove;
+        cfg.disconnected = remove;
         config::save_config(paths, &cfg)?;
     }
     if failed > 0 {
@@ -3783,6 +3791,7 @@ async fn uninstall(paths: &Paths, purge: bool) -> Result<()> {
     if let Ok(mut cfg) = config::load_config(paths) {
         if cfg.agents_connected && !purge {
             cfg.agents_connected = false;
+            cfg.disconnected = true;
             let _ = config::save_config(paths, &cfg);
         }
     }

@@ -102,6 +102,12 @@ LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev
 [ -z "$LEFT" ] && ok "uninstall removes the hooks" || bad "hooks left after uninstall:$LEFT"
 ! grep -q "agentdove" "$H/.claude/settings.json" 2>/dev/null && ok "uninstall removes the local-copy access from Claude Code" || bad "claude settings after uninstall: $(cat "$H/.claude/settings.json")"
 ! grep -q "agentdove" "$H/.codex/config.toml" 2>/dev/null && ok "uninstall removes agentdove from Codex's config" || bad "codex config after uninstall: $(cat "$H/.codex/config.toml")"
+# A plugin left behind starts agentdove again: it must not reconnect the agents
+# the user disconnected.
+(sleep 20) | env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" \
+    AGENTDOVE_NO_AUTOSTART=1 "$T/agentdove-installed" mcp >/dev/null 2>&1
+LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev/null && LEFT+=" ${a%%:*}"; done
+[ -z "$LEFT" ] && ! grep -q "agentdove" "$H/.codex/config.toml" 2>/dev/null && ok "after uninstall, a plugin starting agentdove does not reconnect the agents" || bad "reconnected after uninstall:$LEFT"
 
 # --- 1b. agents that already have agentdove another way ---------------------
 P="$T/plughome"; mkdir -p "$P/.codex" "$P/.copilot" "$P/.local/bin" "$P/proj"

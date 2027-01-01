@@ -107,6 +107,10 @@ pub struct Config {
     /// Automatic replies a day at most (default 20).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub responder_daily: Option<u32>,
+    /// The user disconnected agentdove from their agents (`setup --remove`,
+    /// `uninstall`): a plugin starting agentdove must not connect them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disconnected: bool,
 }
 
 /// The proxy to reach relays through and where it was configured, plus
