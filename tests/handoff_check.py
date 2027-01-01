@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 
 BIN, T, SENDER, RECEIVER, RECEIVER_NAME, SENDER_NAME = sys.argv[1:7]
@@ -99,8 +100,16 @@ def call(tool, **args):
 request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
 proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
 proc.stdin.flush()
-res, text = call("inbox")
-m = re.search(r'open_handoff\(message_id="([^"]+)"\)', text)
+# A handoff the CLI queued (the peer was not reachable at that moment)
+# arrives a little later.
+text = ""
+for _ in range(60):
+    res, got = call("inbox")
+    text += got
+    m = re.search(r'open_handoff\(message_id="([^"]+)"\)', text)
+    if m:
+        break
+    time.sleep(1)
 check("inbox points at open_handoff", m, text)
 res, text = call("open_handoff", message_id=m.group(1) if m else "x")
 check("open_handoff succeeds", not res.get("isError"), text)

@@ -1609,7 +1609,9 @@ mx xa share "$X/docs" --name docs --about "launch plan and specs" --no-invite >/
 CODE=$(mx xa --json invite --share docs | js "d['code']")
 mx xb join "$CODE" >/dev/null 2>&1 && ok "autonomy: bob joined" || bad "autonomy: join"
 M="$T/xb/mirror/xalice/docs"
-wait_file "$M/plan.md" && ok "local copy appears after joining" || bad "no local copy: $(ls -R "$T/xb/mirror" 2>&1)"
+synced() { mx "$1" --json mirror 2>/dev/null | js "any(c['share'] == '$2' and c['state'] == 'ok' for c in d['copies'])" 2>/dev/null | grep -q True; }
+wait_synced() { for _ in $(seq 1 90); do synced "$1" "$2" && return 0; sleep 0.5; done; return 1; }
+wait_synced xb docs && [ -e "$M/plan.md" ] && ok "local copy appears after joining" || bad "no local copy: $(ls -R "$T/xb/mirror" 2>&1)"
 [ "$(cat "$M/plan.md" 2>/dev/null)" = "launch is on March 3" ] && [ "$(cat "$M/sub/deep.txt" 2>/dev/null)" = deep ] && ok "local copy has the files" || bad "copy content"
 [ ! -e "$M/.env" ] && ok "local copy leaves out secret files" || bad ".env copied"
 [ "$(perm "$M/plan.md")" = "444" ] && [ "$(perm "$T/xb/mirror")" = "700" ] && ok "local copy is read-only, root private" || bad "copy perms $(perm "$M/plan.md") $(perm "$T/xb/mirror")"
@@ -1622,9 +1624,10 @@ mx xb mirror sync >/dev/null 2>&1
 chmod u+w "$M/plan.md" && echo tampered >"$M/plan.md"
 mx xb mirror sync >/dev/null 2>&1
 [ "$(cat "$M/plan.md")" = "launch moved to March 10" ] && ok "a changed copy is restored" || bad "tamper kept: $(cat "$M/plan.md")"
-N=$(sq "$T/xa/agentdove.db" "select count(*) from audit")
+N=$(sq "$T/xa/state.db" "select count(*) from audit")
 mx xb mirror sync >/dev/null 2>&1; mx xb mirror sync >/dev/null 2>&1
-[ "$(sq "$T/xa/agentdove.db" "select count(*) from audit")" = "$N" ] && ok "unchanged syncs leave no audit entries at the owner" || bad "audit grew on unchanged sync"
+N2=$(sq "$T/xa/state.db" "select count(*) from audit")
+[[ "$N" =~ ^[0-9]+$ ]] && [ "$N" -gt 0 ] && [ "$N2" = "$N" ] && ok "unchanged syncs leave no audit entries at the owner" || bad "audit on unchanged sync: $N -> $N2"
 
 section "autonomy: hooks keep a working agent up to date"
 mx xa send xbob "status of the launch? HOOKBODY1" >/dev/null
