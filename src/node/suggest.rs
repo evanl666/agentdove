@@ -98,7 +98,7 @@ impl Node {
             match self.ask_user(text, &["Don't share", "Share"]).await {
                 Consent::Yes => {}
                 Consent::No => return Ok(json!({"status": "declined", "note": "your user chose not to share it"})),
-                Consent::Unanswered => {
+                Consent::Unanswered | Consent::Busy => {
                     return self.suggest(&f, peer_id.as_deref().unwrap_or(""), who.as_deref().unwrap_or(""), mode, &about, &reason);
                 }
             }

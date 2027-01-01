@@ -28,7 +28,13 @@ pub enum Consent {
     No,
     /// No dialog could be shown, or nobody answered in time.
     Unanswered,
+    /// Another agentdove question is on the screen: this one was not asked.
+    Busy,
 }
+
+/// What an agent is told when its question could not be shown.
+const BUSY: &str = "agentdove is already showing your user another question, so it did not ask about this \
+                    (nothing was decided); ask again once they have answered it";
 
 impl Node {
     /// Asks the user with the native dialog; `buttons` = [no, yes].
@@ -38,7 +44,7 @@ impl Node {
         }
         // One question at a time; another one waits for the user instead.
         let Ok(_guard) = self.dialog_lock.try_lock() else {
-            return Consent::Unanswered;
+            return Consent::Busy;
         };
         match notify::dialog("agentdove: your agent asks", text, &buttons[..], Duration::from_secs(DIALOG_SECS)).await {
             Some(b) if b == buttons[1] => Consent::Yes,
@@ -63,6 +69,7 @@ impl Node {
             Consent::Yes => Ok(()),
             Consent::No => bail!("your user said no"),
             Consent::Unanswered => bail!("{waiting}"),
+            Consent::Busy => bail!("{BUSY}"),
         }
     }
 }

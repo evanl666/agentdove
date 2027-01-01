@@ -1707,7 +1707,7 @@ grep -q "ad2" <<<"$OUT" && bad "create_invite without a confirmation returned a 
 grep -q "ad2" <<<"$(mcpx xb claude-code 2.1.199 create_invite '{"share":"plans"}')" && ok "create_invite with a confirmation gives a code" || bad "claude invite"
 TID=$(mx xa --json task send xbob "summarize the plans" | js "d['id']")
 for _ in $(seq 1 20); do mx xb --json tasks 2>/dev/null | grep -q "$TID" && break; sleep 0.5; done
-expect_out "the agent learns of a task request" "asks your agent to do a task \\(task $TID" mx xb inbox --peek
+expect_out "the agent learns of a task request" "xalice asks your agent to do a task" mx xb inbox --peek
 expect_no_out "...but not its text" "summarize the plans" mx xb inbox --peek
 OUT=$(mcpx xb mcp_check 1 accept_task "{\"id\":\"$TID\"}")
 grep -qi "waits for your user\|pending\|not confirmed" <<<"$OUT" && ok "accept_task without a confirmation waits" || bad "accept_task: $OUT"
@@ -1749,6 +1749,15 @@ if [ "$(uname)" = Darwin ]; then
     sleep 8
     ! mx xb share ls 2>/dev/null | grep -q dlg4 && ok "a decision whose tool call timed out is not carried out" || bad "late yes shared it: $OUT"
     ! pgrep -f "$X/fakebin/osascript" >/dev/null && ok "its dialog is closed" || bad "dialog still open"
+    # Cancelled the way clients do it (notifications/cancelled; the server keeps running).
+    mkdir -p "$X/dlg5"
+    MCP_CALL_CANCEL=2 MCP_CALL_LINGER=10 mcpx xb mcp_check 1 share_folder "{\"folder\":\"$X/dlg5\",\"peer\":\"xalice\",\"about\":\"DIALOGTEST cancelled\"}" >/dev/null
+    ! mx xb share ls 2>/dev/null | grep -q dlg5 && ok "a decision the agent's client cancelled is not carried out" || bad "cancelled call still shared dlg5"
+    # Another agentdove question on screen: the agent is told so (nothing decided).
+    mx xa task send xbob "DIALOGTEST busy check" >/dev/null; sleep 2
+    OUT=$(mcpx xb mcp_check 1 create_invite '{}')
+    grep -q "already showing your user another question" <<<"$OUT" && ok "while another question is open, the agent is told so" || bad "busy: $OUT"
+    sleep 6
 fi
 GID=$(mx xa --json grants | js "[g['id'] for g in d['issued'] if g['share']=='docs'][0]")
 mx xa revoke "$GID" >/dev/null 2>&1

@@ -1409,15 +1409,16 @@ impl AgentDoveMcp {
             None if Path::new(&a.folder).is_absolute() => PathBuf::from(&a.folder),
             None => self.workdir.join(&a.folder),
         };
+        // Cancelled (Esc, the client's timeout): agentdove's question closes.
         ok(self
-            .call(Ctl::ShareFolder {
+            .call_ct(Ctl::ShareFolder {
                 folder: folder.to_string_lossy().into_owned(),
                 peer: a.peer,
                 write: matches!(a.mode, AccessMode::Write),
                 about: a.about,
                 reason: a.reason,
                 confirmed: Some(confirmed),
-            })
+            }, &ctx)
             .await?)
     }
 
@@ -1428,7 +1429,7 @@ impl AgentDoveMcp {
     async fn grant_access(&self, Parameters(a): Parameters<GrantArgs>, ctx: rmcp::service::RequestContext<RoleServer>) -> Result<CallToolResult, String> {
         let confirmed = self.confirmed(&ctx);
         ok(self
-            .call(Ctl::Grant { peer: a.peer, share: a.share, mode: a.mode.mode(), expires_secs: None, confirmed: Some(confirmed) })
+            .call_ct(Ctl::Grant { peer: a.peer, share: a.share, mode: a.mode.mode(), expires_secs: None, confirmed: Some(confirmed) }, &ctx)
             .await?)
     }
 
@@ -1467,7 +1468,7 @@ impl AgentDoveMcp {
             ));
         }
         let mode = (a.mode.as_str() == "read" && asked == "write").then_some(Mode::Read);
-        ok(self.call(Ctl::Decide { id: a.id, approve: true, mode, expires_secs: None, confirmed: Some(confirmed) }).await?)
+        ok(self.call_ct(Ctl::Decide { id: a.id, approve: true, mode, expires_secs: None, confirmed: Some(confirmed) }, &ctx).await?)
     }
 
     #[tool(
@@ -1482,9 +1483,12 @@ impl AgentDoveMcp {
         description = "Accept a peer's task request (id from `requests`): its text then comes to you as a task, marked as written by them. Tell your user what the task asks and call it when they want it done: agentdove's dialog shows them the whole text to confirm (where there is no dialog, it waits for them in `agentdove ui`).",
         annotations(read_only_hint = false, destructive_hint = true, open_world_hint = true)
     )]
-    async fn accept_task(&self, Parameters(a): Parameters<IdArgs>) -> Result<CallToolResult, String> {
+    async fn accept_task(&self, Parameters(a): Parameters<IdArgs>, ctx: rmcp::service::RequestContext<RoleServer>) -> Result<CallToolResult, String> {
         // Always agentdove's dialog: it shows the user the whole text.
-        ok_untrusted("accepted task; its text was written by the peer", self.call(Ctl::TaskAccept { id: a.id, confirmed: Some(false) }).await?)
+        ok_untrusted(
+            "accepted task; its text was written by the peer",
+            self.call_ct(Ctl::TaskAccept { id: a.id, confirmed: Some(false) }, &ctx).await?,
+        )
     }
 
     #[tool(
@@ -1505,7 +1509,7 @@ impl AgentDoveMcp {
         let ttl = i64::from(a.hours.unwrap_or(24).clamp(1, 24 * 30)) * 3600;
         let mode = a.share.as_ref().map(|_| a.mode.as_ref().map(AccessMode::mode).unwrap_or(Mode::Read));
         ok(self
-            .call(Ctl::Invite { share: a.share, mode, ttl_secs: ttl, label: None, uses: 1, grant_secs: None, confirmed: Some(confirmed) })
+            .call_ct(Ctl::Invite { share: a.share, mode, ttl_secs: ttl, label: None, uses: 1, grant_secs: None, confirmed: Some(confirmed) }, &ctx)
             .await?)
     }
 
@@ -1515,7 +1519,7 @@ impl AgentDoveMcp {
     )]
     async fn join(&self, Parameters(a): Parameters<JoinArgs>, ctx: rmcp::service::RequestContext<RoleServer>) -> Result<CallToolResult, String> {
         let confirmed = self.confirmed(&ctx);
-        ok(self.call(Ctl::Join { code: a.code, as_name: a.name, confirmed: Some(confirmed) }).await?)
+        ok(self.call_ct(Ctl::Join { code: a.code, as_name: a.name, confirmed: Some(confirmed) }, &ctx).await?)
     }
 
     #[tool(

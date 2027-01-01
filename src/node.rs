@@ -1030,10 +1030,10 @@ impl Node {
         // Peer-written text (the reason) is kept out of the trusted notice body.
         let cli = crate::setup::cli();
         let body = format!(
-            "{peer_name} asks for {} access to your share '{}' (request {}; the requests tool shows their stated \
-             reason). Your user decides: tell them, and if they want it, approve_request (they confirm it) or \
+            "{peer_name} asks for {} access to your share '{}' (the requests tool shows the request and their \
+             stated reason). Your user decides: tell them, and if they want it, approve_request (they confirm it) or \
              deny_request. They may also answer agentdove's dialog or use `{cli} ui`.",
-            req.mode, req.share, req.id
+            req.mode, req.share
         );
         self.local_notice(
             peer,

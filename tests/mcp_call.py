@@ -62,6 +62,24 @@ if os.environ.get("MCP_CALL_TIMEOUT"):
     timer.daemon = True
     timer.start()
 
+# MCP_CALL_CANCEL: cancel the tool call after that many seconds the way a
+# client does (notifications/cancelled; Esc, or its own timeout), keep the
+# server running a while longer, then stop.
+if os.environ.get("MCP_CALL_CANCEL"):
+    import threading
+    import time
+
+    def cancel():
+        send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": next_id, "reason": "timeout"}})
+        time.sleep(float(os.environ.get("MCP_CALL_LINGER", "10")))
+        proc.kill()
+        print(json.dumps({"error": True, "text": "cancelled"}), flush=True)
+        os._exit(0)
+
+    canceller = threading.Timer(float(os.environ["MCP_CALL_CANCEL"]), cancel)
+    canceller.daemon = True
+    canceller.start()
+
 try:
     if STATELESS:
         init = request("server/discover")

@@ -252,6 +252,16 @@ fn activity_of(ctl: &Ctl) -> Option<Activity> {
     }
 }
 
+/// Carries out what the user confirmed even if the agent's call is cancelled
+/// meanwhile (only the wait for their answer is): a pairing or decision cut
+/// in half would leave the two machines disagreeing.
+async fn to_the_end<F>(f: F) -> Result<Value>
+where
+    F: std::future::Future<Output = Result<Value>> + Send + 'static,
+{
+    tokio::spawn(f).await.map_err(|e| anyhow!("{e}"))?
+}
+
 async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
     match ctl {
         Ctl::Status => {
@@ -768,7 +778,8 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 )
             };
             node.consent(confirmed, text, &["Don't create", "Create code"], "no invite: your user did not confirm it (they can make one in `agentdove ui` or with `agentdove invite`)").await?;
-            node.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await
+            let n = node.clone();
+            to_the_end(async move { n.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await }).await
         }
         Ctl::Join { code, as_name, confirmed } => {
             let text = || {
@@ -777,7 +788,8 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     .to_string()
             };
             node.consent(confirmed, text, &["Don't pair", "Pair"], "not paired: your user did not confirm it (they can run `agentdove join <code>` themselves)").await?;
-            node.join(&code, as_name).await
+            let n = node.clone();
+            to_the_end(async move { n.join(&code, as_name).await }).await
         }
         Ctl::Decide {
             id,
@@ -794,8 +806,8 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                 );
                 node.consent(confirmed, || text, &["Not now", "Approve"], &waiting).await?;
             }
-            node.decide(&id, approve, mode, expires_secs.map(grant_expiry).transpose()?)
-                .await
+            let (n, expires_at) = (node.clone(), expires_secs.map(grant_expiry).transpose()?);
+            to_the_end(async move { n.decide(&id, approve, mode, expires_at).await }).await
         }
         Ctl::Grant {
             peer,

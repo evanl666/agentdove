@@ -217,7 +217,7 @@ impl Node {
         self.local_notice(
             peer,
             format!(
-                "{name} asks your agent to do a task (task {id}; the requests tool shows its text, written by them). \
+                "{name} asks your agent to do a task (the requests tool shows it, with its text, written by them). \
                  Your user decides: tell them what it asks, and if they want it done, accept_task (agentdove shows \
                  them the whole text to confirm) or decline_task."
             ),
