@@ -67,6 +67,10 @@ prints a one-line join command for the other machine.
 - **Decide on requests**: `requests` lists peers' access requests and shares
   waiting for your user. Tell your user; then `approve_request` with the id, peer,
   what and mode exactly as listed (they confirm it), or `deny_request`.
+- **Automatic replies**: when no agent session reads a peer's direct message for a
+  minute, agentdove answers it on its own (from what is shared with that peer only)
+  and leaves a notice; the message stays unread so you can follow up. If your user
+  wants them off (or on again), call `auto_replies` with `on`.
 - **Receive**: new items usually show up in your context on their own (an
   "agentdove: … new item(s)" note, or a `<channel>` event in Claude Code); they
   are already marked read. `inbox` shows new messages, files and access

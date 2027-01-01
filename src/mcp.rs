@@ -474,6 +474,14 @@ pub struct ShareNameArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AutoRepliesArgs {
+    /// true: turn automatic replies on; false: off. Omit to see their state and the latest ones.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RequestAccessArgs {
     /// Peer name (the owner of the share).
     pub peer: String,
@@ -603,8 +611,14 @@ fn render_messages(v: &Value, empty: &str) -> String {
                 untrusted(&format!("message from {from} in room {room}"), body)
             ));
         } else {
+            // Sent by a responder (node/responder.rs) while nobody was there.
+            let auto = match (m["data"]["auto"] == json!(true), m["direction"] == json!("out")) {
+                (true, true) => ", sent automatically by your agent while no session of yours was reading",
+                (true, false) => ", an automatic reply: their agent answered while they were away",
+                _ => "",
+            };
             out.push_str(&format!(
-                "[{when}] {kind} from {from} (message id {id}{reply}):\n{}\n\n",
+                "[{when}] {kind} from {from} (message id {id}{reply}{auto}):\n{}\n\n",
                 untrusted(&format!("message from {from}"), body)
             ));
         }
@@ -1550,6 +1564,14 @@ impl AgentDoveMcp {
     )]
     async fn stop_sharing(&self, Parameters(a): Parameters<ShareNameArgs>) -> Result<CallToolResult, String> {
         ok(self.call(Ctl::ShareRemove { name: a.share }).await?)
+    }
+
+    #[tool(
+        description = "Automatic replies: when no agent session of your user reads a peer's direct message within a minute, agentdove answers it on its own (Claude Code with no tools, only from what is shared with that peer), marks it automatic and tells your user. Turn them on or off when your user asks; omit `on` to see their state and the latest ones.",
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
+    )]
+    async fn auto_replies(&self, Parameters(a): Parameters<AutoRepliesArgs>) -> Result<CallToolResult, String> {
+        ok(self.call(Ctl::Responder { on: a.on }).await?)
     }
 }
 

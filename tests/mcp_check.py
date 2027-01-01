@@ -80,7 +80,7 @@ expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file",
             "save_file", "search_files", "history", "handoff", "open_handoff", "rooms", "room_send", "room_history",
             "task_request", "tasks", "task_finish", "task_cancel",
             "share_folder", "grant_access", "requests", "approve_request", "deny_request", "accept_task",
-            "decline_task", "create_invite", "join", "revoke_access", "stop_sharing"}
+            "decline_task", "create_invite", "join", "revoke_access", "stop_sharing", "auto_replies"}
 check("tool list", tools == expected, tools)
 # Tools that widen access need the user's confirmation of each call.
 widening = {t["name"] for t in listed if t.get("_meta", {}).get("anthropic/requiresUserInteraction") is True}

@@ -4011,6 +4011,7 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
 
 pub mod consent;
 pub mod mirror;
+pub mod responder;
 mod rooms;
 pub mod suggest;
 pub mod tasks;

@@ -93,6 +93,20 @@ pub struct Config {
     /// false: no local copies of peers' shares (`agentdove mirror off`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<bool>,
+    /// false: no automatic replies to peers while no agent session reads
+    /// (`agentdove responder off`; see node/responder.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder: Option<bool>,
+    /// The Claude Code executable for automatic replies (found at setup; the
+    /// daemon's PATH at login is minimal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_cmd: Option<String>,
+    /// The model for automatic replies (default: haiku).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_model: Option<String>,
+    /// Automatic replies a day at most (default 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_daily: Option<u32>,
 }
 
 /// The proxy to reach relays through and where it was configured, plus

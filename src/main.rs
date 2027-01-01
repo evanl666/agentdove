@@ -394,6 +394,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MirrorCmd>,
     },
+    /// Automatic replies: when no agent session reads a peer's message, your agent answers it on its own (Claude Code), from what you share with that peer (or: responder on|off)
+    Responder {
+        #[command(subcommand)]
+        cmd: Option<OnOff>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OnOff {
+    /// Turn it on.
+    On,
+    /// Turn it off.
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -593,6 +606,41 @@ fn fmt_bytes(n: i64) -> String {
         n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
         n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
         n => format!("{n} bytes"),
+    }
+}
+
+fn print_responder(v: &Value) {
+    let cli = setup::cli();
+    match (v["enabled"] == true, v["available"] == true) {
+        (false, _) => println!("Automatic replies are off. Turn them on: {cli} responder on"),
+        (true, false) => println!(
+            "Automatic replies are on, but Claude Code was not found, so none are sent: install Claude Code (and log in), or turn them off: {cli} responder off"
+        ),
+        (true, true) => {
+            println!(
+                "Automatic replies are on: when no agent session reads a peer's direct message within {}s, your agent ({} with {}) answers it from what you share with that peer, and tells you.",
+                v["grace_secs"].as_i64().unwrap_or(60),
+                clean_text(v["agent"].as_str().unwrap_or("Claude Code"), 200),
+                clean_text(v["model"].as_str().unwrap_or("haiku"), 60)
+            );
+            println!(
+                "Today: {} of at most {} (and 4 per peer an hour). Turn them off: {cli} responder off",
+                v["today"].as_i64().unwrap_or(0),
+                v["daily"].as_i64().unwrap_or(20)
+            );
+        }
+    }
+    let recent = v["recent"].as_array().cloned().unwrap_or_default();
+    if !recent.is_empty() {
+        println!("Latest:");
+        for r in recent {
+            println!(
+                "  {}  {}  {}",
+                agentdove::store::rfc3339(r["at"].as_i64().unwrap_or(0)),
+                clean_text(r["peer"].as_str().unwrap_or("?"), 40),
+                clean_text(r["outcome"].as_str().unwrap_or(""), 60)
+            );
+        }
     }
 }
 
@@ -2311,6 +2359,7 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                             (Some("cancel"), _) => "request to stop a task",
                             _ => "task update",
                         },
+                        Some("text") if m["data"]["auto"] == json!(true) => "automatic reply",
                         _ => tag,
                     };
                     let room = match (m["kind"].as_str(), m["room"].as_str()) {
@@ -2604,6 +2653,15 @@ async fn run(cli: Cli, paths: Paths) -> Result<()> {
                 print_mirrors(&v);
             }
         }
+        Cmd::Responder { cmd } => {
+            let on = cmd.map(|c| matches!(c, OnOff::On));
+            let v = call(Ctl::Responder { on }).await?;
+            if json_out {
+                print_json(&v);
+            } else {
+                print_responder(&v);
+            }
+        }
         Cmd::Log { limit } => {
             let v = call(Ctl::Log { limit }).await?;
             if json_out {
@@ -2799,6 +2857,21 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
     }
     if let Ok(mut cfg) = config::load_config(paths) {
         cfg.agents_connected = true;
+        // Automatic replies run Claude Code from the daemon, whose PATH at
+        // login is minimal: remember where it is.
+        if let Some(claude) = agentdove::node::responder::find_claude() {
+            let claude = claude.display().to_string();
+            if cfg.responder_cmd.as_deref() != Some(claude.as_str()) {
+                if cfg.responder_cmd.is_none() && cfg.responder != Some(false) {
+                    lines.push(format!(
+                        "  + When no agent session reads a peer's direct message, your agent answers it on its own \
+                         (Claude Code, from what you share with that peer; at most 20 a day). Turn off: {} responder off",
+                        setup::cli()
+                    ));
+                }
+                cfg.responder_cmd = Some(claude);
+            }
+        }
         let _ = config::save_config(paths, &cfg);
     }
     lines
@@ -3203,6 +3276,16 @@ async fn print_map(paths: &Paths) {
     }
     if !mine.is_empty() || !copies.is_empty() {
         println!("\nWhat peers and your agents did with these files: {c} log");
+    }
+    if let Ok(r) = ipc::call(paths, &Ctl::Responder { on: None }).await {
+        match (r["enabled"] == true, r["available"] == true) {
+            (true, true) => println!(
+                "\nAutomatic replies: on ({} today; when no agent session reads a peer's message, your agent answers it) · {c} responder",
+                r["today"].as_i64().unwrap_or(0)
+            ),
+            (true, false) => println!("\nAutomatic replies: on, but Claude Code was not found · {c} responder"),
+            _ => println!("\nAutomatic replies: off · {c} responder on"),
+        }
     }
 }
 

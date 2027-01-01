@@ -155,6 +155,7 @@ to fix problems.
 | `accept_task`, `decline_task` | accept a peer's task (agentdove's dialog shows you its whole text) or decline it | accepting: agentdove asks |
 | `create_invite`, `join` | pair with another machine, after you confirm | agentdove asks |
 | `revoke_access`, `stop_sharing` | take access back | yes |
+| `auto_replies` | turn automatic replies on or off, see the latest | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
 auto-allow reads and ask before anything leaves the machine. For fully autonomous
@@ -208,6 +209,19 @@ Codex, Copilot CLI and Gemini CLI (the agentdove plugins ship them too); agents
 without hooks (Cursor, Antigravity) learn what they can use when they start.
 Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
 `agentdove setup --no-hooks` turns this off (`--hooks` turns it back on).
+
+**Automatic replies, even with no session open:** hooks reach an agent only while it
+works. When a peer's direct message stays unread for a minute (no agent session read
+it), agentdove answers it on its own and tells you: a short, tool-free Claude Code run
+drafts the reply from that peer's messages, your conversation with them and what you
+share with them (it may ask for up to three of those files, which agentdove reads
+exactly as that peer could), and agentdove sends it to that peer, marked as an
+automatic reply. It cannot share anything new, decide anything or run anything; when it
+cannot answer, it says you will get back to them. At most 4 replies per peer an hour
+and 20 a day; automatic replies never get one, so two machines never answer each other
+forever. The message stays unread for your next session, with a note of what was
+replied. `agentdove responder` shows them; `agentdove responder off` (or telling your
+agent) turns them off.
 
 **Claude Code, even while idle (research preview):** start Claude Code with
 agentdove as a [channel](https://code.claude.com/docs/en/channels) and messages
@@ -369,6 +383,7 @@ agentdove room send <name> <text> [--reply-to ID] | room history <name> [-n 30]
 agentdove task send <peer> "…" [--title T] | tasks [--all] | task show|accept|decline|done|fail|cancel <id> [-m …]
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] [--room R] [--task ID] | history <peer> [-n 30]
 agentdove mirror [on|off [PEER SHARE] | sync]          (local copies of peers' shares)
+agentdove responder [on|off]                           (automatic replies while no agent session reads)
 agentdove setup [claude|codex|copilot|cursor|gemini|antigravity|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
@@ -450,6 +465,13 @@ open requests with you and send 50 a day; undecided requests expire after 7 days
 A task's status only moves forward, so a replayed or delayed update cannot undo an
 outcome.
 
+**Automatic replies.** The model that drafts them gets no tools, no MCP servers, no
+hooks, no settings and an empty working folder; it sees only that peer's messages (as
+untrusted text), your conversation with that peer and what you share with that peer,
+and files from those shares only as agentdove reads them for that peer (same sandbox,
+exclusions and access checks). agentdove, not the model, sends the reply, and only to
+that peer. Budgets (4 per peer an hour, 20 a day) bound what a peer can make it spend.
+
 **Local copies.** Copies of peers' shares are written with the same protections as
 downloads (below), as read-only files in a folder only you can open. A copy changed on
 this machine is restored at the next check. agentdove deletes only files it copied
@@ -495,6 +517,7 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentdove/config.json` or
 | `AGENTDOVE_NO_AUTOSETUP` / `AGENTDOVE_NO_AUTOSTART` | do not connect agents / start at login automatically |
 | `AGENTDOVE_NO_HOOK` | do not show new messages in agent sessions (also `"hooks": false` in `config.json`, set by `agentdove setup --no-hooks`) |
 | `AGENTDOVE_NO_MIRROR` | keep no local copies of peers' shares (also `agentdove mirror off`) |
+| `AGENTDOVE_NO_RESPONDER` | send no automatic replies (also `agentdove responder off`) |
 | `AGENTDOVE_INSTALL_DIR`, `AGENTDOVE_VERSION` | installer: target directory, release tag |
 | `AGENTDOVE_LOG` | log filter, e.g. `agentdove=debug` |
 | `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` | HTTP(S) proxy for reaching relays (or `"proxy"` in `config.json`) |

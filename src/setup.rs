@@ -107,12 +107,14 @@ impl Agent {
     }
 
     pub fn installed(self) -> bool {
+        let config_dir = || self.json_config().and_then(|p| p.parent().map(|d| d.is_dir())).unwrap_or(false);
         match self.cli() {
             Some(bin) => which(bin).is_some(),
-            None => self
-                .json_config()
-                .and_then(|p| p.parent().map(|d| d.is_dir()))
-                .unwrap_or(false),
+            // Antigravity creates its config folder only when first needed.
+            None if self == Agent::Antigravity => {
+                config_dir() || which("agy").is_some() || Path::new("/Applications/Antigravity.app").is_dir()
+            }
+            None => config_dir(),
         }
     }
 }

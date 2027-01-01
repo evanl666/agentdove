@@ -13,8 +13,9 @@ BIN=${AGENTDOVE_BIN:-$ROOT/target/release/agentdove}
 ADV=${AGENTDOVE_ADV:-$ROOT/target/release/examples/adversary}
 T=${AGENTDOVE_TEST_DIR:-/tmp/agentdove-live}
 export AGENTDOVE_NO_DIALOG=1 AGENTDOVE_NO_NOTIFY=1 AGENTDOVE_NO_AUTOSETUP=1 AGENTDOVE_NO_AUTOSTART=1
-# Local copies of shares change audit counts and timings: on only in their section.
-export AGENTDOVE_NO_MIRROR=1
+# Local copies of shares change audit counts and timings, and automatic replies
+# answer unread messages: each is on only in its own section.
+export AGENTDOVE_NO_MIRROR=1 AGENTDOVE_NO_RESPONDER=1
 PASS=0
 FAIL=0
 EVIL_PID=""; EVIL_PORTS=""
@@ -66,7 +67,7 @@ stop_evil_mailboxes() {
 }
 cleanup() {
     stop_evil_mailboxes
-    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc ua ub xa xb; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc ua ub xa xb ya yb yc; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1768,6 +1769,82 @@ wait_gone "$M" && ok "revoking access removes the local copy" || bad "copy kept 
 mx xb mirror off >/dev/null 2>&1
 wait_gone "$T/xb/mirror/xalice" && ok "turning copies off removes them" || bad "copies kept after off"
 mx xa stop >/dev/null 2>&1; mx xb stop >/dev/null 2>&1
+
+section "automatic replies: an idle agent still answers"
+Y="$T/y"; rm -rf "$Y"; mkdir -p "$Y/docs" "$Y/other"
+echo "launch is on March 3" >"$Y/docs/plan.md"
+echo "SECRET=hunter2" >"$Y/docs/.env"
+echo "board only: layoffs" >"$Y/other/secret.md"
+printf '#!/bin/sh\nexec python3 %s %s "$@"\n' "$ROOT/tests/fake_model.py" "$Y/model.log" >"$Y/claude"
+printf '#!/bin/sh\nexec python3 %s %s "$@"\n' "$ROOT/tests/fake_model.py" "$Y/broken.log" >"$Y/claude-broken"
+chmod +x "$Y/claude" "$Y/claude-broken"
+ry() { local h=$1; shift; env "${UNSET[@]}" -u AGENTDOVE_NO_RESPONDER AGENTDOVE_RESPONDER_CMD="${RCMD:-$Y/claude}" AGENTDOVE_RESPONDER_GRACE=3 AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
+autos() { ry yb --json inbox --peek --all 2>/dev/null | js "len([m for m in d if (m.get('data') or {}).get('auto') and m['from'] == 'yalice'])"; }
+wait_autos() { for _ in $(seq 1 60); do [ "$(autos)" -ge "$1" ] 2>/dev/null && return 0; sleep 0.5; done; return 1; }
+ry ya init --name yalice >/dev/null && ry yb init --name ybob >/dev/null
+ry ya start >/dev/null && ry yb start >/dev/null
+wait_online ya && wait_online yb && ok "responder: daemons online" || bad "responder: daemons online"
+ry ya share "$Y/docs" --name docs --about "launch plan" --no-invite >/dev/null
+ry ya share "$Y/other" --name other --no-invite >/dev/null
+CODE=$(ry ya --json invite --share docs | js "d['code']")
+ry yb join "$CODE" >/dev/null 2>&1
+ry yb send yalice "hi, when is the launch? PLEASE-READ" >/dev/null
+wait_autos 1 && ok "an unread message gets an automatic reply" || bad "no automatic reply: $(ry yb inbox --peek --all 2>&1 | tail -5)"
+OUT=$(ry yb inbox --peek --all 2>&1)
+grep -q "AUTO-REPLY FILE-SEEN" <<<"$OUT" && ok "the reply used a file shared with that peer" || bad "reply: $OUT"
+grep -q "automatic reply" <<<"$OUT" && ok "the peer sees it is an automatic reply" || bad "label: $OUT"
+python3 - "$Y/model.log" <<'PY' && ok "the model saw the allowed file only (not .env, not a share the peer may not read)" || bad "model input: $(tail -c 600 "$Y/model.log")"
+import json, sys
+calls = [json.loads(l) for l in open(sys.argv[1])]
+assert len(calls) == 2, len(calls)
+p = calls[1]["prompt"]
+assert "launch is on March 3" in p and "hunter2" not in p and "layoffs" not in p, p
+assert "other/" not in calls[0]["prompt"], calls[0]["prompt"]
+PY
+python3 - "$Y/model.log" <<'PY' && ok "the model runs with no tools, no MCP servers, no hooks, no session, in an empty folder" || bad "model run: $(head -c 800 "$Y/model.log")"
+import json, sys
+c = json.loads(open(sys.argv[1]).readline())
+a = c["args"]
+assert a[a.index("--tools") + 1] == "", a
+assert a[a.index("--setting-sources") + 1] == "", a
+assert '"disableAllHooks": true' in a[a.index("--settings") + 1], a
+assert "--strict-mcp-config" in a and a[a.index("--mcp-config") + 1] == '{"mcpServers": {}}', a
+assert "--no-session-persistence" in a, a
+assert c["cwd"].endswith("/responder"), c["cwd"]
+assert not [k for k in c["env"] if k.startswith("AGENTDOVE") or k.startswith("CLAUDE_CODE")], c["env"]
+PY
+expect_out "the owner still has the message unread" "PLEASE-READ" ry ya inbox --peek
+expect_out "...and a notice of the automatic reply" "replied automatically" ry ya inbox --peek
+sleep 8
+[ "$(ry ya --json inbox --peek --all | js "len([m for m in d if m['from'] == 'ybob' and m['kind'] == 'text'])")" = 1 ] \
+    && ok "an automatic reply gets no automatic reply (no ping-pong)" || bad "responders answered each other"
+ry ya inbox >/dev/null
+ry yb send yalice "quick question" >/dev/null; sleep 1; ry ya inbox >/dev/null; sleep 9
+[ "$(autos)" = 1 ] && ok "a message read within the grace period gets no automatic reply" || bad "answered a read message"
+ry ya responder off >/dev/null
+ry yb send yalice "are you there?" >/dev/null; sleep 10
+[ "$(autos)" = 1 ] && ok "responder off: no automatic reply" || bad "replied while off"
+expect_out "responder status says off" "off" ry ya responder
+ry ya inbox >/dev/null
+ry ya responder on >/dev/null
+ry yb send yalice "ASK-USER can you share the board notes?" >/dev/null
+wait_autos 2 && grep -q "check with my user" <<<"$(ry yb inbox --peek --all 2>&1)" && ok "a question only the user can answer: it says so" || bad "needs_user reply"
+expect_out "...and the owner is told it waits for them" "get back to them" ry ya inbox --peek
+ry ya inbox >/dev/null
+for n in 3 4; do ry yb send yalice "question $n" >/dev/null; wait_autos $n || break; done
+[ "$(autos)" = 4 ] && ok "four automatic replies to one peer in an hour" || bad "replies so far: $(autos)"
+ry yb send yalice "question 5" >/dev/null; sleep 10
+[ "$(autos)" = 4 ] && ok "the fifth waits for the owner (hourly limit)" || bad "hourly limit not kept"
+expect_out "...who is told so" "No automatic reply to ybob" ry ya inbox --peek
+expect_out "responder status lists the replies" "Today: 4" ry ya responder
+ry ya stop >/dev/null; RCMD="$Y/claude-broken" ry ya start >/dev/null; wait_online ya
+ry ya inbox >/dev/null
+ry yc init --name ycarol >/dev/null; ry yc start >/dev/null; wait_online yc
+CODE=$(ry ya --json invite --share docs | js "d['code']"); ry yc join "$CODE" >/dev/null 2>&1
+ry yc send yalice "hello from carol" >/dev/null; sleep 10
+expect_out "a broken model: the owner is told, nothing is sent" "could not reply to ycarol automatically" ry ya inbox --peek
+! ry yc inbox --peek --all 2>&1 | grep -q "automatic reply" && ok "...and carol gets nothing half-made" || bad "broken model sent something"
+ry ya stop >/dev/null 2>&1; ry yb stop >/dev/null 2>&1; ry yc stop >/dev/null 2>&1
 
 echo
 echo "================ $PASS passed, $FAIL failed ================"

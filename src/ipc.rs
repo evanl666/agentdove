@@ -330,6 +330,12 @@ pub enum Ctl {
         share: Option<String>,
         on: bool,
     },
+    /// Automatic replies (node/responder.rs): turns them on or off, and
+    /// shows them.
+    Responder {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// Brings the copies up to date now; waits up to `wait_secs` for it.
     MirrorSync {
         #[serde(default)]

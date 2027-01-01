@@ -128,6 +128,7 @@ pub async fn run(paths: Paths) -> Result<()> {
 
     tokio::spawn(node.clone().outbox_loop());
     tokio::spawn(node.clone().mirror_loop());
+    tokio::spawn(node.clone().responder_loop());
     tokio::spawn(node.clone().relay_guard(relay_count));
     {
         let ep = endpoint.clone();

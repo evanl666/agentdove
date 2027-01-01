@@ -330,6 +330,13 @@ impl Store {
                 id TEXT PRIMARY KEY, folder TEXT NOT NULL, peer TEXT NOT NULL, mode TEXT NOT NULL,
                 about TEXT NOT NULL, reason TEXT NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL,
                 status TEXT NOT NULL, share TEXT, created_at INTEGER NOT NULL, decided_at INTEGER);
+            -- Automatic replies (0.10): peers' direct messages the responder
+            -- saw (seen_at: when this machine first saw them unread), what
+            -- came of them, and its runs (for the budgets).
+            CREATE TABLE IF NOT EXISTS auto_replies(
+                peer TEXT NOT NULL, message_id TEXT NOT NULL, seen_at INTEGER NOT NULL,
+                status TEXT NOT NULL, reply_id TEXT, done_at INTEGER, PRIMARY KEY(peer, message_id));
+            CREATE TABLE IF NOT EXISTS auto_runs(at INTEGER NOT NULL, peer TEXT NOT NULL, outcome TEXT NOT NULL);
             "#,
         )?;
         // Columns added without a schema bump (older versions ignore them).
@@ -390,6 +397,8 @@ impl Store {
             [now(), now() - 7 * 86400],
         )?;
         conn.execute("DELETE FROM suggestions WHERE status != 'pending' AND created_at < ?1", [now() - 30 * 86400])?;
+        conn.execute("DELETE FROM auto_replies WHERE seen_at < ?1", [now() - 30 * 86400])?;
+        conn.execute("DELETE FROM auto_runs WHERE at < ?1", [now() - 7 * 86400])?;
         Ok(())
     }
 
@@ -807,6 +816,122 @@ impl Store {
     }
 
     /// Forgets a copy that was removed; keeps the user's choice to turn it off.
+    // ---- automatic replies ----
+
+    /// Notes recent unread direct messages not seen before (their grace
+    /// starts now). Not automatic replies themselves, and not old ones
+    /// (e.g. from before the responder was on).
+    pub fn auto_note_unread(&self, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO auto_replies(peer, message_id, seen_at, status)
+             SELECT m.peer, m.id, ?1, 'seen' FROM messages m
+             WHERE m.direction='in' AND m.read=0 AND m.kind='text' AND m.created_at >= ?1 - 600
+               AND COALESCE(json_extract(m.data,'$.auto'), 0) = 0
+               AND m.peer IN (SELECT id FROM contacts)",
+            [now],
+        )?;
+        Ok(())
+    }
+
+    /// Seen messages that were read meanwhile: an agent session has them.
+    pub fn auto_drop_read(&self, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE auto_replies SET status='read', done_at=?1 WHERE status='seen' AND EXISTS(
+                SELECT 1 FROM messages m WHERE m.peer=auto_replies.peer AND m.id=auto_replies.message_id
+                AND m.direction='in' AND m.read=1)",
+            [now],
+        )?;
+        Ok(())
+    }
+
+    /// Unread messages whose grace ended by `before`, oldest first, by peer.
+    pub fn auto_due(&self, before: i64) -> Result<Vec<(String, Vec<String>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT a.peer, a.message_id FROM auto_replies a JOIN messages m
+               ON m.peer=a.peer AND m.id=a.message_id AND m.direction='in'
+             WHERE a.status='seen' AND a.seen_at <= ?1 AND m.read=0 ORDER BY m.seq",
+        )?;
+        let rows = st.query_map([before], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for row in rows {
+            let (peer, id) = row?;
+            match out.iter_mut().find(|(p, _)| *p == peer) {
+                Some((_, ids)) => ids.push(id),
+                None => out.push((peer, vec![id])),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Claims messages still waiting for a run; the ones claimed.
+    pub fn auto_claim(&self, peer: &str, ids: &[String]) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for id in ids {
+            let n = self.conn.execute(
+                "UPDATE auto_replies SET status='running' WHERE peer=?1 AND message_id=?2 AND status='seen'",
+                [peer, id],
+            )?;
+            if n == 1 {
+                out.push(id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether any of these messages was read (an agent session has them).
+    pub fn auto_any_read(&self, peer: &str, ids: &[String]) -> Result<bool> {
+        for id in ids {
+            let read: bool = self
+                .conn
+                .query_row("SELECT read FROM messages WHERE direction='in' AND peer=?1 AND id=?2", [peer, id], |r| r.get(0))
+                .unwrap_or(true);
+            if read {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn auto_finish(&self, peer: &str, ids: &[String], status: &str, reply_id: Option<&str>, now: i64) -> Result<()> {
+        for id in ids {
+            self.conn.execute(
+                "UPDATE auto_replies SET status=?3, reply_id=?4, done_at=?5 WHERE peer=?1 AND message_id=?2",
+                params![peer, id, status, reply_id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs cut short by a restart: not retried (they may have sent).
+    pub fn auto_abandon_running(&self, now: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE auto_replies SET status='failed', done_at=?1 WHERE status='running'", [now])?;
+        Ok(())
+    }
+
+    pub fn auto_run_record(&self, peer: &str, outcome: &str, at: i64) -> Result<()> {
+        self.conn
+            .execute("INSERT INTO auto_runs(at, peer, outcome) VALUES(?1, ?2, ?3)", params![at, peer, outcome])?;
+        Ok(())
+    }
+
+    /// Records since `since` (of one peer, or all) whose outcome starts with
+    /// `prefix` ("" for all).
+    pub fn auto_runs_since(&self, peer: Option<&str>, since: i64, prefix: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM auto_runs WHERE at >= ?1 AND (?2 IS NULL OR peer=?2) AND substr(outcome, 1, length(?3)) = ?3",
+            params![since, peer, prefix],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The latest runs: (at, peer, outcome).
+    pub fn auto_recent(&self, limit: usize) -> Result<Vec<(i64, String, String)>> {
+        let mut st = self.conn.prepare("SELECT at, peer, outcome FROM auto_runs ORDER BY at DESC, rowid DESC LIMIT ?1")?;
+        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mirror_forget(&self, peer: &str, share: &str) -> Result<()> {
         self.conn.execute("DELETE FROM mirrors WHERE peer=?1 AND share=?2 AND enabled=1", [peer, share])?;
         self.conn.execute(
@@ -1718,6 +1843,51 @@ mod tests {
         let s = Store::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         s
+    }
+
+    #[test]
+    fn automatic_replies_claim_each_message_once() {
+        let s = mem();
+        s.add_contact("bobid", "bob", None).unwrap();
+        let t = now();
+        let msg = |id: &str, data: Option<serde_json::Value>, created_at: i64| MessageRow {
+            id: id.into(),
+            direction: "in".into(),
+            peer: "bobid".into(),
+            kind: "text".into(),
+            body: "hi".into(),
+            data,
+            created_at,
+            read: false,
+            delivered: true,
+        };
+        s.add_message(&msg("m1", None, t)).unwrap();
+        s.add_message(&msg("m2", None, t)).unwrap();
+        // Automatic replies and old messages never get one.
+        s.add_message(&msg("auto", Some(serde_json::json!({"auto": true})), t)).unwrap();
+        s.add_message(&msg("old", None, t - 3600)).unwrap();
+        s.auto_note_unread(t).unwrap();
+        // Within the grace period: nothing due yet.
+        assert!(s.auto_due(t - 60).unwrap().is_empty());
+        assert_eq!(s.auto_due(t).unwrap(), vec![("bobid".to_string(), vec!["m1".to_string(), "m2".to_string()])]);
+        // Read meanwhile by an agent session: dropped.
+        s.mark_read_ids(&["m2".to_string()]).unwrap();
+        s.auto_drop_read(t).unwrap();
+        assert_eq!(s.auto_due(t).unwrap(), vec![("bobid".to_string(), vec!["m1".to_string()])]);
+        // Claimed once only.
+        assert_eq!(s.auto_claim("bobid", &["m1".to_string()]).unwrap(), vec!["m1".to_string()]);
+        assert!(s.auto_claim("bobid", &["m1".to_string()]).unwrap().is_empty());
+        assert!(s.auto_due(t).unwrap().is_empty());
+        // Noting again does not bring it back.
+        s.auto_note_unread(t + 5).unwrap();
+        assert!(s.auto_due(t + 5).unwrap().is_empty());
+        // A restart abandons a run (it may have sent): never retried.
+        s.auto_abandon_running(t).unwrap();
+        assert!(s.auto_due(t + 5).unwrap().is_empty());
+        s.auto_run_record("bobid", "answered, needs you", t).unwrap();
+        s.auto_run_record("bobid", "skipped this hour", t).unwrap();
+        assert_eq!(s.auto_runs_since(Some("bobid"), t - 1, "answered").unwrap(), 1);
+        assert_eq!(s.auto_runs_since(None, t - 1, "").unwrap(), 2);
     }
 
     #[test]

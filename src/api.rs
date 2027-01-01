@@ -894,6 +894,14 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!(rows))
         }
         Ctl::Mirrors => Ok(node.mirror_view()),
+        Ctl::Responder { on } => {
+            if let Some(on) = on {
+                let mut cfg = crate::config::load_config(&node.paths)?;
+                cfg.responder = if on { None } else { Some(false) };
+                crate::config::save_config(&node.paths, &cfg)?;
+            }
+            Ok(node.responder_view())
+        }
         Ctl::MirrorSet { peer, share, on } => {
             match (peer, share) {
                 (None, None) => {
