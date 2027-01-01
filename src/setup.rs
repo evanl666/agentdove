@@ -20,9 +20,10 @@ pub enum Agent {
     Copilot,
     Cursor,
     Gemini,
+    Antigravity,
 }
 
-pub const ALL: [Agent; 5] = [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Cursor, Agent::Gemini];
+pub const ALL: [Agent; 6] = [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Cursor, Agent::Gemini, Agent::Antigravity];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum State {
@@ -53,7 +54,8 @@ impl Agent {
             "copilot" | "copilot-cli" => Agent::Copilot,
             "cursor" => Agent::Cursor,
             "gemini" | "gemini-cli" => Agent::Gemini,
-            other => bail!("unknown agent {other:?}; use claude, codex, copilot, cursor or gemini"),
+            "antigravity" | "agy" => Agent::Antigravity,
+            other => bail!("unknown agent {other:?}; use claude, codex, copilot, cursor, gemini or antigravity"),
         })
     }
 
@@ -64,6 +66,7 @@ impl Agent {
             Agent::Copilot => "copilot",
             Agent::Cursor => "cursor",
             Agent::Gemini => "gemini",
+            Agent::Antigravity => "antigravity",
         }
     }
 
@@ -74,6 +77,7 @@ impl Agent {
             Agent::Copilot => "GitHub Copilot CLI",
             Agent::Cursor => "Cursor",
             Agent::Gemini => "Gemini CLI",
+            Agent::Antigravity => "Antigravity",
         }
     }
 
@@ -82,7 +86,7 @@ impl Agent {
             Agent::Claude => Some("claude"),
             Agent::Codex => Some("codex"),
             Agent::Copilot => Some("copilot"),
-            Agent::Cursor | Agent::Gemini => None,
+            Agent::Cursor | Agent::Gemini | Agent::Antigravity => None,
         }
     }
 
@@ -92,6 +96,12 @@ impl Agent {
         match self {
             Agent::Cursor => Some(home.join(".cursor").join("mcp.json")),
             Agent::Gemini => Some(home.join(".gemini").join("settings.json")),
+            // Antigravity 2 (app and `agy`); the 1.x IDE kept it elsewhere.
+            Agent::Antigravity => {
+                let (v2, v1) = (home.join(".gemini").join("config"), home.join(".gemini").join("antigravity"));
+                let dir = if !v2.is_dir() && v1.is_dir() { v1 } else { v2 };
+                Some(dir.join("mcp_config.json"))
+            }
             _ => None,
         }
     }
@@ -321,7 +331,7 @@ pub fn add_command(agent: Agent, paths: &Paths) -> Result<Option<(String, Vec<St
                 a.extend(["--env".into(), format!("AGENTDOVE_HOME={h}")]);
             }
         }
-        Agent::Cursor | Agent::Gemini => return Ok(None),
+        Agent::Cursor | Agent::Gemini | Agent::Antigravity => return Ok(None),
     }
     a.extend(["--".into(), exe, "mcp".into()]);
     Ok(Some((agent.cli().expect("cli agent").to_string(), a)))
@@ -363,6 +373,11 @@ fn read_json(path: &Path) -> Result<Value> {
 /// Replaces a JSON config file atomically. Writes through symlinks (dotfiles
 /// setups) and keeps the file's permissions, since such files can hold tokens.
 fn write_json(path: &Path, v: &Value) -> Result<()> {
+    write_config(path, serde_json::to_string_pretty(v)? + "\n")
+}
+
+/// Replaces a config file atomically, like [`write_json`] (any format).
+fn write_config(path: &Path, text: String) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let target = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)
@@ -370,8 +385,9 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
         _ => path.to_path_buf(),
     };
     let mode = std::fs::metadata(&target).ok().map(|m| m.permissions().mode() & 0o777);
+    let ext = target.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     if target.exists() {
-        let bak = target.with_extension("json.agentdove-backup");
+        let bak = target.with_extension(format!("{ext}.agentdove-backup"));
         if !bak.exists() {
             std::fs::copy(&target, &bak)?;
         }
@@ -379,8 +395,8 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = target.with_extension("json.agentdove-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v)? + "\n")?;
+    let tmp = target.with_extension(format!("{ext}.agentdove-tmp"));
+    std::fs::write(&tmp, text)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode.unwrap_or(0o600)))?;
     std::fs::rename(&tmp, &target)?;
     Ok(())
@@ -557,8 +573,9 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
 /// hooks. Whether anything was removed.
 pub fn unregister(agent: Agent, paths: &Paths) -> Result<bool> {
     let hooks = remove_hooks(agent, paths);
+    let extras = remove_extras(agent, paths);
     let mcp = unregister_mcp(agent, paths)?;
-    Ok(hooks? || mcp)
+    Ok(hooks? | extras? || mcp)
 }
 
 fn unregister_mcp(agent: Agent, paths: &Paths) -> Result<bool> {
@@ -636,19 +653,210 @@ fn config_dir(var: &str, default: &str) -> Option<PathBuf> {
     }
 }
 
-/// Where an agent reads user-level hooks, and the events that show new
-/// messages: when a session starts and on every prompt.
-fn hook_file(agent: Agent) -> Option<(PathBuf, [&'static str; 2])> {
+fn codex_config() -> Option<PathBuf> {
+    Some(config_dir("CODEX_HOME", ".codex")?.join("config.toml"))
+}
+
+/// Tools that agentdove itself asks the user about (its dialog, or `agentdove
+/// ui`). Codex need not ask first: that would be a second question, and its
+/// answer is not relied on (Codex's AI reviewer may give it).
+fn codex_self_confirmed() -> impl Iterator<Item = &'static str> {
+    crate::mcp::CONFIRMED_TOOLS.into_iter().chain(["accept_task"])
+}
+
+/// `config.toml` with `approval_mode = "approve"` for those tools where the
+/// user set nothing; None when nothing changes (or agentdove is not in it).
+fn with_codex_approvals(text: &str) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let Some(server) = doc.get_mut("mcp_servers").and_then(|m| m.get_mut(SERVER_NAME)).and_then(|s| s.as_table_mut()) else {
+        return Ok(None);
+    };
+    if server.get("tools").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        server.insert("tools", toml_edit::Item::Table(t));
+    }
+    let Some(tools) = server.get_mut("tools").and_then(|t| t.as_table_mut()) else { return Ok(None) };
+    let mut changed = false;
+    for name in codex_self_confirmed() {
+        if tools.get(name).is_none() {
+            let mut t = toml_edit::Table::new();
+            t.insert("approval_mode", toml_edit::value("approve"));
+            tools.insert(name, toml_edit::Item::Table(t));
+            changed = true;
+        }
+    }
+    Ok(changed.then(|| doc.to_string()))
+}
+
+/// Undoes [`with_codex_approvals`] (only tables holding just that setting).
+fn without_codex_approvals(text: &str) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let Some(server) = doc.get_mut("mcp_servers").and_then(|m| m.get_mut(SERVER_NAME)).and_then(|s| s.as_table_mut()) else {
+        return Ok(None);
+    };
+    let Some(tools) = server.get_mut("tools").and_then(|t| t.as_table_like_mut()) else { return Ok(None) };
+    let mut changed = false;
+    for name in codex_self_confirmed() {
+        let ours = tools
+            .get(name)
+            .and_then(|t| t.as_table_like())
+            .is_some_and(|t| t.len() == 1 && t.get("approval_mode").and_then(|v| v.as_str()) == Some("approve"));
+        if ours {
+            tools.remove(name);
+            changed = true;
+        }
+    }
+    if tools.is_empty() {
+        server.remove("tools");
+    }
+    Ok(changed.then(|| doc.to_string()))
+}
+
+/// Lets Codex run the tools agentdove confirms itself without asking first.
+/// Whether config.toml changed.
+pub fn install_codex_approvals() -> Result<bool> {
+    let Some(path) = codex_config() else { return Ok(false) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(false) };
+    match with_codex_approvals(&text)? {
+        Some(out) => write_config(&path, out).map(|_| true),
+        None => Ok(false),
+    }
+}
+
+/// Undoes [`install_codex_approvals`]; whether anything was removed.
+pub fn remove_codex_approvals() -> Result<bool> {
+    let Some(path) = codex_config() else { return Ok(false) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(false) };
+    match without_codex_approvals(&text)? {
+        Some(out) => write_config(&path, out).map(|_| true),
+        None => Ok(false),
+    }
+}
+
+/// Where an agent lists folders it may read without asking, as a JSON
+/// settings file and the path to the list in it.
+fn read_dirs_setting(agent: Agent) -> Option<(PathBuf, [&'static str; 2])> {
     match agent {
-        Agent::Claude => Some((config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"), ["SessionStart", "UserPromptSubmit"])),
-        Agent::Codex => Some((config_dir("CODEX_HOME", ".codex")?.join("hooks.json"), ["SessionStart", "UserPromptSubmit"])),
+        Agent::Claude => Some((config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"), ["permissions", "additionalDirectories"])),
+        Agent::Gemini => Some((agent.json_config()?, ["context", "includeDirectories"])),
+        _ => None,
+    }
+}
+
+/// The folder with local copies of what peers share (see node/mirror.rs).
+pub fn mirror_dir(paths: &Paths) -> PathBuf {
+    paths.home.join("mirror")
+}
+
+/// Lets the agent read the local copies of peers' shares without asking
+/// (Claude Code, Gemini CLI). Whether its settings changed.
+pub fn allow_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let Some((path, [table, key])) = read_dirs_setting(agent) else { return Ok(false) };
+    let dir = mirror_dir(paths);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let dir = dir.to_string_lossy().into_owned();
+    let mut v = read_json(&path)?;
+    if !v.is_object() {
+        bail!("{} does not contain a JSON object", path.display());
+    }
+    match v.get(table) {
+        None | Some(Value::Null) => v[table] = json!({}),
+        Some(t) if t.is_object() => {}
+        Some(_) => bail!("\"{table}\" in {} is not an object", path.display()),
+    }
+    match v[table].get_mut(key) {
+        None | Some(Value::Null) => v[table][key] = json!([dir]),
+        Some(Value::Array(list)) => {
+            if list.iter().any(|d| d.as_str() == Some(dir.as_str())) {
+                return Ok(false);
+            }
+            list.push(json!(dir));
+        }
+        Some(_) => bail!("\"{table}.{key}\" in {} is not a list", path.display()),
+    }
+    write_json(&path, &v)?;
+    Ok(true)
+}
+
+/// Undoes [`allow_mirror_reads`]; whether anything was removed.
+pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
+    let Some((path, [table, key])) = read_dirs_setting(agent) else { return Ok(false) };
+    if !path.exists() {
+        return Ok(false);
+    }
+    let dir = mirror_dir(paths).to_string_lossy().into_owned();
+    let mut v = read_json(&path)?;
+    let Some(list) = v.get_mut(table).and_then(|t| t.get_mut(key)).and_then(|l| l.as_array_mut()) else { return Ok(false) };
+    let before = list.len();
+    list.retain(|d| d.as_str() != Some(dir.as_str()));
+    if list.len() == before {
+        return Ok(false);
+    }
+    if list.is_empty() {
+        if let Some(t) = v[table].as_object_mut() {
+            t.remove(key);
+            if t.is_empty() {
+                v.as_object_mut().map(|o| o.remove(table));
+            }
+        }
+    }
+    write_json(&path, &v)?;
+    Ok(true)
+}
+
+/// What agentdove sets in an agent besides its MCP server and hooks: Codex
+/// does not ask before the tools agentdove confirms itself (direct
+/// registrations), and
+/// Claude Code and Gemini CLI read local copies of peers' shares without
+/// asking. Lines saying what changed or failed.
+pub fn install_extras(agent: Agent, paths: &Paths, direct: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if agent == Agent::Codex && direct {
+        match install_codex_approvals() {
+            Ok(true) => lines.push("  + Codex leaves sharing, granting, accepting tasks and pairing to agentdove's own confirmation".to_string()),
+            Ok(false) => {}
+            Err(e) => lines.push(format!("! Could not update Codex's settings for agentdove's tools: {e:#}")),
+        }
+    }
+    match allow_mirror_reads(agent, paths) {
+        Ok(true) => lines.push(format!("  + {} can read local copies of what peers share ({})", agent.display(), mirror_dir(paths).display())),
+        Ok(false) => {}
+        Err(e) => lines.push(format!("! Could not let {} read local copies of peers' shares: {e:#}", agent.display())),
+    }
+    lines
+}
+
+/// Undoes [`install_extras`]; whether anything was removed.
+pub fn remove_extras(agent: Agent, paths: &Paths) -> Result<bool> {
+    let codex = agent == Agent::Codex && remove_codex_approvals()?;
+    Ok(remove_mirror_reads(agent, paths)? || codex)
+}
+
+/// Where an agent reads user-level hooks, and the events agentdove uses:
+/// when a session starts and on every prompt (what it can use, new
+/// messages); after each tool call and when it would stop (new messages
+/// reach a working agent).
+fn hook_file(agent: Agent) -> Option<(PathBuf, &'static [&'static str])> {
+    match agent {
+        Agent::Claude => Some((
+            config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"),
+            &["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"],
+        )),
+        Agent::Codex => Some((
+            config_dir("CODEX_HOME", ".codex")?.join("hooks.json"),
+            &["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"],
+        )),
         Agent::Copilot => Some((
             config_dir("COPILOT_HOME", ".copilot")?.join("hooks").join("agentdove.json"),
-            ["sessionStart", "userPromptSubmitted"],
+            &["sessionStart", "userPromptSubmitted", "postToolUse", "agentStop"],
         )),
-        Agent::Gemini => Some((agent.json_config()?, ["SessionStart", "BeforeAgent"])),
-        // Cursor's hooks cannot add context to the conversation.
-        Agent::Cursor => None,
+        Agent::Gemini => Some((agent.json_config()?, &["SessionStart", "BeforeAgent", "AfterTool", "AfterAgent"])),
+        // Cursor's hooks cannot add context to the conversation; Antigravity's
+        // use their own format (it gets the context through MCP).
+        Agent::Cursor | Agent::Antigravity => None,
     }
 }
 
@@ -774,7 +982,7 @@ pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
         return Hooks::Missing;
     };
     let (mut ours, mut current) = (0, 0);
-    for event in events {
+    for &event in events {
         hook_lists(&mut v, agent, event, &mut |list| {
             for h in list.iter().filter(|h| is_our_hook(h, paths)) {
                 ours += 1;
@@ -807,7 +1015,7 @@ pub fn install_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
     if v.get("hooks").is_none_or(|h| h.is_null()) {
         v["hooks"] = json!({});
     }
-    for event in events {
+    for &event in events {
         let entry = if agent == Agent::Copilot { hook_handler(agent, &cmd) } else { json!({"hooks": [hook_handler(agent, &cmd)]}) };
         match v["hooks"].get_mut(event).and_then(|g| g.as_array_mut()) {
             Some(groups) => groups.push(entry),
@@ -855,7 +1063,7 @@ pub fn plugin(agent: Agent, paths: &Paths) -> Option<String> {
         return None;
     }
     match agent {
-        Agent::Cursor => None,
+        Agent::Cursor | Agent::Antigravity => None,
         Agent::Gemini => {
             let home = dirs::home_dir()?;
             let ext = home.join(".gemini").join("extensions");
@@ -902,7 +1110,7 @@ pub fn plugin_remove_command(agent: Agent, id: &str) -> String {
         Agent::Codex => format!("codex plugin remove {id}"),
         Agent::Copilot => format!("copilot plugin uninstall {id}"),
         Agent::Gemini => format!("gemini extensions uninstall {id}"),
-        Agent::Cursor => String::new(),
+        Agent::Cursor | Agent::Antigravity => String::new(),
     }
 }
 
@@ -936,9 +1144,29 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, runs_via_runner, strip_hooks};
+    use super::{Agent, runs_via_runner, strip_hooks, with_codex_approvals, without_codex_approvals};
     use crate::config::Paths;
     use serde_json::json;
+
+    #[test]
+    fn codex_approvals_for_self_confirmed_tools() {
+        let user = "model = \"gpt\" # mine\n\n[mcp_servers.agentdove]\ncommand = \"/u/agentdove\"\nargs = [\"mcp\"]\n\n[mcp_servers.agentdove.tools.join]\napproval_mode = \"prompt\"\n\n[notice]\nhide = true\n";
+        let with = with_codex_approvals(user).unwrap().unwrap();
+        let doc: toml_edit::DocumentMut = with.parse().unwrap();
+        let tools = &doc["mcp_servers"]["agentdove"]["tools"];
+        for t in ["share_folder", "grant_access", "approve_request", "create_invite", "accept_task"] {
+            assert_eq!(tools[t]["approval_mode"].as_str(), Some("approve"), "{with}");
+        }
+        // The user's own choice stays, and so does everything else.
+        assert_eq!(tools["join"]["approval_mode"].as_str(), Some("prompt"));
+        assert!(with.contains("# mine") && with.contains("[notice]\nhide = true"), "{with}");
+        assert_eq!(with_codex_approvals(&with).unwrap(), None);
+        let back = without_codex_approvals(&with).unwrap().unwrap();
+        let norm = |t: &str| t.parse::<toml_edit::DocumentMut>().unwrap().to_string();
+        assert_eq!(norm(&back), norm(user), "{back}");
+        // Not registered in config.toml (e.g. through the plugin): nothing to do.
+        assert_eq!(with_codex_approvals("model = \"x\"\n").unwrap(), None);
+    }
 
     #[test]
     fn strip_hooks_removes_only_this_homes_hook() {

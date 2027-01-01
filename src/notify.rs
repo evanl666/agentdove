@@ -78,6 +78,8 @@ pub async fn dialog(title: &str, text: String, buttons: &'static [&'static str],
         ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        // The dialog closes when its request is cancelled.
+        .kill_on_drop(true)
         .output();
     let out = tokio::time::timeout(timeout + Duration::from_secs(30), fut)
         .await

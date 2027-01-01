@@ -156,7 +156,13 @@ pub struct RemoteShare {
     pub access: Option<Mode>,
     pub expires_at: Option<i64>,
     pub listed: bool,
+    /// What is in it, as the owner put it (0.9+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
+
+/// Longest share description, in characters.
+pub const MAX_ABOUT_CHARS: usize = 200;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Entry {

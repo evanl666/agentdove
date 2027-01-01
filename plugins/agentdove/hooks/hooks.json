@@ -1,5 +1,5 @@
 {
-  "description": "agentdove: show new messages from peers on other machines when a session starts and when you send a prompt.",
+  "description": "agentdove: tell agents what peers share with them, and show new messages from peers on other machines when a session starts, on each prompt, after tool calls and before the agent stops.",
   "hooks": {
     "SessionStart": [
       {
@@ -18,6 +18,28 @@
           {
             "type": "command",
             "command": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
             "timeout": 15
           }
         ]

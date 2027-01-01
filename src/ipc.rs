@@ -181,13 +181,30 @@ pub enum Ctl {
     Requests {
         all: bool,
     },
-    // ---- owner actions (never exposed to agents through MCP) ----
+    /// Shares a folder (with a peer, who then gets access and a copy).
+    /// From an agent: `confirmed` says whether its client already had the
+    /// user approve this exact call; if not, agentdove asks the user itself.
+    ShareFolder {
+        folder: String,
+        #[serde(default)]
+        peer: Option<String>,
+        #[serde(default)]
+        write: bool,
+        about: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        confirmed: Option<bool>,
+    },
+    // ---- owner actions (agents ask for them with `confirmed` set) ----
     ShareAdd {
         name: String,
         path: String,
         listed: bool,
         excludes: Vec<String>,
         allow_broad: bool,
+        #[serde(default)]
+        about: Option<String>,
     },
     ShareRemove {
         name: String,
@@ -197,6 +214,9 @@ pub enum Ctl {
         name: String,
         add_excludes: Vec<String>,
         listed: bool,
+        /// A new description ("" removes it).
+        #[serde(default)]
+        about: Option<String>,
     },
     Invites,
     InviteRemove {
@@ -223,6 +243,9 @@ pub enum Ctl {
     },
     TaskAccept {
         id: String,
+        /// None: the user ran it; Some: an agent (see ShareFolder).
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     TaskDecline {
         id: String,
@@ -252,22 +275,30 @@ pub enum Ctl {
         /// How long access granted by this invite lasts after it is used.
         #[serde(default)]
         grant_secs: Option<i64>,
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     Join {
         code: String,
         as_name: Option<String>,
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     Decide {
         id: String,
         approve: bool,
         mode: Option<Mode>,
         expires_secs: Option<i64>,
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     Grant {
         peer: String,
         share: String,
         mode: Mode,
         expires_secs: Option<i64>,
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     Grants,
     Revoke {
@@ -309,12 +340,20 @@ pub enum Ctl {
 
 impl Ctl {
     /// Long-running requests that stop when the client goes away (Ctrl-C):
-    /// an interrupted `send-file` must not quietly finish in the background.
+    /// an interrupted `send-file` must not quietly finish in the background,
+    /// and an agent's decision whose caller gave up waiting for the user's
+    /// answer (its tool call timed out) must not happen after all.
     pub fn cancellable(&self) -> bool {
         matches!(
             self,
             Ctl::Ls { .. } | Ctl::Read { .. } | Ctl::Fetch { .. } | Ctl::Write { .. } | Ctl::Wait { .. }
                 | Ctl::SendFile { .. } | Ctl::Search { .. } | Ctl::MirrorSync { .. }
+                | Ctl::ShareFolder { confirmed: Some(false), .. }
+                | Ctl::TaskAccept { confirmed: Some(false), .. }
+                | Ctl::Invite { confirmed: Some(false), .. }
+                | Ctl::Join { confirmed: Some(false), .. }
+                | Ctl::Decide { confirmed: Some(false), .. }
+                | Ctl::Grant { confirmed: Some(false), .. }
         )
     }
 }

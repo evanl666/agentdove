@@ -296,12 +296,25 @@ impl Node {
         // The stamp from before the listing: a change made meanwhile shows
         // as a new stamp next time.
         row.stamp = stamp.or(Some(listed_stamp));
+        let first = row.synced_at.is_none();
         row.synced_at = Some(now());
         row.files = files as i64;
         row.bytes = bytes as i64;
         row.skipped = skipped;
         row.error = None;
         self.db().mirror_record(&row)?;
+        if first {
+            let path = root.join(name).join(&share);
+            self.local_notice(
+                &peer,
+                format!(
+                    "A read-only copy of {name}'s '{share}' is now at {} ({files} file{}), kept up to date: read it like local files.",
+                    path.display(),
+                    if files == 1 { "" } else { "s" }
+                ),
+                Some(json!({"type": "mirror", "share": share, "path": path})),
+            );
+        }
         Ok(())
     }
 

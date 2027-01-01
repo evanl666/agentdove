@@ -14,6 +14,20 @@
         "bash": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
         "timeoutSec": 15
       }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "bash": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
+        "timeoutSec": 15
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.8.0 hook 2>/dev/null; exit 0",
+        "timeoutSec": 15
+      }
     ]
   }
 }

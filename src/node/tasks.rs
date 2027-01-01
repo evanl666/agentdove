@@ -259,6 +259,27 @@ impl Node {
         });
     }
 
+    /// The dialog text for accepting a pending request, and whether it
+    /// shows the whole task (otherwise it must not offer to accept).
+    pub fn task_dialog_text(&self, id: &str) -> Result<(String, bool)> {
+        let t = self.find_task("in", id)?;
+        if t.status != "pending" {
+            bail!("task {} is {}; only a pending request can be accepted", t.id, t.status);
+        }
+        let body = display_safe(&t.body);
+        let whole = body.len() <= DIALOG_BYTES;
+        let text = format!(
+            "\"{}\" (key {}…) asks your AI agent to do a task:\n\n{}\n\n{}\n\n\
+             Written by them, so it may be misleading. If you accept, your agent gets this text as a task; it does not \
+             give them any access. Your AI agent asks you to accept it.",
+            self.peer_label(&t.peer),
+            short_id(&t.peer),
+            t.title,
+            if whole { body } else { String::new() }
+        );
+        Ok((text, whole))
+    }
+
     // ---- the owner (incoming tasks) ----
 
     /// One task by id (or unique prefix) in one direction.

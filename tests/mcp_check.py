@@ -73,14 +73,19 @@ check("handoff prompt", "handoff tool" in json.dumps(got.get("result", {})), got
 got = request("prompts/get", {"name": "continue", "arguments": {"peer": PEER}})
 check("continue prompt", "open_handoff" in json.dumps(got.get("result", {})), got)
 
-tools = {t["name"] for t in request("tools/list")["result"]["tools"]}
+listed = request("tools/list")["result"]["tools"]
+tools = {t["name"] for t in listed}
 expected = {"status", "peers", "ping", "list_shares", "list_files", "read_file", "fetch_file",
             "write_file", "send_message", "inbox", "request_access", "wait_for_message", "send_file",
             "save_file", "search_files", "history", "handoff", "open_handoff", "rooms", "room_send", "room_history",
-            "task_request", "tasks", "task_finish", "task_cancel"}
+            "task_request", "tasks", "task_finish", "task_cancel",
+            "share_folder", "grant_access", "requests", "approve_request", "deny_request", "accept_task",
+            "decline_task", "create_invite", "join", "revoke_access", "stop_sharing"}
 check("tool list", tools == expected, tools)
-forbidden = [t for t in tools if any(w in t for w in ("approve", "grant", "invite", "join", "share_add", "revoke", "accept", "decline"))]
-check("no owner-only tools exposed", not forbidden, forbidden)
+# Tools that widen access need the user's confirmation of each call.
+widening = {t["name"] for t in listed if t.get("_meta", {}).get("anthropic/requiresUserInteraction") is True}
+check("access-widening tools require the user", widening == {"share_folder", "grant_access", "approve_request",
+                                                             "create_invite", "join"}, widening)
 
 res, text = call("history", peer=PEER, limit=50)
 check("history shows both directions", "you \u2192" in text and "\u2192 you" in text and not res.get("isError"), text[:400])

@@ -64,6 +64,8 @@ impl Tab {
 enum Action {
     Approve { id: String, mode: Mode },
     Deny { id: String },
+    Share { id: String, mode: Mode },
+    NotShare { id: String },
     Accept { id: String },
     Decline { id: String },
     Revoke { id: String },
@@ -76,10 +78,21 @@ struct Confirm {
     action: Action,
 }
 
+/// What waits for the user's decision in the first tab.
+enum Review {
+    Access(Value),
+    Suggestion(Value),
+    Task(Value),
+}
+
 #[derive(Default)]
 struct Data {
     status: Value,
     requests: Vec<Value>,
+    /// Shares agents suggested.
+    suggestions: Vec<Value>,
+    /// Local copies of what peers share here.
+    copies: Vec<Value>,
     pending_tasks: Vec<Value>,
     grants: Value,
     shares: Vec<Value>,
@@ -184,6 +197,28 @@ fn whole(v: &Value) -> String {
     display_safe(v.as_str().unwrap_or(""))
 }
 
+/// A size in bytes, readable.
+fn size(v: &Value) -> String {
+    let n = v.as_i64().unwrap_or(0);
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
+    }
+}
+
+/// A folder path for a one-line list item: home shown as ~, long ones cut at the start.
+fn short_path(v: &Value) -> String {
+    let p = safe(v, 2000).replace('\n', " ");
+    let p = match dirs::home_dir().map(|h| h.to_string_lossy().into_owned()) {
+        Some(h) if p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+        _ => p,
+    };
+    let n = p.chars().count();
+    if n > 40 { format!("…{}", p.chars().skip(n - 39).collect::<String>()) } else { p }
+}
+
 fn num(v: &Value) -> String {
     v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "?".into())
 }
@@ -217,7 +252,7 @@ async fn fetch(paths: Paths) -> (Data, Option<String>) {
             }
         }
     };
-    let (status, req, pending, grants, shares, peers, tasks, invites) = tokio::join!(
+    let (status, req, pending, grants, shares, peers, tasks, invites, copies) = tokio::join!(
         ask(Ctl::Status),
         ask(Ctl::Requests { all: false }),
         ask(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: true }),
@@ -226,6 +261,7 @@ async fn fetch(paths: Paths) -> (Data, Option<String>) {
         ask(Ctl::Peers),
         ask(Ctl::Tasks { peer: None, all: false, for_agent: false, pending: false }),
         ask(Ctl::Invites),
+        ask(Ctl::Mirrors),
     );
     let mut err = None;
     let mut take = |r: Result<Value>| match r {
@@ -236,9 +272,12 @@ async fn fetch(paths: Paths) -> (Data, Option<String>) {
         }
     };
     let arr = |v: Value| v.as_array().cloned().unwrap_or_default();
+    let req = take(req);
     let d = Data {
         status: take(status),
-        requests: arr(take(req)["incoming"].clone()),
+        requests: arr(req["incoming"].clone()),
+        suggestions: arr(req["suggestions"].clone()),
+        copies: arr(take(copies)["copies"].clone()),
         pending_tasks: arr(take(pending)["tasks"].clone()),
         grants: take(grants),
         shares: arr(take(shares)),
@@ -395,7 +434,7 @@ impl App {
 
     fn len(&self, tab: Tab) -> usize {
         match tab {
-            Tab::Review => self.data.requests.len() + self.data.pending_tasks.len(),
+            Tab::Review => self.data.requests.len() + self.data.suggestions.len() + self.data.pending_tasks.len(),
             Tab::Access => self.grants_issued().len(),
             Tab::Peers => self.data.peers.len(),
             Tab::Tasks => self.data.tasks.len(),
@@ -408,11 +447,13 @@ impl App {
         let id = |v: Option<&Value>, f: &str| v.and_then(|v| v[f].as_str()).map(str::to_string);
         match tab {
             Tab::Review => {
-                let r = &self.data.requests;
+                let (r, s) = (&self.data.requests, &self.data.suggestions);
                 if i < r.len() {
                     id(r.get(i), "id").map(|k| format!("request:{k}"))
+                } else if i < r.len() + s.len() {
+                    id(s.get(i - r.len()), "id").map(|k| format!("suggestion:{k}"))
                 } else {
-                    id(self.data.pending_tasks.get(i - r.len()), "task_id").map(|k| format!("task:{k}"))
+                    id(self.data.pending_tasks.get(i - r.len() - s.len()), "task_id").map(|k| format!("task:{k}"))
                 }
             }
             Tab::Access => id(self.grants_issued().get(i), "id"),
@@ -455,14 +496,17 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The review item under the cursor: an access request or a task request.
-    fn review_item(&self) -> Option<(bool, Value)> {
+    /// The review item under the cursor.
+    fn review_item(&self) -> Option<Review> {
         let i = self.sel();
-        let r = &self.data.requests;
+        let (r, s) = (&self.data.requests, &self.data.suggestions);
         if i < r.len() {
-            return Some((true, r[i].clone()));
+            return Some(Review::Access(r[i].clone()));
         }
-        self.data.pending_tasks.get(i - r.len()).map(|t| (false, t.clone()))
+        if i < r.len() + s.len() {
+            return Some(Review::Suggestion(s[i - r.len()].clone()));
+        }
+        self.data.pending_tasks.get(i - r.len() - s.len()).map(|t| Review::Task(t.clone()))
     }
 
     fn ask(&mut self, lines: Vec<(String, Style)>, action: Action) {
@@ -474,7 +518,38 @@ impl App {
         let strong = Style::new().bold();
         match self.tab {
             Tab::Review => {
-                let Some((is_access, item)) = self.review_item() else { return };
+                let Some(review) = self.review_item() else { return };
+                let (is_access, item) = match review {
+                    Review::Access(v) => (true, v),
+                    Review::Task(v) => (false, v),
+                    Review::Suggestion(g) => {
+                        let id = one_line(&g["id"], 32);
+                        let (folder, peer) = (safe(&g["folder"], 1000), one_line(&g["peer"], 64));
+                        let mode = if g["mode"] == "write" { Mode::Write } else { Mode::Read };
+                        match c {
+                            's' => self.ask(
+                                vec![
+                                    (format!("Share {folder} with {peer} ({} access)?", mode.as_str().to_uppercase()), strong),
+                                    (format!("  {} file(s), {}; secret files stay hidden.", num(&g["files"]), size(&g["bytes"])), plain),
+                                    (
+                                        if mode == Mode::Write {
+                                            "Their machine keeps a read-only copy, and their agents can change files in it (overwritten files are backed up)."
+                                        } else {
+                                            "Their machine keeps a read-only copy that their agents can read."
+                                        }
+                                        .into(),
+                                        plain,
+                                    ),
+                                    ("You can revoke it at any time (Access tab).".into(), plain),
+                                ],
+                                Action::Share { id, mode },
+                            ),
+                            'd' => self.ask(vec![(format!("Do not share {folder} with {peer}?"), plain)], Action::NotShare { id }),
+                            _ => {}
+                        }
+                        return;
+                    }
+                };
                 let peer = one_line(&item["peer"], 64);
                 let id = item[if is_access { "id" } else { "task_id" }].as_str().unwrap_or("").to_string();
                 if is_access {
@@ -565,11 +640,18 @@ impl App {
     async fn perform(&mut self, action: Action) {
         let (ctl, done) = match action {
             Action::Approve { id, mode } => (
-                Ctl::Decide { id, approve: true, mode: Some(mode), expires_secs: None },
+                Ctl::Decide { id, approve: true, mode: Some(mode), expires_secs: None, confirmed: None },
                 format!("Allowed {} access.", mode.as_str()),
             ),
-            Action::Deny { id } => (Ctl::Decide { id, approve: false, mode: None, expires_secs: None }, "Denied.".into()),
-            Action::Accept { id } => (Ctl::TaskAccept { id }, "Accepted: your agents get the task with their next prompt.".into()),
+            Action::Deny { id } => (Ctl::Decide { id, approve: false, mode: None, expires_secs: None, confirmed: None }, "Denied.".into()),
+            Action::Share { id, mode } => (
+                Ctl::Decide { id, approve: true, mode: Some(mode), expires_secs: None, confirmed: None },
+                "Shared: their machine gets a copy, and your agent is told.".into(),
+            ),
+            Action::NotShare { id } => {
+                (Ctl::Decide { id, approve: false, mode: None, expires_secs: None, confirmed: None }, "Not shared; your agent is told.".into())
+            }
+            Action::Accept { id } => (Ctl::TaskAccept { id, confirmed: None }, "Accepted: your agents get the task with their next prompt.".into()),
             Action::Decline { id } => (Ctl::TaskDecline { id, reason: None }, "Declined.".into()),
             Action::Revoke { id } => (Ctl::Revoke { id }, "Revoked.".into()),
             Action::RemovePeer { peer } => (Ctl::PeerRemove { peer }, "Removed.".into()),
@@ -592,6 +674,8 @@ impl App {
         let s = &self.data.status;
         let online = match (&self.trouble, s["online"] == true) {
             (Some(_), _) => "no answer from agentdove".red(),
+            // Nothing asked yet: do not claim anything.
+            _ if self.last_refresh.is_none() => "loading…".dim(),
             (None, true) => "online".green(),
             (None, false) => "offline".red(),
         };
@@ -628,9 +712,10 @@ impl App {
         self.detail(f, right, detail);
         let keys = match self.tab {
             Tab::Review => match self.review_item() {
-                Some((true, r)) if r["mode"] == "write" => "r allow read · w allow write · d deny · ",
-                Some((true, _)) => "r allow read · d deny · ",
-                Some((false, _)) => "a accept · d decline · PgDn/space read on · ",
+                Some(Review::Access(r)) if r["mode"] == "write" => "r allow read · w allow write · d deny · ",
+                Some(Review::Access(_)) => "r allow read · d deny · ",
+                Some(Review::Suggestion(_)) => "s share · d do not share · ",
+                Some(Review::Task(_)) => "a accept · d decline · PgDn/space read on · ",
                 None => "",
             },
             Tab::Access => "x revoke · ",
@@ -714,6 +799,9 @@ impl App {
             .iter()
             .map(|r| format!("{} wants {} on '{}'", one_line(&r["peer"], 32), one_line(&r["mode"], 8), one_line(&r["share"], 32)))
             .collect();
+        items.extend(self.data.suggestions.iter().map(|g| {
+            format!("your agent suggests sharing {} with {}", short_path(&g["folder"]), one_line(&g["peer"], 32))
+        }));
         items.extend(
             self.data
                 .pending_tasks
@@ -721,10 +809,37 @@ impl App {
                 .map(|t| format!("task from {}: {}", one_line(&t["peer"], 32), one_line(&t["title"], 60))),
         );
         let cli = setup::cli();
-        let empty = format!("Nothing waits for you.\n\nPeers ask for access with `{cli} request`, and for tasks with `{cli} task send`; their requests show up here.");
+        let empty = if self.last_refresh.is_none() {
+            "Loading…".to_string()
+        } else {
+            format!(
+                "Nothing waits for you.\n\nPeers ask for access with `{cli} request`, and for tasks with `{cli} task send`; your agents suggest folders to share. They show up here."
+            )
+        };
         let mut d = Doc::default();
         let dim = Style::new().dim();
-        if let Some((is_access, item)) = self.review_item() {
+        if let Some(Review::Suggestion(g)) = self.review_item() {
+            let peer = one_line(&g["peer"], 64);
+            d.add("Your agent suggests sharing a folder", Style::new().bold());
+            d.add(format!("  {}", safe(&g["folder"], 2000)), Style::new().bold());
+            d.add(
+                format!("with {peer} ({} access): {} file(s), {}", one_line(&g["mode"], 8).to_uppercase(), num(&g["files"]), size(&g["bytes"])),
+                Style::new(),
+            );
+            d.add("Secret files (.env, keys, .git, …) stay hidden.", dim);
+            d.blank();
+            d.add("What is in it:", dim);
+            d.text(&whole(&g["about"]));
+            d.blank();
+            d.add("Why (written by your agent; a peer may have asked it to):", dim);
+            d.text(&whole(&g["reason"]));
+            d.blank();
+            d.add(format!("If you share it, {peer}'s machine keeps a read-only copy their agents can use. You can revoke it any time (Access tab)."), dim);
+        } else if let Some(review) = self.review_item() {
+            let (is_access, item) = match review {
+                Review::Access(v) => (true, v),
+                Review::Task(v) | Review::Suggestion(v) => (false, v),
+            };
             let peer = one_line(&item["peer"], 64);
             if is_access {
                 let share = one_line(&item["share"], 64);
@@ -769,12 +884,16 @@ impl App {
         let held = self.data.grants["held"].as_array().cloned().unwrap_or_default();
         if !held.is_empty() {
             d.blank();
-            d.add("What you can access:", dim);
+            d.add("What you can access (local copies your agents read like local files):", dim);
             for h in held {
                 d.add(
                     format!("  {}'s '{}': {}{}", one_line(&h["peer"], 64), one_line(&h["share"], 64), one_line(&h["mode"], 8), until(&h["expires_at"])),
                     Style::new(),
                 );
+                let copy = self.data.copies.iter().find(|c| c["peer"] == h["peer"] && c["share"] == h["share"]);
+                if let Some(p) = copy.and_then(|c| c["path"].as_str()) {
+                    d.add(format!("    → {}", clean_text(p, 2000)), dim);
+                }
             }
         }
         (items, "Who can access your shares", "Nobody has access to your shares.".into(), d)

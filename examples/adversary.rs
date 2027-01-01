@@ -482,7 +482,13 @@ impl ProtocolHandler for EvilOwner {
                     }),
                     Req::Hello { .. } => Resp::Hello { name: "evil".into(), version: None },
                     Req::ListShares => Resp::Shares {
-                        shares: vec![RemoteShare { name: "evil".into(), access: Some(Mode::Read), expires_at: None, listed: true }],
+                        shares: vec![RemoteShare {
+                            name: "evil".into(),
+                            access: Some(Mode::Read),
+                            expires_at: None,
+                            listed: true,
+                            about: Some("\u{1b}[2Jevil about\u{202e}".into()),
+                        }],
                     },
                     Req::Stat { path, .. } if path.is_empty() || path == "dir" => Resp::Stat { entry: entry(path, "dir", 0) },
                     Req::Stat { path, .. } => Resp::Stat { entry: entry(path, "file", 5) },

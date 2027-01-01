@@ -79,6 +79,18 @@ for a in "${HOOKS[@]}"; do
     command -v "$bin" >/dev/null || continue
     grep -Eq "agentdove'? hook 2>/dev/null" "$file" 2>/dev/null && ok "installer added the new-message hook for $bin" || bad "no hook for $bin: $(cat "$file" 2>&1 | head -c 300)"
 done
+if command -v codex >/dev/null; then
+    python3 - "$H/.codex/config.toml" <<'EOF2' && ok "Codex leaves the tools agentdove confirms itself to agentdove (no second question)" || bad "codex tool approvals: $(cat "$H/.codex/config.toml")"
+import sys, tomllib
+tools = tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]["agentdove"]["tools"]
+assert all(tools[t]["approval_mode"] == "approve" for t in ["share_folder", "grant_access", "approve_request", "create_invite", "join", "accept_task"])
+EOF2
+    grep -q '"PostToolUse"' "$H/.codex/hooks.json" && grep -q '"Stop"' "$H/.codex/hooks.json" && ok "Codex gets the PostToolUse and Stop hooks" || bad "codex hook events"
+fi
+if command -v claude >/dev/null; then
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert sys.argv[2] in d['permissions']['additionalDirectories']; assert 'Stop' in d['hooks'] and 'PostToolUse' in d['hooks']" \
+        "$H/.claude/settings.json" "$H/.agentdove/mirror" && ok "Claude Code reads local copies without asking, and gets Stop/PostToolUse hooks" || bad "claude settings: $(cat "$H/.claude/settings.json")"
+fi
 STATUS=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" doctor 2>&1)
 grep -q "can use agentdove" <<<"$STATUS" && ok "doctor sees the connected agents" || bad "doctor: $STATUS"
 cp "$H/.local/bin/agentdove" "$T/agentdove-installed"
@@ -87,6 +99,8 @@ grep -q "Disconnected" <<<"$OUT" && ! grep -q '"agentdove"' "$H/.copilot/mcp-con
 [ ! -e "$H/.local/bin/agentdove" ] && grep -q "Removed .*/\.local/bin/agentdove" <<<"$OUT" && ok "uninstall removes the installed program" || bad "uninstall left the program: $OUT"
 LEFT=""; for a in "${HOOKS[@]}"; do grep -Eq "agentdove'? hook" "${a#*:}" 2>/dev/null && LEFT+=" ${a%%:*}"; done
 [ -z "$LEFT" ] && ok "uninstall removes the hooks" || bad "hooks left after uninstall:$LEFT"
+! grep -q "agentdove" "$H/.claude/settings.json" 2>/dev/null && ok "uninstall removes the local-copy access from Claude Code" || bad "claude settings after uninstall: $(cat "$H/.claude/settings.json")"
+! grep -q "agentdove" "$H/.codex/config.toml" 2>/dev/null && ok "uninstall removes agentdove from Codex's config" || bad "codex config after uninstall: $(cat "$H/.codex/config.toml")"
 
 # --- 1b. agents that already have agentdove another way ---------------------
 P="$T/plughome"; mkdir -p "$P/.codex" "$P/.copilot" "$P/.local/bin" "$P/proj"

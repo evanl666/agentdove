@@ -25,9 +25,14 @@ share — with access that a human approves.
 
 * **Lightweight**: one binary, one-line install, no account, no server to run.
   Machines connect directly (NAT hole punching) and fall back to an encrypted relay.
-* **Works with any MCP agent**: Claude Code, Codex, GitHub Copilot CLI, Cursor, …
+* **Works with any MCP agent**: Claude Code, Codex, GitHub Copilot CLI, Gemini CLI,
+  Cursor, Antigravity, … and they work with each other.
+* **Agents work on their own**: folders peers share with you are kept as read-only
+  local copies your agent uses like its own files; messages from peers' agents reach a
+  working agent without you relaying anything.
 * **Owner-controlled**: nothing is visible to anyone until you share a folder and
-  grant access. Read-only by default; write access needs your explicit approval.
+  grant access. Read-only by default. Just tell your agent ("share ./notes with bob")
+  and confirm the exact folder and peer when it asks: no terminal needed.
 
 ## Install
 
@@ -54,8 +59,9 @@ evanl666/agentdove`.
 
 ### The command line
 
-Pairing machines and sharing folders are owner decisions, made in a terminal.
-`npx -y agentdove <command>` works without installing anything; to install:
+You can do everything by asking your agent (you confirm each decision); the command
+line is there if you prefer it. `npx -y agentdove <command>` works without installing
+anything; to install:
 
 ```sh
 curl -fsSL https://github.com/evanl666/agentdove/releases/latest/download/install.sh | sh
@@ -65,7 +71,7 @@ wget -qO- https://github.com/evanl666/agentdove/releases/latest/download/install
 
 One line, no Rust, no sudo (macOS and Linux). It installs a single binary into
 `~/.local/bin`, adds it to your PATH, and connects agentdove to the coding agents it
-finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI; agents that have
+finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI, Antigravity; agents that have
 the agentdove plugin keep using it). `agentdove
 update` upgrades in place (`agentdove doctor` tells you when a release is out).
 
@@ -97,6 +103,10 @@ curl -fsSL …/install.sh | sh -s -- join ad2…      # or, if installed: agentd
 wget -qO- …/install.sh | sh -s -- join ad2…       # where there is no curl
 npx -y agentdove join ad2…                        # or with Node.js, nothing to install
 ```
+
+Or ask your agent: *"share ./my-folder"*. It shows you what it will share, you
+confirm, and it gives you the code to pass on; on the other machine, tell that agent
+*"join ad2…"*.
 
 That's it. Both machines start agentdove at login (on Linux this needs a systemd user
 session; in containers or WSL without systemd, run `agentdove start` from your shell
@@ -139,6 +149,12 @@ to fix problems.
 | `rooms`, `room_send`, `room_history` | group conversations your user set up: list them, post, catch up | `room_send` only |
 | `task_request`, `tasks`, `task_finish`, `task_cancel` | ask a peer's agent to do a task and get the result back (their user accepts it first); report a task your user accepted | all but `tasks` |
 | `request_access` | ask an owner for read/write access | yes |
+| `requests` | what waits for your decision: peers' access and task requests, shares your agent proposed | no |
+| `share_folder`, `grant_access` | share a folder / give a peer access, after you confirm | agentdove asks |
+| `approve_request`, `deny_request` | decide on a request (approving needs your confirmation) | approving: agentdove asks |
+| `accept_task`, `decline_task` | accept a peer's task (agentdove's dialog shows you its whole text) or decline it | accepting: agentdove asks |
+| `create_invite`, `join` | pair with another machine, after you confirm | agentdove asks |
+| `revoke_access`, `stop_sharing` | take access back | yes |
 
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
 auto-allow reads and ask before anything leaves the machine. For fully autonomous
@@ -146,8 +162,17 @@ Codex runs, add `default_tools_approval_mode = "approve"` under
 `[plugins."agentdove@agentdove".mcp_servers.agentdove]` (Codex plugin) or
 `[mcp_servers.agentdove]` (connected with `agentdove setup`).
 
-Agents **cannot** share folders, create invites, join peers, approve requests or
-grant access — those are owner decisions.
+**Your decisions, through your agent.** Sharing, granting access, approving requests,
+accepting tasks and pairing are your decisions, but you make them by talking to your
+agent. Before anything widens access, you confirm that exact call: in Claude Code's own
+approval prompt (2.1.199 and later, which always asks a person for these tools), and
+otherwise in agentdove's own dialog (macOS; other agents' prompts can be skipped by
+auto-approval or an AI reviewer, so agentdove asks itself, and `agentdove setup` tells
+Codex to leave these tools to it, so you are asked once). When you do not answer
+within 50 seconds, or there is no dialog (Linux), the decision waits for you in
+`agentdove ui`. Accepting a task always uses agentdove's dialog, which shows you the
+whole text. Agents can also propose a share on their own (a peer's agent needs
+something from a folder here); it waits for your yes.
 
 The server also offers MCP **prompts** (slash commands in clients that support them,
 e.g. `/agentdove:handoff` in Claude Code): `handoff` (write a handoff and send it
@@ -155,13 +180,32 @@ after you confirm), `continue` (open a handoff you received and carry on), `ask`
 a peer's agent and wait for the answer) and `catch-up` (summarize the conversation
 with a peer and what is still open).
 
+## Peers' folders, as local files
+
+Folders peers share with you are kept as read-only local copies in
+`~/.agentdove/mirror/<peer>/<share>`, updated automatically (every two minutes, and
+right away when access changes or a session starts). Your agent reads and searches
+them with its usual tools, without asking; agentdove tells it where they are when a
+session starts. Secret files stay out, copies are limited to 1 GiB per share and 5
+GiB in total (files over 50 MiB are left out; `read_file`/`fetch_file` still get
+them), and a copy is deleted when your access ends. `agentdove setup` lets Claude
+Code and Gemini CLI read the copies without asking. `agentdove mirror` shows the
+copies; `agentdove mirror off [PEER SHARE]` turns them off, `mirror sync` updates
+them now.
+
+`agentdove` (the overview) shows what you share and with whom, what peers share with
+you and where the copies are; `agentdove log` shows what peers and your agents did.
+
 ## New messages show up on their own
 
 You don't have to tell your agent to check its inbox. When a peer sends something,
-it shows up in your agent's session the next time you send a prompt (and when a
-session starts), clearly marked as untrusted content from another machine.
-`agentdove setup` adds a small hook for this to Claude Code, Codex, Copilot CLI
-and Gemini CLI (the agentdove plugins for Claude Code and Copilot CLI ship it too).
+it shows up in your agent's session when a session starts, with your next prompt and
+after the agent's next tool call, clearly marked as untrusted content from another
+machine. When the agent is about to stop while something new arrived, it is told to
+read it and carry on (a fixed note, never the peer's text; each item does this once,
+at most 8 times an hour). `agentdove setup` adds small hooks for this to Claude Code,
+Codex, Copilot CLI and Gemini CLI (the agentdove plugins ship them too); agents
+without hooks (Cursor, Antigravity) learn what they can use when they start.
 Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
 `agentdove setup --no-hooks` turns this off (`--hooks` turns it back on).
 
@@ -307,7 +351,7 @@ removed in the agent (it prints the commands).
 ```
 agentdove                              overview and next steps
 agentdove ui                           dashboard: decide on requests, see and revoke access
-agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB]
+agentdove share <dir> [--write] [--uses N] [--access-for 7d] [--listed] [--exclude GLOB] [--about "…"]
 agentdove share ls | share rm <name>
 agentdove join <code> [--peer-name NAME]
 agentdove pair [--share NAME|DIR] [--write] [--access-for D] | pair <short-code> [--peer-name NAME]
@@ -324,7 +368,8 @@ agentdove room [ls] | room create <name> <peer>… | room add|rm <name> <peer>�
 agentdove room send <name> <text> [--reply-to ID] | room history <name> [-n 30]
 agentdove task send <peer> "…" [--title T] | tasks [--all] | task show|accept|decline|done|fail|cancel <id> [-m …]
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] [--room R] [--task ID] | history <peer> [-n 30]
-agentdove setup [claude|codex|copilot|cursor|gemini|json] [--remove] [--no-hooks|--hooks]
+agentdove mirror [on|off [PEER SHARE] | sync]          (local copies of peers' shares)
+agentdove setup [claude|codex|copilot|cursor|gemini|antigravity|json] [--remove] [--no-hooks|--hooks]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
 ```
@@ -373,17 +418,28 @@ access also stops uploads in flight; a temp file left by a crash is deleted at t
 next start; overwritten files are backed up to
 `~/.agentdove/backups` for 14 days. Every access is in `agentdove log`.
 
-**Human in the loop.** Access-expanding commands (`share`, `invite`, `join`, `pair`,
-`approve`, `grant`), accepting task requests (`task accept`/`decline`) and the `ui`
-dashboard refuse to run inside a detected AI-agent shell (Claude Code,
-Codex, Copilot CLI, Cursor, Gemini CLI) and are not available as MCP tools. This is
-a guard rail against a manipulated agent, not a sandbox: an agent with unrestricted
-shell access runs with your privileges — keep your agent's command approvals on.
+**Human in the loop.** Agents act on their own within the access you gave; anything
+that widens access (sharing, granting, approving a request, accepting a task, pairing)
+needs your confirmation of that exact call. agentdove takes an agent's own approval
+prompt as your confirmation only where the prompt cannot be skipped: Claude Code
+2.1.199+, where agentdove marks these tools as always needing user interaction (other
+agents can approve tool calls on their own: auto-approval modes, AI reviewers).
+Otherwise agentdove shows its own dialog, which an agent in a terminal cannot click,
+or the decision waits in `agentdove ui`; a decision whose tool call gave up waiting
+is not carried out. The approval prompt shows the
+arguments, so `approve_request` must name the peer, the share or folder and the mode,
+and is refused if they differ from the request. Accepting a task always uses agentdove's
+dialog, so you read the text your agent will get. Agents are told never to make these
+calls because a peer asked. The same commands in a terminal (`share`, `invite`, `join`,
+`pair`, `approve`, `grant`, `task accept`) and the `ui` dashboard refuse to run inside
+a detected AI-agent shell. This is a guard rail against a manipulated agent, not a
+sandbox: an agent with unrestricted shell access runs with your privileges — keep your
+agent's command approvals on.
 
-**Task requests.** A peer's task request is shown only to you (a notification, the
-macOS dialog, `agentdove tasks`), never to your agents, until you accept it; agents
-cannot list, read or accept pending requests (the guard rail above applies).
-Accepting gives the peer no access: your agent gets the text as a task, marked as
+**Task requests.** A peer's task request is shown to you (a notification, the macOS
+dialog, `agentdove tasks`) and to your agent's `requests` tool, marked as untrusted
+text from the peer, so it can tell you about it; it becomes a task only when you accept
+it in agentdove's dialog or `ui`. Accepting gives the peer no access: your agent gets the text as a task, marked as
 written by the peer, and reports back what it chooses to. What you read is exactly
 what your agent gets: characters a model reads but a screen does not show (Unicode
 tags, zero-width characters, stray variation selectors and joiners, combining
@@ -393,6 +449,12 @@ Accept only for text it shows in full. Peers can have at most 20
 open requests with you and send 50 a day; undecided requests expire after 7 days.
 A task's status only moves forward, so a replayed or delayed update cannot undo an
 outcome.
+
+**Local copies.** Copies of peers' shares are written with the same protections as
+downloads (below), as read-only files in a folder only you can open. A copy changed on
+this machine is restored at the next check. agentdove deletes only files it copied
+that are gone from a complete listing of the share, and the whole copy when your access
+ends. Checking an unchanged share costs one small request, not logged at the owner.
 
 **Protecting the downloader.** A malicious owner cannot plant files: remote names are
 validated (same secret/auto-run rules as above, plus git repository internals), all
@@ -432,6 +494,7 @@ with `"relays": ["https://relay.example.com"]` in `~/.agentdove/config.json` or
 | `AGENTDOVE_DIALOG_TIMEOUT` | seconds the approval dialog stays open (default 600; a reminder follows) |
 | `AGENTDOVE_NO_AUTOSETUP` / `AGENTDOVE_NO_AUTOSTART` | do not connect agents / start at login automatically |
 | `AGENTDOVE_NO_HOOK` | do not show new messages in agent sessions (also `"hooks": false` in `config.json`, set by `agentdove setup --no-hooks`) |
+| `AGENTDOVE_NO_MIRROR` | keep no local copies of peers' shares (also `agentdove mirror off`) |
 | `AGENTDOVE_INSTALL_DIR`, `AGENTDOVE_VERSION` | installer: target directory, release tag |
 | `AGENTDOVE_LOG` | log filter, e.g. `agentdove=debug` |
 | `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` | HTTP(S) proxy for reaching relays (or `"proxy"` in `config.json`) |

@@ -13,6 +13,7 @@ use crate::{
     ipc::Ctl,
     localfs::Dir,
     node::{FetchTarget, MAX_READ_BYTES, Node, WriteSource, short_id},
+    proto::Mode,
     sandbox::{Share, build_excludes, fold, local_write_rel, normalize_rel},
     store::{ShareRow, now},
 };
@@ -212,7 +213,46 @@ fn guess_mime(path: &str) -> &'static str {
     }
 }
 
+/// Handles one request; what this machine's agents (or its user) did with
+/// peers' files and theirs goes to the log too ("(you)"), so the user can see
+/// where things were written and saved.
 pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
+    let activity = activity_of(&ctl);
+    let r = handle_ctl(node, ctl).await;
+    if let (Some((op, share, path, detail)), Ok(v)) = (activity, &r) {
+        let detail = match op {
+            "fetched" => v["dest"].as_str().map(|d| format!("to {d}")),
+            "saved" => v["saved"].as_str().map(|d| format!("from {} to {d}", v["from"].as_str().unwrap_or("?"))),
+            _ => detail,
+        };
+        node.db().audit("local", op, share.as_deref(), path.as_deref(), true, detail.as_deref());
+    }
+    r
+}
+
+/// (op, share, path, detail) to log for requests that move files.
+type Activity = (&'static str, Option<String>, Option<String>, Option<String>);
+
+fn activity_of(ctl: &Ctl) -> Option<Activity> {
+    match ctl {
+        Ctl::Write { peer, share, path, .. } => Some(("wrote", Some(format!("{peer}:{share}")), Some(path.clone()), None)),
+        Ctl::Fetch { peer, share, path, .. } => Some(("fetched", Some(format!("{peer}:{share}")), Some(path.clone()), None)),
+        Ctl::SaveFile { .. } => Some(("saved", None, None, None)),
+        Ctl::SendFile { peer, source, .. } => Some(("sent_file", None, None, Some(format!("{source} to {peer}")))),
+        Ctl::ShareFolder { folder, peer, write, confirmed: Some(_), .. } => Some((
+            "agent_share",
+            None,
+            None,
+            Some(match peer {
+                Some(p) => format!("{folder} with {p} ({})", if *write { "write" } else { "read" }),
+                None => folder.clone(),
+            }),
+        )),
+        _ => None,
+    }
+}
+
+async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
     match ctl {
         Ctl::Status => {
             let relay = node.connected_relay();
@@ -286,7 +326,7 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                         }))
                         .collect();
                     json!({"name": s.name, "path": s.path, "listed": s.listed,
-                           "excludes": s.excludes, "access": access})
+                           "excludes": s.excludes, "access": access, "about": s.about})
                 })
                 .collect();
             Ok(json!(shares))
@@ -318,12 +358,24 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             node.mirror_kick.notify_one();
             let copies = node.mirror_view()["copies"].clone();
             let db = node.db();
-            let peers: Vec<Value> = db
-                .contacts()?
-                .iter()
-                .map(|c| json!({"name": c.name, "last_seen": c.last_seen}))
+            let contacts = db.contacts()?;
+            let peers: Vec<Value> = contacts.iter().map(|c| json!({"name": c.name, "last_seen": c.last_seen})).collect();
+            let name = |id: &str| contacts.iter().find(|c| c.id == id).map(|c| c.name.clone());
+            // What this machine shares, and with whom.
+            let grants = db.active_grants(None)?;
+            let mine: Vec<Value> = db
+                .shares()?
+                .into_iter()
+                .filter_map(|sh| {
+                    let who: Vec<Value> = grants
+                        .iter()
+                        .filter(|g| g.share == sh.name)
+                        .filter_map(|g| name(&g.peer).map(|n| json!({"peer": n, "mode": g.mode.as_str()})))
+                        .collect();
+                    (!who.is_empty()).then(|| json!({"share": sh.name, "path": sh.path, "about": sh.about, "peers": who}))
+                })
                 .collect();
-            Ok(json!({"peers": peers, "copies": copies, "mirror_root": node.mirror_root()}))
+            Ok(json!({"peers": peers, "copies": copies, "mine": mine, "mirror_root": node.mirror_root()}))
         }
         Ctl::Ls {
             peer,
@@ -600,7 +652,24 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             };
             let incoming: Vec<Value> = db.requests("in", !all)?.into_iter().map(fmt).collect();
             let outgoing: Vec<Value> = db.requests("out", !all)?.into_iter().map(fmt).collect();
-            Ok(json!({"incoming": incoming, "outgoing": outgoing}))
+            let suggestions: Vec<Value> = db
+                .suggestions(!all)?
+                .into_iter()
+                .map(|s| {
+                    let peer = match s.peer.as_str() {
+                        "" => String::new(),
+                        p => db.contact_by_id(p).ok().flatten().map(|c| c.name).unwrap_or_else(|| short_id(p)),
+                    };
+                    let mut v = json!(s);
+                    v["peer"] = json!(peer);
+                    v
+                })
+                .collect();
+            Ok(json!({"incoming": incoming, "outgoing": outgoing, "suggestions": suggestions}))
+        }
+        Ctl::ShareFolder { folder, peer, write, about, reason, confirmed } => {
+            let mode = if write { Mode::Write } else { Mode::Read };
+            node.share_folder(&folder, peer.as_deref(), mode, &about, &reason, confirmed).await
         }
         Ctl::ShareAdd {
             name,
@@ -608,49 +677,13 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             listed,
             excludes,
             allow_broad,
-        } => {
-            if !crate::config::valid_name(&name) {
-                bail!("invalid share name {name:?}: {}", crate::config::name_rule(&name));
-            }
-            let root = fs::canonicalize(absolute(&path)?)
-                .map_err(|e| anyhow!("cannot share {path}: {e}"))?;
-            if !root.is_dir() {
-                bail!("{} is not a directory", root.display());
-            }
-            let home = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok());
-            let broad = root.parent().is_none()
-                || home.as_ref().is_some_and(|h| h.starts_with(&root));
-            if broad && !allow_broad {
-                bail!(
-                    "refusing to share {} because it contains your whole home directory; share a specific project folder instead (or pass --allow-broad)",
-                    root.display()
-                );
-            }
-            let state = fs::canonicalize(&node.paths.home)?;
-            if root.starts_with(&state) {
-                bail!("refusing to share agentdove's own state directory");
-            }
-            build_excludes(&excludes)?;
-            Share::open(&name, &root, &excludes).map_err(|e| anyhow!("{e}"))?;
-            let db = node.db();
-            if db.share(&name)?.is_some() {
-                bail!("a share named '{name}' already exists");
-            }
-            let row = ShareRow {
-                name: name.clone(),
-                path: root.to_string_lossy().into_owned(),
-                listed,
-                excludes,
-                created_at: now(),
-            };
-            db.add_share(&row)?;
-            db.audit("local", "share_add", Some(&name), Some(&row.path), true, None);
-            Ok(json!(row))
-        }
+            about,
+        } => Ok(json!(create_share(node, &name, &path, listed, excludes, allow_broad, about.as_deref())?)),
         Ctl::ShareUpdate {
             name,
             add_excludes,
             listed,
+            about,
         } => {
             build_excludes(&add_excludes)?;
             let db = node.db();
@@ -663,13 +696,33 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             }
             let listed = row.listed || listed;
             db.update_share(&name, &excludes, listed)?;
+            if let Some(a) = about {
+                let a = crate::node::about_text(&a);
+                db.set_share_about(&name, Some(a.as_str()).filter(|a| !a.is_empty()))?;
+            }
             db.audit("local", "share_update", Some(&name), None, true, None);
             Ok(json!({"name": name, "excludes": excludes, "listed": listed}))
         }
         Ctl::Invites => Ok(json!(node.db().invites()?)),
         Ctl::TaskRequest { peer, title, task } => node.task_request(&peer, title.as_deref(), &task).await,
         Ctl::Tasks { peer, all, for_agent, pending } => node.tasks_view(peer.as_deref(), all, for_agent, pending),
-        Ctl::TaskAccept { id } => node.task_accept(&id),
+        Ctl::TaskAccept { id, confirmed } => {
+            if confirmed == Some(false) {
+                let (text, whole) = node.task_dialog_text(&id)?;
+                if !whole {
+                    bail!(
+                        "this task's text is too long to confirm in a dialog: your user can read and accept it in `{} ui`",
+                        crate::setup::cli()
+                    );
+                }
+                let waiting = format!(
+                    "waits for your user (not confirmed): they can accept it in `{} ui`; you get a notice when they do (wait_for_message). Do not ask again.",
+                    crate::setup::cli()
+                );
+                node.consent(confirmed, || text, &["Not now", "Accept"], &waiting).await?;
+            }
+            node.task_accept(&id)
+        }
         Ctl::TaskDecline { id, reason } => node.task_decline(&id, reason),
         Ctl::TaskFinish { id, status, result } => node.task_finish(&id, &status, &result),
         Ctl::TaskCancel { id } => node.task_cancel(&id),
@@ -698,14 +751,49 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             label,
             uses,
             grant_secs,
-        } => node.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await,
-        Ctl::Join { code, as_name } => node.join(&code, as_name).await,
+            confirmed,
+        } => {
+            let gives = match &share {
+                Some(sh) => {
+                    let path = node.db().share(sh)?.map(|r| r.path).unwrap_or_default();
+                    format!(" and gets {} access to your '{sh}' ({path})", mode.unwrap_or(Mode::Read).as_str().to_uppercase())
+                }
+                None => String::new(),
+            };
+            let text = || {
+                format!(
+                    "Your AI agent asks to create an invite code. Whoever gets the code can pair their machine with this one{gives}. \
+                     It can be used {uses} time(s), within {}.",
+                    crate::store::rfc3339(now() + ttl_secs).replace('T', " ")
+                )
+            };
+            node.consent(confirmed, text, &["Don't create", "Create code"], "no invite: your user did not confirm it (they can make one in `agentdove ui` or with `agentdove invite`)").await?;
+            node.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await
+        }
+        Ctl::Join { code, as_name, confirmed } => {
+            let text = || {
+                "Your AI agent asks to pair this machine with the machine that made an invite code it was given. \
+                 That machine's user and agents could then message your agents and use what you share with them."
+                    .to_string()
+            };
+            node.consent(confirmed, text, &["Don't pair", "Pair"], "not paired: your user did not confirm it (they can run `agentdove join <code>` themselves)").await?;
+            node.join(&code, as_name).await
+        }
         Ctl::Decide {
             id,
             approve,
             mode,
             expires_secs,
+            confirmed,
         } => {
+            if approve && confirmed == Some(false) {
+                let text = node.decision_dialog_text(&id, mode)?;
+                let waiting = format!(
+                    "waits for your user (not confirmed): it stays pending and they can decide in `{} ui`; you get a notice when they do. Do not ask again.",
+                    crate::setup::cli()
+                );
+                node.consent(confirmed, || text, &["Not now", "Approve"], &waiting).await?;
+            }
             node.decide(&id, approve, mode, expires_secs.map(grant_expiry).transpose()?)
                 .await
         }
@@ -714,7 +802,16 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             share,
             mode,
             expires_secs,
-        } => node.grant_direct(&peer, &share, mode, expires_secs.map(grant_expiry).transpose()?),
+            confirmed,
+        } => {
+            if confirmed == Some(false) {
+                // As an agent's request to share that folder with the peer.
+                let row = node.db().share(&share)?.ok_or_else(|| anyhow!("no share named '{share}'"))?;
+                let about = row.about.clone().unwrap_or_else(|| share.clone());
+                return node.share_folder(&row.path, Some(&peer), mode, &about, "your agent asked to give access", confirmed).await;
+            }
+            node.grant_direct(&peer, &share, mode, expires_secs.map(grant_expiry).transpose()?)
+        }
         Ctl::Grants => {
             let db = node.db();
             let name = |id: &str| {
@@ -820,6 +917,58 @@ pub async fn handle(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!({"stopping": true}))
         }
     }
+}
+
+/// Shares a folder (validated like `agentdove share`): the command, and a
+/// share the user approved from an agent's suggestion.
+pub(crate) fn create_share(
+    node: &Node,
+    name: &str,
+    path: &str,
+    listed: bool,
+    excludes: Vec<String>,
+    allow_broad: bool,
+    about: Option<&str>,
+) -> Result<crate::store::ShareRow> {
+    let name = name.to_string();
+    if !crate::config::valid_name(&name) {
+        bail!("invalid share name {name:?}: {}", crate::config::name_rule(&name));
+    }
+    let root = fs::canonicalize(absolute(path)?)
+        .map_err(|e| anyhow!("cannot share {path}: {e}"))?;
+    if !root.is_dir() {
+        bail!("{} is not a directory", root.display());
+    }
+    let home = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok());
+    let broad = root.parent().is_none()
+        || home.as_ref().is_some_and(|h| h.starts_with(&root));
+    if broad && !allow_broad {
+        bail!(
+            "refusing to share {} because it contains your whole home directory; share a specific project folder instead (or pass --allow-broad)",
+            root.display()
+        );
+    }
+    let state = fs::canonicalize(&node.paths.home)?;
+    if root.starts_with(&state) {
+        bail!("refusing to share agentdove's own state directory");
+    }
+    build_excludes(&excludes)?;
+    Share::open(&name, &root, &excludes).map_err(|e| anyhow!("{e}"))?;
+    let db = node.db();
+    if db.share(&name)?.is_some() {
+        bail!("a share named '{name}' already exists");
+    }
+    let row = ShareRow {
+        name: name.clone(),
+        path: root.to_string_lossy().into_owned(),
+        listed,
+        excludes,
+        created_at: now(),
+        about: about.map(crate::node::about_text).filter(|a| !a.is_empty()),
+    };
+    db.add_share(&row)?;
+    db.audit("local", "share_add", Some(&name), Some(&row.path), true, None);
+    Ok(row)
 }
 
 /// Local copies of peers' shares that exist now: peer, share, path, mode.

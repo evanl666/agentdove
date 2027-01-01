@@ -312,6 +312,41 @@ impl FetchTarget {
     }
 }
 
+thread_local! {
+    /// Databases this thread holds locked (see [`Node::db`]).
+    static DB_HELD: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The locked database.
+pub struct Db<'a> {
+    guard: MutexGuard<'a, Store>,
+    key: usize,
+}
+
+impl std::ops::Deref for Db<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Db<'_> {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.guard
+    }
+}
+
+impl Drop for Db<'_> {
+    fn drop(&mut self) {
+        DB_HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().rposition(|k| *k == self.key) {
+                h.remove(i);
+            }
+        });
+    }
+}
+
 pub struct Node {
     pub paths: Paths,
     pub name: String,
@@ -361,6 +396,17 @@ impl std::fmt::Debug for Node {
     }
 }
 
+/// A share description as stored and shown: one line, plain, capped.
+pub fn about_text(a: &str) -> String {
+    let line = crate::proto::display_safe(a).replace('\n', " ");
+    let line = line.trim();
+    if line.chars().count() > crate::proto::MAX_ABOUT_CHARS {
+        format!("{}…", line.chars().take(crate::proto::MAX_ABOUT_CHARS - 1).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 pub fn short_id(id: &str) -> String {
     id.chars().take(10).collect()
 }
@@ -397,8 +443,16 @@ impl Node {
         }
     }
 
-    pub fn db(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    /// The database. Never take it again while holding it (that would
+    /// deadlock): doing so panics instead, failing only that request.
+    pub fn db(&self) -> Db<'_> {
+        let key = std::ptr::from_ref(&self.store) as usize;
+        if DB_HELD.with(|h| h.borrow().contains(&key)) {
+            panic!("agentdove bug: the database is already locked on this thread");
+        }
+        let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        DB_HELD.with(|h| h.borrow_mut().push(key));
+        Db { guard, key }
     }
 
     pub fn id(&self) -> EndpointId {
@@ -1063,6 +1117,7 @@ impl Node {
                 access: grant.as_ref().map(|g| g.mode),
                 expires_at: grant.and_then(|g| g.expires_at),
                 listed: s.listed,
+                about: s.about,
             });
         }
         Ok(Resp::Shares { shares: out })
@@ -1387,6 +1442,10 @@ impl Node {
         mode: Option<Mode>,
         expires_at: Option<i64>,
     ) -> Result<Value> {
+        // A share an agent suggested to the user.
+        if self.db().suggestion(id)?.is_some() {
+            return self.decide_suggestion(id, approve, mode, expires_at);
+        }
         let (req, grant) = {
             let db = self.db();
             // The id the owner sees, or the one the requester quotes (older
@@ -1776,6 +1835,9 @@ impl Node {
             Resp::Shares { mut shares } => {
                 // Share names come from the peer: accept only well-formed ones.
                 shares.retain(|s| crate::config::valid_name(&s.name));
+                for s in shares.iter_mut() {
+                    s.about = s.about.as_deref().map(|a| about_text(a)).filter(|a| !a.is_empty());
+                }
                 let db = self.db();
                 let id_s = id.to_string();
                 let mut seen = HashSet::new();
@@ -3947,8 +4009,10 @@ fn apply_event(db: &Store, peer: &str, d: &Value) {
     }
 }
 
+pub mod consent;
 pub mod mirror;
 mod rooms;
+pub mod suggest;
 pub mod tasks;
 pub use rooms::{MAX_MEMBERS, room_label};
 

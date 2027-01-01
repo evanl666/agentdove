@@ -79,6 +79,8 @@ pub struct ShareRow {
     pub listed: bool,
     pub excludes: Vec<String>,
     pub created_at: i64,
+    /// What is in it, in a few words (shown to peers, 0.9+).
+    pub about: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +91,23 @@ pub struct GrantRow {
     pub mode: Mode,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+}
+
+/// A share an agent suggested (see node/suggest.rs).
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestionRow {
+    pub id: String,
+    pub folder: String,
+    pub peer: String,
+    pub mode: String,
+    pub about: String,
+    pub reason: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub status: String,
+    pub share: Option<String>,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
 }
 
 /// A local copy of a peer's share (see node/mirror.rs).
@@ -306,8 +325,21 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1, stamp TEXT, synced_at INTEGER, checked_at INTEGER,
                 files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
                 skipped TEXT NOT NULL DEFAULT '[]', error TEXT, manifest TEXT, PRIMARY KEY(peer, share));
+            -- Shares an agent suggested to its user (0.9); the user decides.
+            CREATE TABLE IF NOT EXISTS suggestions(
+                id TEXT PRIMARY KEY, folder TEXT NOT NULL, peer TEXT NOT NULL, mode TEXT NOT NULL,
+                about TEXT NOT NULL, reason TEXT NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL,
+                status TEXT NOT NULL, share TEXT, created_at INTEGER NOT NULL, decided_at INTEGER);
             "#,
         )?;
+        // Columns added without a schema bump (older versions ignore them).
+        {
+            let mut st = conn.prepare("PRAGMA table_info(shares)")?;
+            let cols: Vec<String> = st.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
+            if !cols.iter().any(|c| c == "about") {
+                conn.execute("ALTER TABLE shares ADD COLUMN about TEXT", [])?;
+            }
+        }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             anyhow::bail!(
@@ -352,6 +384,12 @@ impl Store {
             "DELETE FROM requests WHERE status != 'pending' AND created_at < ?1",
             [now() - 90 * 86400],
         )?;
+        // Suggestions nobody decided on go stale after a week.
+        conn.execute(
+            "UPDATE suggestions SET status='expired', decided_at=?1 WHERE status='pending' AND created_at < ?2",
+            [now(), now() - 7 * 86400],
+        )?;
+        conn.execute("DELETE FROM suggestions WHERE status != 'pending' AND created_at < ?1", [now() - 30 * 86400])?;
         Ok(())
     }
 
@@ -471,13 +509,14 @@ impl Store {
 
     pub fn add_share(&self, s: &ShareRow) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO shares(name,path,listed,excludes,created_at) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO shares(name,path,listed,excludes,created_at,about) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 s.name,
                 s.path,
                 s.listed,
                 serde_json::to_string(&s.excludes)?,
-                s.created_at
+                s.created_at,
+                s.about
             ],
         )?;
         Ok(())
@@ -504,6 +543,7 @@ impl Store {
             listed: r.get(2)?,
             excludes: serde_json::from_str(&ex).unwrap_or_default(),
             created_at: r.get(4)?,
+            about: r.get(5)?,
         })
     }
 
@@ -511,7 +551,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT name,path,listed,excludes,created_at FROM shares WHERE name=?1",
+                "SELECT name,path,listed,excludes,created_at,about FROM shares WHERE name=?1",
                 [name],
                 Self::share_from_row,
             )
@@ -521,7 +561,7 @@ impl Store {
     pub fn shares(&self) -> Result<Vec<ShareRow>> {
         let mut st = self
             .conn
-            .prepare("SELECT name,path,listed,excludes,created_at FROM shares ORDER BY name")?;
+            .prepare("SELECT name,path,listed,excludes,created_at,about FROM shares ORDER BY name")?;
         let rows = st.query_map([], Self::share_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -643,6 +683,63 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- shares agents suggested ----
+
+    pub fn add_suggestion(&self, r: &SuggestionRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO suggestions(id,folder,peer,mode,about,reason,files,bytes,status,share,created_at,decided_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![r.id, r.folder, r.peer, r.mode, r.about, r.reason, r.files, r.bytes, r.status, r.share, r.created_at, r.decided_at],
+        )?;
+        Ok(())
+    }
+
+    fn suggestion_from_row(r: &rusqlite::Row) -> rusqlite::Result<SuggestionRow> {
+        Ok(SuggestionRow {
+            id: r.get(0)?,
+            folder: r.get(1)?,
+            peer: r.get(2)?,
+            mode: r.get(3)?,
+            about: r.get(4)?,
+            reason: r.get(5)?,
+            files: r.get(6)?,
+            bytes: r.get(7)?,
+            status: r.get(8)?,
+            share: r.get(9)?,
+            created_at: r.get(10)?,
+            decided_at: r.get(11)?,
+        })
+    }
+
+    pub fn suggestion(&self, id: &str) -> Result<Option<SuggestionRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,folder,peer,mode,about,reason,files,bytes,status,share,created_at,decided_at FROM suggestions WHERE id=?1",
+                [id],
+                Self::suggestion_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Pending suggestions (all), and decided ones of the last day.
+    pub fn suggestions(&self, pending_only: bool) -> Result<Vec<SuggestionRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id,folder,peer,mode,about,reason,files,bytes,status,share,created_at,decided_at FROM suggestions
+             WHERE status='pending' OR (?1=0 AND decided_at > ?2) ORDER BY created_at",
+        )?;
+        let rows = st.query_map(params![pending_only as i64, now() - 86400], Self::suggestion_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Settles a pending suggestion; false if it was not pending any more.
+    pub fn decide_suggestion(&self, id: &str, status: &str, share: Option<&str>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE suggestions SET status=?2, share=?3, decided_at=?4 WHERE id=?1 AND status='pending'",
+            params![id, status, share, now()],
+        )? > 0)
     }
 
     // ---- local copies of peers' shares ----
@@ -856,6 +953,11 @@ impl Store {
         let mut st = self.conn.prepare("SELECT peer FROM invite_uses WHERE token_hash LIKE ?1 || '%' ORDER BY at")?;
         let peers = st.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((live, peers))
+    }
+
+    pub fn set_share_about(&self, name: &str, about: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE shares SET about=?2 WHERE name=?1", params![name, about])?;
+        Ok(())
     }
 
     pub fn update_share(&self, name: &str, excludes: &[String], listed: bool) -> Result<()> {
