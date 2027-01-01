@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.0 hook 2>/dev/null; exit 0",
+            "command": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.1 hook 2>/dev/null; exit 0",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.0 hook 2>/dev/null; exit 0",
+            "command": "a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.1 hook 2>/dev/null; exit 0",
             "timeout": 15
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.0 hook 2>/dev/null; exit 0",
+            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.1 hook 2>/dev/null; exit 0",
             "timeout": 15
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.0 hook 2>/dev/null; exit 0",
+            "command": "[ -S \"$HOME/.agentdove/agentdove.sock\" ] || exit 0; a=\"$HOME/.local/bin/agentdove\"; [ -x \"$a\" ] || a=$(command -v agentdove 2>/dev/null); { [ -n \"$a\" ] && \"$a\" hook 2>/dev/null; } || npx -y agentdove@0.10.1 hook 2>/dev/null; exit 0",
             "timeout": 15
           }
         ]

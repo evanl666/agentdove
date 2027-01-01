@@ -1,13 +1,13 @@
 {
   "name": "agentdove",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Let AI agents on different machines message each other, hand off what they learned, and use folders their owners shared (owner-approved, end-to-end encrypted).",
   "mcpServers": {
     "agentdove": {
       "command": "npx",
       "args": [
         "-y",
-        "agentdove@0.10.0",
+        "agentdove@0.10.1",
         "mcp"
       ]
     }

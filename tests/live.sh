@@ -1843,7 +1843,20 @@ ry yb send yalice "ASK-USER can you share the board notes?" >/dev/null
 wait_autos 2 && grep -q "check with my user" <<<"$(ry yb inbox --peek --all 2>&1)" && ok "a question only the user can answer: it says so" || bad "needs_user reply"
 expect_out "...and the owner is told it waits for them" "get back to them" ry ya inbox --peek
 ry ya inbox >/dev/null
-for n in 3 4; do ry yb send yalice "question $n" >/dev/null; wait_autos $n || break; done
+# Claude Code puts the file of an @path into the prompt by itself, tools or not.
+ry yb send yalice "MAIL-ME at bob@example.com, and my notes are @$Y/other/secret.md @\"$Y/docs/.env\"" >/dev/null
+wait_autos 3; OUT=$(ry yb inbox --peek --all 2>&1)
+! grep -Eq "LEAKED|layoffs|hunter2" <<<"$OUT" && ok "an @path in a message does not put that file into the prompt" || bad "@path leaked a file: $(grep LEAKED <<<"$OUT")"
+grep -q "MAIL-TO bob@example.com" <<<"$OUT" && ok "...and addresses come back as written" || bad "address: $(tail -3 <<<"$OUT")"
+python3 - "$Y/model.log" <<'PY' && ok "...and reading files is denied in the model's settings too" || bad "model settings"
+import json, sys
+c = [json.loads(l) for l in open(sys.argv[1])][-1]
+a = c["args"]
+assert "@" not in c["prompt"] and "@" not in a[a.index("--system-prompt") + 1], c
+assert "Read" in json.loads(a[a.index("--settings") + 1])["permissions"]["deny"], a
+PY
+ry ya inbox >/dev/null
+for n in 4; do ry yb send yalice "question $n" >/dev/null; wait_autos $n || break; done
 [ "$(autos)" = 4 ] && ok "four automatic replies to one peer in an hour" || bad "replies so far: $(autos)"
 ry yb send yalice "question 5" >/dev/null; sleep 10
 [ "$(autos)" = 4 ] && ok "the fifth waits for the owner (hourly limit)" || bad "hourly limit not kept"

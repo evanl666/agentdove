@@ -475,7 +475,9 @@ outcome.
 hooks, no settings and an empty working folder; it sees only that peer's messages (as
 untrusted text), your conversation with that peer and what you share with that peer,
 and files from those shares only as agentdove reads them for that peer (same sandbox,
-exclusions and access checks). agentdove, not the model, sends the reply, and only to
+exclusions and access checks). A file named as `@path` in a message is not opened
+either: Claude Code would put it into the prompt by itself, so no `@` reaches it and
+its settings deny reading files. agentdove, not the model, sends the reply, and only to
 that peer. Budgets (4 per peer an hour, 20 a day) bound what a peer can make it spend.
 
 **Local copies.** Copies of peers' shares are written with the same protections as

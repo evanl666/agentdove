@@ -16,6 +16,10 @@
 //! settings, an empty working folder, no saved session). Budgets: per peer 4
 //! runs an hour, 20 a day in all (configurable), at most 10 messages a run.
 //!
+//! No tools is not enough: Claude Code itself puts the content of any file
+//! named in a prompt as `@path` into it, so a peer could write the path of a
+//! private file. No `@` reaches it ([`inert`]), and its settings deny reading.
+//!
 //! Locking: `self.db()` is a non-reentrant mutex; see rooms.rs.
 
 use std::{
@@ -51,6 +55,20 @@ const LISTED_FILES: usize = 200;
 const PRELOAD_BYTES: usize = 16 * 1024;
 const REPLY_BYTES: usize = 4000;
 const CALL_SECS: u64 = 120;
+
+/// Hooks off, and no file reads: a deny rule for Read also covers `@path`.
+const CLAUDE_SETTINGS: &str = r#"{"disableAllHooks": true, "permissions": {"deny": ["Read", "Read(//**)", "Read(~/**)"]}}"#;
+
+/// Text for a model's prompt with every `@` as the full-width `＠`: agents'
+/// command lines replace `@path` in a prompt with that file, whatever tools
+/// the model has. [`restore`] turns them back in its answer.
+fn inert(text: &str) -> String {
+    text.replace('@', "\u{ff20}")
+}
+
+fn restore(text: &str) -> String {
+    text.replace('\u{ff20}', "@")
+}
 
 /// Seconds a message waits for an agent session before the responder
 /// answers it (tests shorten it).
@@ -400,7 +418,7 @@ impl Node {
         path.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
         path.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
         let mut c = tokio::process::Command::new(cmd);
-        c.args(["-p", "--system-prompt", system, "--setting-sources", "", "--settings", r#"{"disableAllHooks": true}"#])
+        c.args(["-p", "--system-prompt", &inert(system), "--setting-sources", "", "--settings", CLAUDE_SETTINGS])
             .args(["--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers": {}}"#])
             .args(["--no-session-persistence", "--output-format", "json", "--model", &model(&cfg)])
             .current_dir(&dir)
@@ -439,7 +457,7 @@ impl Node {
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no input"))?;
         let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
         let run = async {
-            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.write_all(inert(prompt).as_bytes()).await?;
             drop(stdin);
             let mut out = Vec::new();
             (&mut stdout).take(1 << 20).read_to_end(&mut out).await?;
@@ -562,11 +580,11 @@ pub(crate) fn parse_draft(text: &str) -> Result<Draft> {
         _ => bail!("the model's answer was not usable"),
     };
     Ok(Draft {
-        reply: v["reply"].as_str().unwrap_or_default().to_string(),
+        reply: restore(v["reply"].as_str().unwrap_or_default()),
         needs_user: v["needs_user"].as_bool().unwrap_or(false),
         read: v["read"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(MAX_FILES).collect())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(restore)).take(MAX_FILES).collect())
             .unwrap_or_default(),
     })
 }
@@ -598,6 +616,18 @@ mod tests {
         assert!(parse_draft("{not json}").is_err());
         let d = parse_draft(r#"{"reply": "ok", "read": ["1","2","3","4"]}"#).unwrap();
         assert_eq!(d.read.len(), 3);
+    }
+
+    #[test]
+    fn no_at_sign_reaches_the_command_line() {
+        let t = "see @/u/x/.ssh/id_rsa @~/a @\"b c\" bob@example.com";
+        assert!(!super::inert(t).contains('@'));
+        assert_eq!(super::restore(&super::inert(t)), t);
+        // Turned back after parsing: the model may write it as an escape.
+        let d = parse_draft(r#"{"reply": "bob\uff20example.com", "read": ["docs/a\uff20b.md"]}"#).unwrap();
+        assert_eq!((d.reply.as_str(), d.read[0].as_str()), ("bob@example.com", "docs/a@b.md"));
+        let s: serde_json::Value = serde_json::from_str(super::CLAUDE_SETTINGS).unwrap();
+        assert!(s["permissions"]["deny"].as_array().unwrap().contains(&"Read".into()));
     }
 
     #[test]
