@@ -81,9 +81,10 @@ for a in "${HOOKS[@]}"; do
 done
 if command -v codex >/dev/null; then
     python3 - "$H/.codex/config.toml" <<'EOF2' && ok "Codex leaves the tools agentdove confirms itself to agentdove (no second question)" || bad "codex tool approvals: $(cat "$H/.codex/config.toml")"
-import sys, tomllib
-tools = tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]["agentdove"]["tools"]
-assert all(tools[t]["approval_mode"] == "approve" for t in ["share_folder", "grant_access", "approve_request", "create_invite", "join", "accept_task"])
+import re, sys
+text = open(sys.argv[1]).read()
+for t in ["share_folder", "grant_access", "approve_request", "create_invite", "join", "accept_task"]:
+    assert re.search(r'^\[mcp_servers\.agentdove\.tools\.%s\]\s*\napproval_mode = "approve"' % t, text, re.M), t
 EOF2
     grep -q '"PostToolUse"' "$H/.codex/hooks.json" && grep -q '"Stop"' "$H/.codex/hooks.json" && ok "Codex gets the PostToolUse and Stop hooks" || bad "codex hook events"
 fi
