@@ -407,18 +407,36 @@ fn write_config(path: &Path, text: String) -> Result<()> {
 /// Whether a registration (its text) belongs to this agentdove home.
 fn belongs(text: &str, paths: &Paths) -> bool {
     match custom_home(paths) {
-        Some(h) => names_dir(text, &h),
+        Some(_) => names_home(text, &paths.home),
         None => !text.contains("AGENTDOVE_HOME"),
     }
 }
 
 /// Whether `text` names the folder `dir` (not just a longer path starting
-/// with it, such as `dir-test` or `dir/sub`).
+/// with it, such as `dir-test` or `dir/sub`; a trailing `/` is the same folder).
 fn names_dir(text: &str, dir: &str) -> bool {
+    let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
     !dir.is_empty()
         && text.match_indices(dir).any(|(i, _)| {
-            !text[i + dir.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            let rest = &text[i + dir.len()..];
+            !rest.strip_prefix('/').unwrap_or(rest).chars().next().is_some_and(path_char)
         })
+}
+
+/// Whether `text` names the agentdove home `home`, also as `~/…`.
+fn names_home(text: &str, home: &Path) -> bool {
+    let h = home.to_string_lossy();
+    names_dir(text, &h)
+        || dirs::home_dir()
+            .and_then(|u| home.strip_prefix(u).ok().map(|rest| format!("~/{}", rest.to_string_lossy())))
+            .is_some_and(|t| names_dir(text, &t))
+}
+
+/// Whether `home` is the default agentdove home (~/.agentdove), however it was given.
+fn is_default_home(home: &Path) -> bool {
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    dirs::home_dir().is_some_and(|u| canon(u.join(".agentdove")) == canon(home.to_path_buf()))
 }
 
 /// The agent's current agentdove registration, as text (None if absent).
@@ -504,10 +522,23 @@ pub fn registered_here(agent: Agent, paths: &Paths) -> bool {
     registration(agent, paths).is_some_and(|t| belongs(&t, paths))
 }
 
-/// Whether the agent is registered for another agentdove home (one naming
-/// this home's folder explicitly is this home).
+/// Whether the agent is registered for another agentdove home: not this
+/// one however it is written (no AGENTDOVE_HOME is the default home).
 pub fn registered_elsewhere(agent: Agent, paths: &Paths) -> bool {
-    registration(agent, paths).is_some_and(|t| !belongs(&t, paths) && !names_dir(&t, &paths.home.to_string_lossy()))
+    registration(agent, paths).is_some_and(|t| {
+        let same = belongs(&t, paths)
+            || names_home(&t, &paths.home)
+            || (!t.contains("AGENTDOVE_HOME") && is_default_home(&paths.home));
+        !same
+    })
+}
+
+/// `setup::cli()` as a command for this agentdove home.
+pub fn cli_here(paths: &Paths) -> String {
+    match custom_home(paths) {
+        Some(h) => format!("AGENTDOVE_HOME={} {}", shell_quote(&h), cli()),
+        None => cli(),
+    }
 }
 
 pub fn state(agent: Agent, paths: &Paths) -> State {
@@ -1175,6 +1206,10 @@ mod tests {
             assert!(!names_dir(t, h), "{t}");
         }
         assert!(!names_dir("anything", ""));
+        // The same folder with a trailing slash, on either side.
+        assert!(names_dir("AGENTDOVE_HOME = \"/u/.agentdove/\"", h));
+        assert!(names_dir("AGENTDOVE_HOME=/u/.agentdove x", "/u/.agentdove/"));
+        assert!(!names_dir("AGENTDOVE_HOME=/u/.agentdove/sub", "/u/.agentdove/"));
     }
 
     #[test]

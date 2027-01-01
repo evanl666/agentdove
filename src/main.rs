@@ -2864,7 +2864,7 @@ fn connect_agents(paths: &Paths, force: bool) -> Vec<String> {
                 lines.push(format!(
                     "- {} uses another agentdove home; to use this one instead: {} setup {}",
                     agent.display(),
-                    setup::cli(),
+                    setup::cli_here(paths),
                     agent.id()
                 ));
             }

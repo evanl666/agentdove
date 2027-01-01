@@ -22,7 +22,7 @@ cleanup() {
     [ -S "$T/mac/agentdove.sock" ] && AGENTDOVE_HOME="$T/mac" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1
     [ -S "$T/home/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/home/.agentdove" "$T/home/.local/bin/agentdove" stop >/dev/null 2>&1
     [ -S "$T/plughome/.agentdove/agentdove.sock" ] && AGENTDOVE_HOME="$T/plughome/.agentdove" "$T/plughome/.local/bin/agentdove" stop >/dev/null 2>&1
-    [ -S "$T/autohome/second/agentdove.sock" ] && AGENTDOVE_HOME="$T/autohome/second" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1
+    for q in second .agentdove; do [ -S "$T/autohome/$q/agentdove.sock" ] && AGENTDOVE_HOME="$T/autohome/$q" "$ROOT/target/release/agentdove" stop >/dev/null 2>&1; done
     true
 }
 trap cleanup EXIT
@@ -198,7 +198,15 @@ if command -v codex >/dev/null; then
     OUT=$(QR env AGENTDOVE_HOME="$Q/second" "$T/agentdove-installed" share "$Q/proj" --name p --no-invite 2>&1)
     ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && ! grep -q "$Q/second" "$Q/.codex/hooks.json" 2>/dev/null && grep -q "Codex uses another agentdove home" <<<"$OUT" \
         && ok "share in a second home does not take the agents from the first" || bad "a second home took Codex: $OUT"
+    grep -q "AGENTDOVE_HOME=$Q/second .*setup codex" <<<"$OUT" && ok "...and says how to switch, for that home" || bad "switch hint: $OUT"
     QR env AGENTDOVE_HOME="$Q/second" "$T/agentdove-installed" stop >/dev/null 2>&1
+    # AGENTDOVE_HOME set to the default folder is the default home: an old
+    # registration of it is updated, not taken for another home.
+    mkdir -p "$Q/old" && cp "$T/agentdove-installed" "$Q/old/agentdove"
+    QR "$Q/old/agentdove" setup codex >/dev/null 2>&1 && rm -rf "$Q/.agentdove"
+    OUT=$(QR env AGENTDOVE_HOME="$Q/.agentdove" "$T/agentdove-installed" share "$Q/proj" --name p --no-invite 2>&1)
+    grep -Eq "^command = \"(/private)?$T/agentdove-installed\"" "$Q/.codex/config.toml" && ok "the default home named explicitly updates an old registration" || bad "old registration kept: $OUT $(cat "$Q/.codex/config.toml")"
+    QR env AGENTDOVE_HOME="$Q/.agentdove" "$T/agentdove-installed" stop >/dev/null 2>&1
 fi
 
 after=""; for f in "${REAL[@]}"; do [ -f "$f" ] && after+="$(sha "$f")"; done
