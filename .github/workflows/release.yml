@@ -172,6 +172,11 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $TAG"; exit 1; }
           python3 packaging/check_versions.py "${TAG#v}"
+          # The registry looks the npm package up; npm can take many minutes to serve a new version.
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null "https://registry.npmjs.org/agentdove/${TAG#v}" && break
+            sleep 20
+          done
           ./mcp-publisher validate
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish --skip-existing
