@@ -345,8 +345,9 @@ impl Node {
                 }
             }
             self.outbox_kick.notify_one();
-            return Ok(json!({"status": "sent", "room": r.name, "id": id, "members": members.len(),
-                "note": "delivered to each member right away, or when they come online"}));
+            let to: Vec<String> = members.iter().map(|m| self.peer_label(m)).collect();
+            let note = if to.is_empty() { "nobody else is in the room yet" } else { "everyone else in the room gets it: right away, or when their machine comes online. Nothing to check." };
+            return Ok(json!({"status": "sent", "room": r.name, "id": id, "members": members.len(), "to": to, "note": note}));
         }
         let m = MessageRow {
             id: id.clone(),

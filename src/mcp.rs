@@ -1461,7 +1461,10 @@ impl AgentDoveMcp {
         annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
     )]
     async fn room_send(&self, Parameters(a): Parameters<RoomSendArgs>) -> Result<CallToolResult, String> {
-        ok(self.call(Ctl::RoomSend { room: a.room, text: a.text, reply_to: a.reply_to }).await?)
+        let mut v = self.call(Ctl::RoomSend { room: a.room, text: a.text, reply_to: a.reply_to }).await?;
+        // The names are in "to"; a count without this machine looked like a member was left out.
+        v.as_object_mut().map(|o| o.remove("members"));
+        ok(v)
     }
 
     #[tool(
@@ -1754,6 +1757,13 @@ impl AgentDoveMcp {
             .await?;
         if let Some(code) = v["code"].as_str() {
             v["send_them"] = json!(send_them(code));
+            // "uses": 1 was read as "used once already", and users were asked to confirm again.
+            let until = crate::store::rfc3339(v["expires_at"].as_i64().unwrap_or(0));
+            v["state"] = json!(format!(
+                "ready: your user has confirmed it, nothing is left to do on this machine. Not used yet; one person can use it, until {until}. \
+                 You are connected as soon as they enter it."
+            ));
+            v.as_object_mut().map(|o| o.remove("uses"));
         }
         ok(v)
     }

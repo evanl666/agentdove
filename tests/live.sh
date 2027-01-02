@@ -1710,7 +1710,9 @@ done
 expect_out "deny_request needs no confirmation" "not shar|denied|declined|Not shared" mcpx xb mcp_check 1 deny_request "{\"id\":\"$(mx xb --json requests | js "[s['id'] for s in d.get('suggestions',[]) if s.get('status')=='pending'][0]")\"}"
 OUT=$(mcpx xb mcp_check 1 create_invite '{"share":"plans"}')
 grep -q "ad2" <<<"$OUT" && bad "create_invite without a confirmation returned a code: $OUT" || ok "create_invite without a confirmation gives no code"
-grep -q "ad2" <<<"$(mcpx xb claude-code 2.1.199 create_invite '{"share":"plans"}')" && ok "create_invite with a confirmation gives a code" || bad "claude invite"
+OUT=$(mcpx xb claude-code 2.1.199 create_invite '{"share":"plans"}')
+grep -q "ad2" <<<"$OUT" && grep -q "your user has confirmed it" <<<"$OUT" && ! grep -q '"uses' <<<"$OUT" \
+    && ok "create_invite with a confirmation gives a code, and says that nothing is left to do" || bad "claude invite: $OUT"
 mkdir -p "$X/forcarol"; echo hi >"$X/forcarol/a.txt"
 OUT=$(mcpx xb claude-code 2.1.199 create_invite "{\"folder\":\"$X/forcarol\",\"about\":\"for carol\"}")
 grep -q "Connect me with agentdove" <<<"$OUT" && grep -q "install.sh" <<<"$OUT" && grep -q forcarol <<<"$(mx xb share ls)" \
@@ -1864,6 +1866,10 @@ OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ob" python3 "$ROOT/tests/mcp_call.py"
 grep -q "read access to something" <<<"$(ox oa inbox)" && ok "request_access without a mode asks for read access" || bad "no mode: $OUT"
 OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ob" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" claude-code 2.1.199 create_invite '{"mode":"write"}')
 grep -q "write access to what" <<<"$OUT" && ! grep -q "ad2" <<<"$OUT" && ok "create_invite with write access to nothing says so" || bad "write invite: $OUT"
+ox oa room create duo obob >/dev/null
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/oa" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" claude-code 2.1.199 room_send '{"room":"duo","text":"hi"}')
+grep -q "obob" <<<"$OUT" && grep -q "everyone else in the room gets it" <<<"$OUT" && ! grep -q "members" <<<"$OUT" \
+    && ok "room_send names who gets the message, without a count that looks like someone is missing" || bad "room_send: $OUT"
 call_as() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/$1" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" "${@:2}"; }
 ox oa inbox >/dev/null
 OUT=$(call_as oa mcp_check 1 send_message '{"to":"Obob","text":"ANYCASE1"}')
