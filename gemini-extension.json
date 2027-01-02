@@ -9,7 +9,10 @@
         "-y",
         "agentdove@0.12.0",
         "mcp"
-      ]
+      ],
+      "env": {
+        "AGENTDOVE_PLUGIN": "1"
+      }
     }
   }
 }

@@ -66,18 +66,26 @@ const isCopy = (path) => (path === COPIES || path.startsWith(COPIES + "/")) && !
 // OpenCode 2
 async function setup(ctx) {
   const dove = agentdove(ctx.location.directory, async (sessionID) => (await ctx.session.get({ sessionID })).parentID)
-  await ctx.session.hook("prompt", async (event) => {
-    const text = await dove.prompt(event.sessionID)
-    if (text) event.prompt.text += "\n\n" + text
-  })
-  await ctx.tool.hook("execute.after", async (event) => {
-    // A result inside a script does not reach the agent; the script's does.
-    if (event.codemode || event.status !== "completed") return
-    const text = await dove.tool(event.sessionID, event.tool)
-    if (!text) return
-    const was = event.result.content
-    event.result = { ...event.result, content: typeof was === "string" ? was + "\n\n" + text : [...(was ?? []), { type: "text", text }] }
-  })
+  if (/^2\.[0-5]\./.test(ctx.app.version)) {
+    await ctx.session.hook("prompt", async (event) => {
+      const text = await dove.prompt(event.sessionID)
+      if (text) event.prompt.text += "\n\n" + text
+    })
+    await ctx.tool.hook("execute.after", async (event) => {
+      // A result inside a script does not reach the agent; the script's does.
+      if (event.codemode || event.status !== "completed") return
+      const text = await dove.tool(event.sessionID, event.tool)
+      if (!text) return
+      const was = event.result.content
+      event.result = { ...event.result, content: typeof was === "string" ? was + "\n\n" + text : [...(was ?? []), { type: "text", text }] }
+    })
+  } else {
+    // From 2.6: a message of its own before a step, not part of what the user wrote.
+    await ctx.session.hook("experimental.step", async (event) => {
+      const text = event.first ? await dove.prompt(event.sessionID) : await dove.tool(event.sessionID)
+      if (text) event.messages.push({ text })
+    })
+  }
   if (COPIES)
     await ctx.permission.hook("evaluate", (event) => {
       if (event.effect === "ask" && event.action === "external_directory" && event.resources.length && event.resources.every(isCopy)) event.effect = "allow"

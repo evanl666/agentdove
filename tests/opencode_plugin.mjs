@@ -1,5 +1,5 @@
 // Runs agentdove's OpenCode plugin the way OpenCode does (used by tests/live.sh):
-//   node opencode_plugin.mjs <plugin file> <1|2> <scenario>     prints what the model would get, as JSON
+//   node opencode_plugin.mjs <plugin file> <1|2.5.0|2.7.0> <scenario>     prints what the model would get, as JSON
 import { pathToFileURL } from "node:url"
 const [file, version, scenario] = process.argv.slice(2)
 const plugin = (await import(pathToFileURL(file).href)).default
@@ -49,6 +49,7 @@ async function two() {
   let wake
   const queue = []
   const ctx = {
+    app: { version },
     location: { directory: process.cwd() },
     session: { ...on("session."), get: async ({ sessionID }) => ({ id: sessionID, parentID: parents[sessionID] }), synthetic: async (o) => sent.push(o) },
     tool: on("tool."),
@@ -64,14 +65,25 @@ async function two() {
     },
   }
   out.cleanup = typeof (await plugin.setup(ctx))
+  const step = hooks["experimental.step"] && (async (sessionID, first) => {
+    const event = { sessionID, first, messages: [] }
+    await hooks["experimental.step"](event)
+    return event.messages
+  })
+  out.hooks = Object.keys(hooks)
   return {
     say: async (sessionID) => {
+      if (step) return step(sessionID, true)
       const event = { sessionID, prompt: { text: "hi" } }
       await hooks["session.prompt"](event)
       return event.prompt.text === "hi" ? [] : [{ text: event.prompt.text }]
     },
     tool: async (sessionID, event) => {
       const e = { sessionID, tool: "x", ...event }
+      if (step) {
+        for (const m of await step(sessionID, false)) e.result = { content: typeof e.result.content === "string" ? e.result.content + "\n\n" + m.text : [...e.result.content, m] }
+        return e.result
+      }
       await hooks["tool.execute.after"](e)
       return e.result
     },
@@ -82,6 +94,8 @@ async function two() {
       await new Promise((r) => setTimeout(r, 2500))
     },
     script: async () => {
+      // No step of the agent's.
+      if (step) return "done"
       const event = { sessionID: main, tool: "x", codemode: true, status: "completed", result: { content: "done" } }
       await hooks["tool.execute.after"](event)
       return event.result.content

@@ -7,6 +7,7 @@ usage: agents_check.py <agentdove> <new folder>     prints "PASS â€¦" / "FAIL â€
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -20,10 +21,10 @@ def report(what, ok, got=""):
     print(f"{'PASS' if ok else 'FAIL'}  {what}" + ("" if ok else f": {str(got)[:500]}"), flush=True)
 
 
-def run(*args, **env):
+def run(*args, program=BIN, **env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(DROP)}
     clean.update(HOME=HOME, PATH="/usr/bin:/bin", AGENTDOVE_NO_AUTOSTART="1", **env)
-    p = subprocess.run([BIN, *args], env=clean, cwd=HOME, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    p = subprocess.run([program, *args], env=clean, cwd=HOME, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
     return p.stdout + p.stderr
 
 
@@ -165,6 +166,27 @@ text = read(FILES["opencode"][0])
 report("OpenCode 2's settings get the entry where and how it reads it", at(text, "mcp", "servers", "agentdove", "command")[0] == BIN and isinstance(at(text, "mcp", "servers", "agentdove", "timeout"), dict) and "agentdove" not in jsonc(text)["mcp"], text)
 run("setup", "--remove", "opencode")
 report("...and lose it again", jsonc(read(FILES["opencode"][0])) == jsonc(v2), read(FILES["opencode"][0]))
+# Connected earlier, in the old place and without the longer timeout; then OpenCode 2 added a server.
+entry = {"type": "local", "command": ["npx", "-y", "agentdove", "mcp"]}
+open(FILES["opencode"][0], "w").write(json.dumps({"mcp": {"agentdove": entry, "servers": {"other": {"type": "local", "command": ["x"]}}}}))
+out = run("setup", "opencode")
+got = jsonc(read(FILES["opencode"][0]))["mcp"]
+report("an entry from before is found, kept, and given the longer timeout", "already connected" in out and got == {"agentdove": {**entry, "timeout": 320000}, "servers": {"other": {"type": "local", "command": ["x"]}}}, out + str(got))
+second = f"{CONFIG}/opencode/opencode.json"
+open(second, "w").write(json.dumps({"mcp": {"servers": {"agentdove": entry}}}))
+run("setup", "--remove", "opencode")
+report("...and removed from every place", "agentdove" not in read(FILES["opencode"][0]) + read(second) and "other" in read(FILES["opencode"][0]), read(FILES["opencode"][0]) + read(second))
+os.remove(second)
+# npx runs a copy that may be gone tomorrow: the hooks need one that stays.
+open(FILES["opencode"][0], "w").write(json.dumps({"mcp": {"agentdove": entry}}))
+os.makedirs(f"{HOME}/_npx/1")
+shutil.copy(BIN, f"{HOME}/_npx/1/agentdove")
+out = run("setup", "opencode", program=f"{HOME}/_npx/1/agentdove")
+stable = f"{HOME}/.local/bin/agentdove"
+report("setup through npx leaves the program its hooks run", os.access(stable, os.X_OK) and json.dumps(stable) in read(PLUGINS["opencode"]), out)
+run("setup", "--remove", "opencode", program=f"{HOME}/_npx/1/agentdove")
+shutil.rmtree(f"{HOME}/_npx")
+os.remove(stable)
 open(FILES["opencode"][0], "w").write(FILES["opencode"][1])
 run("setup", "opencode")
 

@@ -1826,7 +1826,7 @@ CHECKS=0
 while IFS= read -r l; do
     case $l in "PASS  "*) ok "${l#PASS  }"; CHECKS=$((CHECKS + 1)) ;; "FAIL  "*) bad "${l#FAIL  }"; CHECKS=$((CHECKS + 1)) ;; *) echo "$l" ;; esac
 done < <(python3 "$ROOT/tests/agents_check.py" "$BIN" "$T/agents" 2>&1)
-[ "$CHECKS" = 26 ] && ok "all settings-file checks ran" || bad "only $CHECKS settings-file checks ran"
+[ "$CHECKS" = 29 ] && ok "all settings-file checks ran" || bad "only $CHECKS settings-file checks ran"
 ox() { local h=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
 ox oa init --name oalice >/dev/null && ox ob init --name obob >/dev/null
 ox oa start >/dev/null && ox ob start >/dev/null
@@ -1871,7 +1871,12 @@ OUT=$(call_as ob some-client 1 --instructions)
 grep -q "1 unread item(s) from peers" <<<"$OUT" && ! grep -q NOHOOKS1 <<<"$OUT" && ok "an agent without hooks is told of unread messages when it starts" || bad "instructions: $OUT"
 OUT=$(call_as ob some-client 1 peers)
 grep -q "1 new item(s) from peers" <<<"$OUT" && ! grep -q NOHOOKS1 <<<"$OUT" && [ "$(left)" = 1 ] && ok "...and with its next agentdove tool (a fixed note; they stay unread)" || bad "note: $OUT"
-OUT=$(call_as ob claude-code 2.1.199 peers)$(call_as ob some-client 1 inbox)
+mkdir -p "$T/qhome/.qwen"
+qwen() { env "${UNSET[@]}" -u QWEN_HOME HOME="$T/qhome" AGENTDOVE_HOME="$T/ob" PATH=/usr/bin:/bin "$@"; }
+OUT=$(qwen python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" qwen-code 1 peers)
+grep -q "1 new item(s) from peers" <<<"$OUT" && ok "...also where an agent's hook is not installed" || bad "no hook, no note: $OUT"
+qwen "$BIN" setup qwen >/dev/null 2>&1
+OUT=$(qwen python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" qwen-code 1 peers)$(AGENTDOVE_PLUGIN=1 call_as ob claude-code 2.1.199 peers)$(call_as ob some-client 1 inbox)
 ! grep -q "new item(s) from peers" <<<"$OUT" && grep -q NOHOOKS1 <<<"$OUT" && ok "...not where a hook brings them, nor by the inbox tool itself" || bad "needless note: $OUT"
 tell NOHOOKS2; OUT=$(call_as ob claude-ai 0.1.0 peers); grep -q "new item(s) from peers" <<<"$OUT" && ok "...Claude Desktop, which has no hooks, is told too" || bad "claude-ai: $OUT"
 if command -v node >/dev/null; then
@@ -1879,7 +1884,7 @@ if command -v node >/dev/null; then
     env "${UNSET[@]}" -u XDG_CONFIG_HOME HOME="$T/ochome" AGENTDOVE_HOME="$T/ob" PATH=/usr/bin:/bin "$BIN" setup opencode >/dev/null 2>&1
     cp "$T/ochome/.config/opencode/plugin/agentdove.js" "$T/plugin.mjs"
     plug() { (cd "$T" && env "${UNSET[@]}" node "$ROOT/tests/opencode_plugin.mjs" "$T/plugin.mjs" "$@" 2>/dev/null); }
-    for v in 1 2; do
+    for v in 1 2.5.0 2.7.0; do
         ox ob inbox >/dev/null; tell "PLUG${v}A"
         OUT=$(plug $v child)
         chk "assert d['id'] == 'agentdove' and d['got'][0] == [] and (d['got'][1].get('output') or d['got'][1].get('content')) == 'done'" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: nothing for a subagent" || bad "plugin $v child: $OUT"
@@ -1891,11 +1896,11 @@ if command -v node >/dev/null; then
             chk "assert d['got'] == 'done'" <<<"$OUT" && [ "$(left)" = 1 ] && ok "...nor for a tool called by a script" || bad "plugin script: $OUT"
         fi
         OUT=$(plug $v prompt)
-        chk "one, two = d['parts']; t = one[0]['text']; assert len(one) == 1 and not two and 'PLUG${v}A' in t and 'UNTRUSTED' in t and 'this machine is connected to' in t and ($v == 2 or one[0]['synthetic'] and one[0]['id'].startswith('prt_1'))" <<<"$OUT" && [ "$(left)" = 0 ] && ok "OpenCode $v plugin: what it can use and new messages come with the prompt, once" || bad "plugin $v prompt: $OUT"
+        chk "one, two = d['parts']; t = one[0]['text']; assert len(one) == 1 and not two and 'PLUG${v}A' in t and 'UNTRUSTED' in t and 'this machine is connected to' in t and ('$v' != '1' or one[0]['synthetic'] and one[0]['id'].startswith('prt_1'))" <<<"$OUT" && [ "$(left)" = 0 ] && ok "OpenCode $v plugin: what it can use and new messages come with the prompt, once" || bad "plugin $v prompt: $OUT"
         tell "PLUG${v}B"; OUT=$(plug $v text); chk "t = d['got'].get('output') or d['got']['content']; assert t.startswith('done') and 'PLUG${v}B' in t" <<<"$OUT" && ok "OpenCode $v plugin: new messages come after a tool call" || bad "plugin $v tool: $OUT"
         tell "PLUG${v}C"; OUT=$(plug $v list); chk "assert 'PLUG${v}C' in d['got']['content'][1]['text']" <<<"$OUT" && ok "...also after one that gives a list (MCP)" || bad "plugin $v mcp: $OUT"
         OUT=$( (sleep 2; ox oa send obob "PLUG${v}D" >/dev/null; sleep 3) | plug $v idle)
-        chk "s = d['sent']; assert len(s) == 1 and 'PLUG${v}D' not in json.dumps(s) and (s[0]['path']['id'] == 'main1' and s[0]['body']['agent'] == 'plan' and s[0]['body']['model'] == {'providerID': 'p', 'modelID': 'm'} and d['interrupted'] == 0 if $v == 1 else s[0]['sessionID'] == 'main2' and d['types'] == ['session.execution.succeeded'])" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: a message at the end keeps it going once, as the same agent, not after an interruption" || bad "plugin $v idle: $OUT"
+        chk "s = d['sent']; assert len(s) == 1 and 'PLUG${v}D' not in json.dumps(s) and (s[0]['path']['id'] == 'main1' and s[0]['body']['agent'] == 'plan' and s[0]['body']['model'] == {'providerID': 'p', 'modelID': 'm'} and d['interrupted'] == 0 if '$v' == '1' else s[0]['sessionID'] == 'main$v' and d['types'] == ['session.execution.succeeded'])" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: a message at the end keeps it going once, as the same agent, not after an interruption" || bad "plugin $v idle: $OUT"
     done
     OUT=$(plug 1 config)
     chk "
@@ -1903,9 +1908,9 @@ c = d['configs']; rule = {'$T/ob/mirror/*': 'allow'}
 assert c[0]['permission']['external_directory'] == rule and c[1]['permission'] == {'bash': 'ask', 'external_directory': rule}
 assert c[2] == {'permission': 'ask'} and c[3] == {'permission': {'external_directory': 'deny'}} and c[4] == {'permission': {'external_directory': {'/x/*': 'deny'}}}
 assert c[5]['permission']['external_directory'] == {'/x/*': 'allow', **rule}" <<<"$OUT" && ok "OpenCode 1 plugin: local copies can be read, unless the user forbids folders outside" || bad "plugin config: $OUT"
-    OUT=$(plug 2 permission "$T/ob/mirror")
+    OUT=$(plug 2.7.0 permission "$T/ob/mirror")
     chk "assert d['effects'] == ['allow', 'ask', 'ask', 'ask', 'ask', 'ask']" <<<"$OUT" && ok "OpenCode 2 plugin: only local copies can be read without asking" || bad "plugin permission: $OUT"
-    ox ob stop >/dev/null; OUT=$(plug 2 prompt)
+    ox ob stop >/dev/null; OUT=$(plug 2.7.0 prompt)
     chk "assert d['parts'] == [[], []]" <<<"$OUT" && ok "OpenCode plugin: silent while agentdove is not running" || bad "plugin stopped: $OUT"
 else
     echo "SKIP  OpenCode plugin (no node)"

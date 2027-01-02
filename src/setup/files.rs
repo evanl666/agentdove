@@ -386,6 +386,23 @@ fn toml_value(v: &Value) -> toml_edit::Value {
     }
 }
 
+/// Calls `f` with every [table] under `t`.
+fn each_table(t: &mut toml_edit::Table, f: &mut dyn FnMut(&mut toml_edit::Table)) {
+    for (_, item) in t.iter_mut() {
+        match item {
+            toml_edit::Item::Table(t) => {
+                f(t);
+                each_table(t, f);
+            }
+            toml_edit::Item::ArrayOfTables(l) => l.iter_mut().for_each(|t| {
+                f(t);
+                each_table(t, f);
+            }),
+            _ => {}
+        }
+    }
+}
+
 fn toml_entry(text: &str, table: &str, entry: Option<&Value>, list: bool) -> Result<String> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
     let ours = |t: &Table| t.get("name").and_then(|n| n.as_str()) == Some(SERVER_NAME);
@@ -400,8 +417,10 @@ fn toml_entry(text: &str, table: &str, entry: Option<&Value>, list: bool) -> Res
         t.set_implicit(true);
         doc.insert(table, if list { Item::ArrayOfTables(ArrayOfTables::new()) } else { Item::Table(t) });
     }
-    // Comments after the last table would end up in a new one: they go
-    // before it, and back to the end when it is removed.
+    // A new table goes last. Comments after the last one would end up in it:
+    // they go before it, and when it is removed back before what follows.
+    let mut last = 0;
+    each_table(doc.as_table_mut(), &mut |t| last = last.max(t.position().unwrap_or(0)));
     let end = doc.trailing().as_str().unwrap_or_default().to_string();
     let mut row = entry.map(|v| {
         let mut t = Table::new();
@@ -416,7 +435,9 @@ fn toml_entry(text: &str, table: &str, entry: Option<&Value>, list: bool) -> Res
         let old = at.and_then(|i| rows.get(i)).map(before);
         if let Some(r) = &mut row {
             r.decor_mut().set_prefix(old.clone().unwrap_or(format!("{end}\n")));
+            r.set_position(Some(at.and_then(|i| rows.get(i)?.position()).unwrap_or(last + 1)));
         }
+        let place = at.and_then(|i| rows.get(i)?.position());
         match (at, row) {
             (Some(i), Some(r)) => *rows.get_mut(i).expect("found above") = r,
             (Some(i), None) => {
@@ -425,13 +446,15 @@ fn toml_entry(text: &str, table: &str, entry: Option<&Value>, list: bool) -> Res
             (None, Some(r)) => rows.push(r),
             (None, None) => {}
         }
-        old
+        old.map(|o| (o, place))
     } else {
         let t = doc[table].as_table_mut().ok_or_else(|| anyhow!("does not have \"{table}\" as a [{table}] table"))?;
-        let old = t.get(SERVER_NAME).and_then(|i| i.as_table()).map(before);
+        let old = t.get(SERVER_NAME).and_then(|i| i.as_table()).map(|t| (before(t), t.position()));
         match &mut row {
             Some(r) => {
-                r.decor_mut().set_prefix(old.clone().unwrap_or(format!("{end}\n")));
+                let (prefix, place) = old.clone().unwrap_or((format!("{end}\n"), None));
+                r.decor_mut().set_prefix(prefix);
+                r.set_position(Some(place.unwrap_or(last + 1)));
                 t.insert(SERVER_NAME, Item::Table(r.clone()));
             }
             None => {
@@ -450,7 +473,21 @@ fn toml_entry(text: &str, table: &str, entry: Option<&Value>, list: bool) -> Res
     }
     match (entry, old) {
         (Some(_), None) => doc.set_trailing(""),
-        (None, Some(old)) if !old.trim().is_empty() => doc.set_trailing(format!("{}{end}", old.strip_suffix('\n').unwrap_or(&old))),
+        (None, Some((old, place))) if !old.trim().is_empty() => {
+            let old = old.strip_suffix('\n').unwrap_or(&old).to_string();
+            let after = |t: &Table| t.position().filter(|p| Some(*p) > place);
+            let mut next = None;
+            each_table(doc.as_table_mut(), &mut |t| next = [next, after(t)].into_iter().flatten().min());
+            match next {
+                None => doc.set_trailing(format!("{old}{end}")),
+                Some(_) => each_table(doc.as_table_mut(), &mut |t| {
+                    if t.position() == next && !t.is_implicit() {
+                        let prefix = format!("{old}{}", before(t));
+                        t.decor_mut().set_prefix(prefix);
+                    }
+                }),
+            }
+        }
         _ => {}
     }
     Ok(doc.to_string())
@@ -607,6 +644,19 @@ mod tests {
             let (with, after) = round_trip(format, &["mcp_servers"], before);
             assert!(with.find("# the end").unwrap() < with.find(head).unwrap(), "{with}");
             assert_eq!(after, before);
+        }
+        // ...also with servers of the user's further up.
+        for (format, other) in [(Format::Toml, "[mcp_servers.other]"), (Format::TomlList, "[[mcp_servers]]\nname = \"other\"")] {
+            let before = format!("{other}\ncommand = \"x\"\n\n[ui]\na = 1\n# b = 2\n");
+            let (with, after) = round_trip(format, &["mcp_servers"], &before);
+            assert!(with.starts_with(&before), "{with}");
+            assert_eq!(after, before);
+        }
+        // A table the user adds later: the comment stays before it.
+        let new = json!({"name": "agentdove", "command": "x"});
+        for list in [false, true] {
+            let with = toml_entry("[m]\nd = 1\n# e = 2\n", "mcp_servers", Some(&new), list).unwrap();
+            assert_eq!(toml_entry(&(with + "\n[ui]\na = 1\n"), "mcp_servers", None, list).unwrap(), "[m]\nd = 1\n# e = 2\n\n[ui]\na = 1\n");
         }
 
         let before = "a = 1 # one\n\n[[mcp_servers]]\nname = \"other\"\ntransport = \"stdio\"\n";

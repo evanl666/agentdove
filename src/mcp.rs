@@ -1870,9 +1870,9 @@ impl ServerHandler for AgentDoveMcp {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        // With these, messages come through a hook, or this is how they are read.
-        const HOOKS: [&str; 8] = ["claude-code", "codex", "copilot", "gemini", "qwen", "opencode", "kilo", "crush"];
-        let quiet = self.channel || ["inbox", "wait_for_message"].contains(&request.name.as_ref()) || client_is(&context, &HOOKS);
+        // Not where messages come through a hook, or this is how they are read.
+        let hook = || context.client_info().is_some_and(|c| crate::setup::messages_by_hook(&c.name, &self.paths));
+        let quiet = self.channel || ["inbox", "wait_for_message"].contains(&request.name.as_ref()) || hook();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut answer = self.tool_router.call(tcc).await?;
         if let (false, rmcp::model::CallToolResponse::Complete(r)) = (quiet, &mut answer) {

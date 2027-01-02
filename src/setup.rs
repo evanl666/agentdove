@@ -231,8 +231,37 @@ impl Agent {
         })
     }
 
-    /// The file an agent without a `cli` keeps its MCP servers in.
+    /// Where an agent without a `cli` keeps its MCP servers: where
+    /// agentdove's entry is, or would go.
     fn servers(self) -> Option<Servers> {
+        let all = self.all_servers();
+        let has = |s: &&Servers| s.get().is_ok_and(|e| e.is_some());
+        all.iter().find(has).or(all.first()).cloned()
+    }
+
+    /// All the places the agent reads servers from, the one for a new entry first.
+    fn all_servers(self) -> Vec<Servers> {
+        let Some(main) = self.main_servers() else { return Vec::new() };
+        let Some(dir) = self.dir() else { return Vec::new() };
+        let files: &[&str] = match self {
+            Agent::OpenCode => &["opencode.jsonc", "opencode.json", "config.json"],
+            Agent::Kilo => &["kilo.jsonc", "kilo.json"],
+            Agent::Amp => &["settings.jsonc", "settings.json"],
+            _ => &[],
+        };
+        let tables: &[&[&'static str]] = if self == Agent::OpenCode { &[&["mcp"], &["mcp", "servers"]] } else { &[&main.table] };
+        let others: Vec<Servers> = files
+            .iter()
+            .map(|f| dir.join(f))
+            .filter(|p| p.is_file())
+            .flat_map(|path| tables.iter().map(move |t| (path.clone(), t.to_vec())))
+            .filter(|(path, table)| *path != main.path || *table != main.table)
+            .map(|(path, table)| Servers { path, format: main.format, table })
+            .collect();
+        std::iter::once(main).chain(others).collect()
+    }
+
+    fn main_servers(self) -> Option<Servers> {
         let dir = self.dir()?;
         // The first that exists, or the last.
         let pick = |names: &[&str]| {
@@ -958,7 +987,13 @@ fn unregister_mcp(agent: Agent, paths: &Paths) -> Result<bool> {
             }
             Ok(true)
         }
-        None => agent.servers().map_or(Ok(false), |s| s.remove()),
+        None => {
+            let mut removed = false;
+            for s in agent.all_servers() {
+                removed |= s.remove()?;
+            }
+            Ok(removed)
+        }
     }
 }
 
@@ -1303,6 +1338,20 @@ pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
     edit_list(&path, &keys, &[], &[mirror_dir(paths).to_string_lossy().into_owned()])
 }
 
+/// Gives an entry that lacks it (from `opencode mcp add`, or an older
+/// agentdove) the longer time for a tool call that `setup` writes now.
+fn add_timeout(agent: Agent, paths: &Paths) -> Result<()> {
+    if !matches!(agent, Agent::OpenCode | Agent::Kilo | Agent::Pi) {
+        return Ok(());
+    }
+    let Some(servers) = agent.servers() else { return Ok(()) };
+    if let Some(mut entry) = servers.get()?.filter(|e| e.get("timeout").is_none()) {
+        entry["timeout"] = server_entry(agent, paths, &servers)?["timeout"].clone();
+        servers.set(&entry)?;
+    }
+    Ok(())
+}
+
 /// What agentdove sets in an agent besides its MCP server and hooks: Codex
 /// does not ask before the tools agentdove confirms itself (direct
 /// registrations), and
@@ -1311,6 +1360,9 @@ pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
 pub fn install_extras(agent: Agent, paths: &Paths, direct: bool, when: Approvals) -> Vec<String> {
     let mut lines = Vec::new();
     let asks = when == Approvals::Ask;
+    if let Err(e) = add_timeout(agent, paths) {
+        lines.push(format!("! Could not let {} wait longer for agentdove's tools: {e:#}", agent.display()));
+    }
     match set_approvals(agent, paths, direct, when) {
         Ok(true) if asks => lines.push(format!("  + {} asks you as usual before it uses agentdove's tools", agent.display())),
         Ok(true) if crate::config::load_config(paths).is_ok_and(|c| !c.ask) => {
@@ -1490,11 +1542,28 @@ pub fn hook_path(agent: Agent) -> Option<PathBuf> {
     plugin_file(agent).or_else(|| hook_file(agent).map(|(p, _)| p))
 }
 
+/// Whether new messages reach the agent that calls itself `client` without
+/// agentdove's tools telling it: through its hook, or a plugin that has one.
+/// Also true where the user turned that off.
+pub fn messages_by_hook(client: &str, paths: &Paths) -> bool {
+    if crate::config::load_config(paths).is_ok_and(|c| c.hooks == Some(false)) {
+        return true;
+    }
+    let client = client.to_lowercase();
+    // Claude Desktop ("claude-ai") has no hooks.
+    let names = [("claude-code", Agent::Claude), ("codex", Agent::Codex), ("copilot", Agent::Copilot), ("gemini", Agent::Gemini)]
+        .into_iter()
+        .chain([("qwen", Agent::Qwen), ("opencode", Agent::OpenCode), ("kilo", Agent::Kilo), ("crush", Agent::Crush)]);
+    let Some((_, agent)) = names.into_iter().find(|(name, _)| client.contains(name)) else { return false };
+    (std::env::var_os("AGENTDOVE_PLUGIN").is_some() && plugin_has_hooks(agent)) || hooks_state(agent, paths) != Hooks::Missing
+}
+
 /// Whether the agent runs this home's message hook.
 pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
+    let runs = exe().is_ok_and(|e| e.exists());
     if let Some(path) = plugin_file(agent) {
         return match our_plugin(&path, paths) {
-            Some(t) if plugin_text(paths).is_ok_and(|new| new == t) => Hooks::Installed,
+            Some(t) if plugin_text(paths).is_ok_and(|new| new == t) && runs => Hooks::Installed,
             Some(_) => Hooks::Outdated,
             None => Hooks::Missing,
         };
@@ -1516,7 +1585,7 @@ pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
     }
     match (ours, current) {
         (0, _) => Hooks::Missing,
-        (o, c) if o == events.len() && c == o => Hooks::Installed,
+        (o, c) if o == events.len() && c == o && runs => Hooks::Installed,
         _ => Hooks::Outdated,
     }
 }
@@ -1524,6 +1593,11 @@ pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
 /// Adds (or updates) the hook that shows new peer messages to the agent.
 /// Returns whether the agent's hooks file changed.
 pub fn install_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
+    // Run through npx or uvx, with an entry that does the same: the hooks
+    // need a copy that stays.
+    if hook_path(agent).is_some() {
+        ensure_exe()?;
+    }
     if let Some(path) = plugin_file(agent) {
         if hooks_state(agent, paths) == Hooks::Installed {
             return Ok(false);
