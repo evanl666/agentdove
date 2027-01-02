@@ -2884,6 +2884,9 @@ fn plugin_hook_line(agent: setup::Agent, paths: &Paths, when: setup::Approvals) 
 /// what this version can do for them that only the user may turn on.
 fn refresh_agents(paths: &Paths) {
     let cfg = config::load_config(paths).unwrap_or_default();
+    if cfg.disconnected {
+        return;
+    }
     let (mut asking, mut new) = (Vec::new(), Vec::new());
     for agent in setup::ALL {
         let state = setup::state(agent, paths);
@@ -2905,9 +2908,6 @@ fn refresh_agents(paths: &Paths) {
         if !cfg.ask && setup::asks_less(agent) && !cfg.approved.iter().any(|a| a == agent.id()) {
             asking.push(agent.display());
         }
-    }
-    if cfg.disconnected {
-        return;
     }
     let cli = setup::cli_here(paths);
     if !asking.is_empty() {

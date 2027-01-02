@@ -659,15 +659,20 @@ fn server_json(paths: &Paths) -> Result<Value> {
     Ok(v)
 }
 
+/// Seconds a tool call may take where an agent's own limit is too short
+/// (OpenCode 2's default).
+const LONG_CALL: u64 = 12 * 3600;
+
 /// [`server_json`] the way `agent` writes it.
 fn server_entry(agent: Agent, paths: &Paths, servers: &Servers) -> Result<Value> {
     let plain = server_json(paths)?;
     let (command, args, env) = (&plain["command"], &plain["args"], plain.get("env"));
     let mut v = match agent {
-        // OpenCode 2's own form: it skips an entry with a `timeout` of the first.
-        Agent::OpenCode if servers.table.len() > 1 => json!({"type": "local", "command": [command, "mcp"], "timeout": {"execution": 320_000}}),
-        // They give up on a tool call after a minute; wait_for_message takes up to five.
-        Agent::OpenCode | Agent::Kilo => json!({"type": "local", "command": [command, "mcp"], "timeout": 320_000}),
+        // OpenCode 2's own form: 12 hours by default, and a number is not valid.
+        Agent::OpenCode if servers.table.len() > 1 => json!({"type": "local", "command": [command, "mcp"]}),
+        // They give up on a tool call after a minute; waiting for a message
+        // takes up to five, a large download longer.
+        Agent::OpenCode | Agent::Kilo => json!({"type": "local", "command": [command, "mcp"], "timeout": LONG_CALL * 1000}),
         Agent::Crush | Agent::Droid | Agent::Auggie | Agent::VsCode => json!({"type": "stdio", "command": command, "args": args}),
         Agent::Cline => json!({"transport": {"type": "stdio", "command": command, "args": args}}),
         Agent::Vibe => json!({"name": SERVER_NAME, "transport": "stdio", "command": command, "args": args}),
@@ -677,13 +682,13 @@ fn server_entry(agent: Agent, paths: &Paths, servers: &Servers) -> Result<Value>
             let shown = ["status", "inbox", "send_message", "wait_for_message", "list_shares", "list_files", "read_file", "search_files", "request_access", "share_folder"];
             let direct: serde_json::Map<String, Value> = shown.into_iter().map(|t| (t.to_string(), json!("direct"))).collect();
             json!({
-                "command": command, "args": args, "timeout": 320, "toolExposure": direct,
+                "command": command, "args": args, "timeout": LONG_CALL, "toolExposure": direct,
                 "description": "Messages, files and tasks with AI agents on other machines that your user paired with (peers)",
             })
         }
         Agent::Goose => json!({
             "enabled": true, "type": "stdio", "name": SERVER_NAME, "description": "Work with AI agents on other machines",
-            "cmd": command, "args": args, "timeout": 320,
+            "cmd": command, "args": args, "timeout": LONG_CALL,
         }),
         _ => return Ok(plain),
     };
@@ -1346,8 +1351,10 @@ fn add_timeout(agent: Agent, paths: &Paths) -> Result<()> {
     }
     let Some(servers) = agent.servers() else { return Ok(()) };
     if let Some(mut entry) = servers.get()?.filter(|e| e.get("timeout").is_none()) {
-        entry["timeout"] = server_entry(agent, paths, &servers)?["timeout"].clone();
-        servers.set(&entry)?;
+        if let Some(timeout) = server_entry(agent, paths, &servers)?.get("timeout") {
+            entry["timeout"] = timeout.clone();
+            servers.set(&entry)?;
+        }
     }
     Ok(())
 }

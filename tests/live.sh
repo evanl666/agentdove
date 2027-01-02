@@ -1826,7 +1826,7 @@ CHECKS=0
 while IFS= read -r l; do
     case $l in "PASS  "*) ok "${l#PASS  }"; CHECKS=$((CHECKS + 1)) ;; "FAIL  "*) bad "${l#FAIL  }"; CHECKS=$((CHECKS + 1)) ;; *) echo "$l" ;; esac
 done < <(python3 "$ROOT/tests/agents_check.py" "$BIN" "$T/agents" 2>&1)
-[ "$CHECKS" = 29 ] && ok "all settings-file checks ran" || bad "only $CHECKS settings-file checks ran"
+[ "$CHECKS" = 30 ] && ok "all settings-file checks ran" || bad "only $CHECKS settings-file checks ran"
 ox() { local h=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
 ox oa init --name oalice >/dev/null && ox ob init --name obob >/dev/null
 ox oa start >/dev/null && ox ob start >/dev/null

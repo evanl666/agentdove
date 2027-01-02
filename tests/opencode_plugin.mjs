@@ -65,9 +65,9 @@ async function two() {
     },
   }
   out.cleanup = typeof (await plugin.setup(ctx))
-  const step = hooks["experimental.step"] && (async (sessionID, first) => {
+  const step = hooks["session.experimental.step"] && (async (sessionID, first) => {
     const event = { sessionID, first, messages: [] }
-    await hooks["experimental.step"](event)
+    await hooks["session.experimental.step"](event)
     return event.messages
   })
   out.hooks = Object.keys(hooks)

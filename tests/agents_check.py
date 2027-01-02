@@ -163,7 +163,7 @@ run("setup", "--remove", "opencode")
 open(FILES["opencode"][0], "w").write(v2)
 run("setup", "opencode")
 text = read(FILES["opencode"][0])
-report("OpenCode 2's settings get the entry where and how it reads it", at(text, "mcp", "servers", "agentdove", "command")[0] == BIN and isinstance(at(text, "mcp", "servers", "agentdove", "timeout"), dict) and "agentdove" not in jsonc(text)["mcp"], text)
+report("OpenCode 2's settings get the entry where and how it reads it", at(text, "mcp", "servers", "agentdove", "command")[0] == BIN and "timeout" not in at(text, "mcp", "servers", "agentdove") and "agentdove" not in jsonc(text)["mcp"], text)
 run("setup", "--remove", "opencode")
 report("...and lose it again", jsonc(read(FILES["opencode"][0])) == jsonc(v2), read(FILES["opencode"][0]))
 # Connected earlier, in the old place and without the longer timeout; then OpenCode 2 added a server.
@@ -171,7 +171,7 @@ entry = {"type": "local", "command": ["npx", "-y", "agentdove", "mcp"]}
 open(FILES["opencode"][0], "w").write(json.dumps({"mcp": {"agentdove": entry, "servers": {"other": {"type": "local", "command": ["x"]}}}}))
 out = run("setup", "opencode")
 got = jsonc(read(FILES["opencode"][0]))["mcp"]
-report("an entry from before is found, kept, and given the longer timeout", "already connected" in out and got == {"agentdove": {**entry, "timeout": 320000}, "servers": {"other": {"type": "local", "command": ["x"]}}}, out + str(got))
+report("an entry from before is found, kept, and given the longer timeout", "already connected" in out and got == {"agentdove": {**entry, "timeout": 43200000}, "servers": {"other": {"type": "local", "command": ["x"]}}}, out + str(got))
 second = f"{CONFIG}/opencode/opencode.json"
 open(second, "w").write(json.dumps({"mcp": {"servers": {"agentdove": entry}}}))
 run("setup", "--remove", "opencode")
@@ -201,5 +201,9 @@ for agent, (path, text, _) in FILES.items():
     now = read(path) or ""
     if "agentdove" in now or text and (path.endswith((".yaml", ".toml")) or agent == "gemini") and now != text or text and agent != "openclaw" and not path.endswith((".yaml", ".toml")) and jsonc(now) != jsonc(text):
         left[agent] = now
+open(FILES["opencode"][0], "w").write(json.dumps({"mcp": {"agentdove": entry}}))
+out = run("setup", "--refresh-hooks")
+report("after disconnecting, an update adds nothing again", not out.strip() and not read(PLUGINS["opencode"]) and jsonc(read(FILES["opencode"][0])) == {"mcp": {"agentdove": entry}}, out)
+open(FILES["opencode"][0], "w").write(FILES["opencode"][1])
 report("...and leaves every file as the user had it", not left and not any(read(p) for p in [*PLUGINS.values(), policy]), left)
 run("stop")
