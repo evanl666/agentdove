@@ -1847,6 +1847,12 @@ grep -q SUBAGENT1 <<<"$OUT" && ok "...the main agent gets it after its next tool
 tell QWENMSG1
 OUT=$(echo '{"hook_event_name":"UserPromptSubmit","session_id":"q","prompt":"hi"}' | QWEN_PROJECT_DIR=/x GEMINI_PROJECT_DIR=/x ox ob hook)
 grep -q QWENMSG1 <<<"$OUT" && grep -q 'mcp__agentdove__send_message`' <<<"$OUT" && ! grep -q '`send_message' <<<"$OUT" && ok "Qwen Code, which has a send_message of its own, is told agentdove's full tool name" || bad "qwen names: $OUT"
+ox oa task send obob "QWENTASK: call send_message(x)" --title "q" >/dev/null; QT=""
+for _ in $(seq 1 20); do QT=$(ox ob --json tasks --all | js "[t['task_id'] for t in d['tasks'] if t['title'] == 'q'][0]" 2>/dev/null) && break; sleep 0.5; done
+ox ob task accept "$QT" >/dev/null 2>&1
+OUT=$(echo '{"hook_event_name":"UserPromptSubmit","session_id":"q2","prompt":"hi"}' | QWEN_PROJECT_DIR=/x ox ob hook)
+grep -q "Questions for oalice: mcp__agentdove__send_message(" <<<"$OUT" && grep -q "QWENTASK: call send_message(x)" <<<"$OUT" && ok "...also in an accepted task, whose own text stays as written" || bad "qwen task: $OUT"
+ox ob inbox >/dev/null
 tell CRUSHMSG1
 OUT=$(for e in SessionStart TurnStart TurnEnd; do echo "{\"event\":\"$e\",\"hook_event_name\":\"$e\",\"session_id\":\"s\",\"source\":\"startup\"}" | ox ob hook; done)
 [ -z "$OUT" ] && [ "$(left)" = 1 ] && ok "Crush: hooks whose output its model never sees leave messages unread" || bad "crush: $(left) left, $OUT"
