@@ -3,7 +3,8 @@
 import { pathToFileURL } from "node:url"
 const [file, version, scenario] = process.argv.slice(2)
 const plugin = (await import(pathToFileURL(file).href)).default
-const parents = { child: "main" }
+const main = "main" + version
+const parents = { child: main }
 const sent = []
 const out = { id: plugin.id }
 const stdinClosed = async () => {
@@ -70,8 +71,9 @@ async function two() {
       return event.prompt.text === "hi" ? [] : [{ text: event.prompt.text }]
     },
     tool: async (sessionID, event) => {
-      await hooks["tool.execute.after"]({ sessionID, tool: "x", ...event })
-      return event.result
+      const e = { sessionID, tool: "x", ...event }
+      await hooks["tool.execute.after"](e)
+      return e.result
     },
     results: [() => ({ status: "completed", result: { content: "done" } }), () => ({ status: "completed", result: { content: [{ type: "text", text: "done" }] } })],
     idle: async (ids) => {
@@ -80,7 +82,7 @@ async function two() {
       await new Promise((r) => setTimeout(r, 2500))
     },
     script: async () => {
-      const event = { sessionID: "main", tool: "x", codemode: true, status: "completed", result: { content: "done" } }
+      const event = { sessionID: main, tool: "x", codemode: true, status: "completed", result: { content: "done" } }
       await hooks["tool.execute.after"](event)
       return event.result.content
     },
@@ -89,22 +91,22 @@ async function two() {
 }
 
 const open = version === "1" ? await one() : await two()
-if (scenario === "prompt") out.parts = [await open.say("main"), await open.say("main")]
+if (scenario === "prompt") out.parts = [await open.say(main), await open.say(main)]
 if (scenario === "child") out.got = [await open.say("child"), await open.tool("child", open.results[0]())]
-if (scenario === "command") out.got = [await open.say("main", "subtask"), await open.tool("main", { title: "" })]
+if (scenario === "command") out.got = [await open.say(main, "subtask"), await open.tool(main, { title: "" })]
 if (scenario === "script") out.got = await open.script()
-if (scenario === "text") out.got = await open.tool("main", open.results[0]())
-if (scenario === "list") out.got = await open.tool("main", open.results[1]())
+if (scenario === "text") out.got = await open.tool(main, open.results[0]())
+if (scenario === "list") out.got = await open.tool(main, open.results[1]())
 if (scenario === "idle") {
-  await open.say("main")
+  await open.say(main)
   await stdinClosed()
   if (version === "1") {
     open.interrupt()
-    await open.idle(["main"])
+    await open.idle([main])
     out.interrupted = sent.length
     open.resume()
   }
-  await open.idle(["main", "main", "child", "never-used"])
+  await open.idle([main, main, "child", "never-used"])
   out.sent = sent
 }
 if (scenario === "config") {

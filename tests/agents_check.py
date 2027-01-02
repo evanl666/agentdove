@@ -46,7 +46,7 @@ def at(text, *keys):
 plain = lambda key: lambda t: at(t, key, "agentdove", "command")
 FILES = {
     "cursor": (f"{HOME}/.cursor/mcp.json", '{\n  "mcpServers": {\n    "mine": { "command": "x" } // keep\n  }\n}\n', plain("mcpServers")),
-    "gemini": (f"{HOME}/.gemini/settings.json", '{\n    // four spaces\n    "theme": "dark",\n    "list": ["a", "b"],\n    "hooks": {\n        "AfterTool": [{ "hooks": [{ "type": "command", "command": "mine" }] }] // my hook\n    }\n}\n', plain("mcpServers")),
+    "gemini": (f"{HOME}/.gemini/settings.json", '{\n    // four spaces\n    "theme": "dark",\n    "list": ["a", "b"],\n    "hooks": {\n        "AfterTool": [\n            { "hooks": [{ "type": "command", "command": "mine" }] } // my hook\n        ]\n    }\n}\n', plain("mcpServers")),
     "antigravity": (f"{HOME}/.gemini/config/mcp_config.json", "", plain("mcpServers")),
     "opencode": (f"{CONFIG}/opencode/opencode.jsonc", '{\n  // mine\n  "share": "disabled",\n  "mcp": { "other": { "type": "local", "command": ["x"] } },\n}\n', lambda t: at(t, "mcp", "agentdove", "command")[0]),
     "openclaw": (f"{HOME}/.openclaw/openclaw.json", "{\n  // JSON5\n  gateway: { port: 18789 },\n}\n", lambda t: re.search(r'"?servers"?: \{\s*"agentdove": \{\s*"command": "([^"]+)"', t).group(1)),

@@ -1895,7 +1895,7 @@ if command -v node >/dev/null; then
         tell "PLUG${v}B"; OUT=$(plug $v text); chk "t = d['got'].get('output') or d['got']['content']; assert t.startswith('done') and 'PLUG${v}B' in t" <<<"$OUT" && ok "OpenCode $v plugin: new messages come after a tool call" || bad "plugin $v tool: $OUT"
         tell "PLUG${v}C"; OUT=$(plug $v list); chk "assert 'PLUG${v}C' in d['got']['content'][1]['text']" <<<"$OUT" && ok "...also after one that gives a list (MCP)" || bad "plugin $v mcp: $OUT"
         OUT=$( (sleep 2; ox oa send obob "PLUG${v}D" >/dev/null; sleep 3) | plug $v idle)
-        chk "s = d['sent']; assert len(s) == 1 and 'PLUG${v}D' not in json.dumps(s) and (s[0]['path']['id'] == 'main' and s[0]['body']['agent'] == 'plan' and s[0]['body']['model'] == {'providerID': 'p', 'modelID': 'm'} and d['interrupted'] == 0 if $v == 1 else s[0]['sessionID'] == 'main' and d['types'] == ['session.execution.succeeded'])" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: a message at the end keeps it going once, as the same agent, not after an interruption" || bad "plugin $v idle: $OUT"
+        chk "s = d['sent']; assert len(s) == 1 and 'PLUG${v}D' not in json.dumps(s) and (s[0]['path']['id'] == 'main1' and s[0]['body']['agent'] == 'plan' and s[0]['body']['model'] == {'providerID': 'p', 'modelID': 'm'} and d['interrupted'] == 0 if $v == 1 else s[0]['sessionID'] == 'main2' and d['types'] == ['session.execution.succeeded'])" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: a message at the end keeps it going once, as the same agent, not after an interruption" || bad "plugin $v idle: $OUT"
     done
     OUT=$(plug 1 config)
     chk "
