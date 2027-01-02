@@ -3119,7 +3119,7 @@ impl Node {
         id
     }
 
-    pub async fn send_text(&self, who: &str, text: &str, reply_to: Option<String>) -> Result<Value> {
+    pub async fn send_text(&self, who: &str, text: &str, reply_to: Option<String>, wants_share: bool) -> Result<Value> {
         let (id, name) = self.resolve_peer(who)?;
         if reply_to.as_ref().is_some_and(|r| !valid_msg_id(r)) {
             bail!("invalid reply_to id (use the id shown in the inbox)");
@@ -3130,13 +3130,17 @@ impl Node {
         if text.len() > MAX_MESSAGE_BYTES {
             bail!("message is too long (max {MAX_MESSAGE_BYTES} bytes)");
         }
+        let mut data = serde_json::Map::new();
+        data.extend(reply_to.map(|r| ("reply_to".to_string(), json!(r))));
+        data.extend(wants_share.then(|| ("wants_share".to_string(), json!(true))));
+        let data = (!data.is_empty()).then_some(Value::Object(data));
         let m = MessageRow {
             id: new_id(),
             direction: "out".into(),
             peer: id.to_string(),
             kind: "text".into(),
             body: text.into(),
-            data: reply_to.map(|r| json!({"reply_to": r})),
+            data,
             created_at: now(),
             read: true,
             delivered: false,
@@ -3561,13 +3565,14 @@ impl Node {
                   "reachable_via_relay": addr.relay_urls().next().is_some()}))
     }
 
-    pub async fn join(&self, code: &str, as_name: Option<String>) -> Result<Value> {
-        let (inviter, token) = decode_invite(code)?;
-        let id = inviter.id;
+    /// Whether `code` can be joined with that name, as far as this machine
+    /// can tell.
+    pub fn check_join(&self, code: &str, as_name: Option<&str>) -> Result<()> {
+        let id = decode_invite(code)?.0.id;
         if id == self.id() {
             bail!("this is your own invite code");
         }
-        if let Some(n) = &as_name {
+        if let Some(n) = as_name {
             if !crate::config::valid_peer_name(n) {
                 bail!("invalid peer name {n:?}: {}", crate::config::name_rule(n));
             }
@@ -3577,6 +3582,13 @@ impl Node {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub async fn join(&self, code: &str, as_name: Option<String>) -> Result<Value> {
+        self.check_join(code, as_name.as_deref())?;
+        let (inviter, token) = decode_invite(code)?;
+        let id = inviter.id;
         // Invites are single use, so never retry; use a dedicated connection.
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(inviter.clone(), ALPN))
             .await

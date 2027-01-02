@@ -130,6 +130,11 @@ pub fn url_key(url: &str) -> String {
     format!("{host}/{}", path.trim_start_matches('/'))
 }
 
+/// Whether `dir` is in a git repository.
+pub fn in_repository(dir: &Path) -> bool {
+    git_line(dir, &["rev-parse", "--show-toplevel"]).is_some()
+}
+
 /// The git state of the repository `dir` is in, or None outside one.
 pub fn git_state(dir: &Path) -> Option<GitState> {
     let root = PathBuf::from(git_line(dir, &["rev-parse", "--show-toplevel"])?);

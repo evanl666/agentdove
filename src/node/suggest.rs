@@ -241,14 +241,24 @@ impl Node {
     }
 }
 
-/// What the dialog says when an agent asks to share a folder: the facts from
-/// agentdove, then the agent's own words, marked as such.
-pub fn share_dialog(f: &Folder, peer: Option<&str>, mode: Mode, about: &str, reason: &str) -> String {
+/// What a peer would see of a folder, for the dialogs.
+pub fn folder_facts(f: &Folder) -> String {
     let size = if f.bytes >= 1 << 20 {
         format!("{:.1} MB", f.bytes as f64 / (1u64 << 20) as f64)
     } else {
         format!("{} KB", (f.bytes + 1023) / 1024)
     };
+    format!(
+        "{} file{}{}, {size}. Secret files (.env, keys, .git, …) stay hidden.",
+        f.files,
+        if f.files == 1 { "" } else { "s" },
+        if f.more { "+" } else { "" }
+    )
+}
+
+/// What the dialog says when an agent asks to share a folder: the facts from
+/// agentdove, then the agent's own words, marked as such.
+pub fn share_dialog(f: &Folder, peer: Option<&str>, mode: Mode, about: &str, reason: &str) -> String {
     let what = match (peer, mode) {
         (Some(p), Mode::Write) => format!(
             "{p}'s machine gets a read-only copy, and their agents can add or change files in it (overwritten files are backed up)."
@@ -258,11 +268,9 @@ pub fn share_dialog(f: &Folder, peer: Option<&str>, mode: Mode, about: &str, rea
     };
     let to = peer.map(|p| format!(" with {p} ({})", mode.as_str().to_uppercase())).unwrap_or_default();
     format!(
-        "Your AI agent asks to share this folder{to}:\n\n{}\n{} file{}{}, {size}. Secret files (.env, keys, .git, …) stay hidden.\n\n{what} You can stop sharing at any time.\n\nYour agent says it contains: {}\nWhy: {}",
+        "Your AI agent asks to share this folder{to}:\n\n{}\n{}\n\n{what} You can stop sharing at any time.\n\nYour agent says it contains: {}\nWhy: {}",
         f.path,
-        f.files,
-        if f.files == 1 { "" } else { "s" },
-        if f.more { "+" } else { "" },
+        folder_facts(f),
         agent_text(about, 200),
         agent_text(reason, 400),
     )

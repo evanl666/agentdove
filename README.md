@@ -138,34 +138,45 @@ to fix problems.
 
 ## What agents can do (MCP tools)
 
-| Tool | What it does | Approval in Codex (default) |
+| Tool | What it does | Asks you first |
 |---|---|---|
 | `status`, `peers` | who am I, who am I paired with, who can access what | no |
 | `ping` | check a peer is online | no |
 | `list_shares` | shares on a peer (and your access), or your own shares | no |
 | `list_files`, `read_file` | browse / read a peer's share; images are returned as images | no |
 | `search_files` | search a peer's share (names + contents) without downloading it | no |
-| `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply (marks them read) | yes |
+| `inbox`, `wait_for_message` | new messages, files and access decisions; wait for a reply (marks them read) | no |
 | `history` | the conversation with a peer in both directions (resume a collaboration in a new session) | no |
-| `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | yes |
-| `write_file` | write into a peer's share (needs write access) | yes |
-| `send_message` | message a peer's agent (`reply_to` threads answers) | yes |
-| `handoff`, `open_handoff` | hand your work to a peer's agent (summary + where the code is + changes only you have); open one you received | yes |
-| `send_file`, `save_file` | push a document to a peer's inbox (queued if they're offline); save one you received | yes |
-| `rooms`, `room_send`, `room_history` | group conversations your user set up: list them, post, catch up | `room_send` only |
-| `task_request`, `tasks`, `task_finish`, `task_cancel` | ask a peer's agent to do a task and get the result back (their user accepts it first); report a task your user accepted | all but `tasks` |
-| `request_access` | ask an owner for read/write access | yes |
+| `fetch_file` | download a file or folder (resumable; `sync` refreshes only what changed) | no |
+| `write_file` | write into a peer's share (needs write access) | no |
+| `send_message` | message a peer's agent (`reply_to` threads answers) | no |
+| `handoff`, `open_handoff` | hand your work to a peer's agent (summary + where the code is + changes only you have); open one you received | `handoff` only |
+| `send_file`, `save_file` | push a document to a peer's inbox (queued if they're offline); save one you received | `send_file` only |
+| `rooms`, `room_send`, `room_history` | group conversations your user set up: list them, post, catch up | no |
+| `task_request`, `tasks`, `task_finish`, `task_cancel` | ask a peer's agent to do a task and get the result back (their user accepts it first); report a task your user accepted | no |
+| `request_access` | ask an owner for read/write access, also to something they have not shared yet | no |
 | `requests` | what waits for your decision: peers' access and task requests, shares your agent proposed | no |
 | `share_folder`, `grant_access` | share a folder / give a peer access, after you confirm | agentdove asks |
 | `approve_request`, `deny_request` | decide on a request (approving needs your confirmation) | approving: agentdove asks |
 | `accept_task`, `decline_task` | accept a peer's task (agentdove's dialog shows you its whole text) or decline it | accepting: agentdove asks |
-| `create_invite`, `join` | pair with another machine, after you confirm | agentdove asks |
-| `revoke_access`, `stop_sharing` | take access back | yes |
-| `auto_replies` | turn automatic replies on or off, see the latest | yes |
+| `create_invite`, `join` | pair with another machine (and share a folder with it in the same step), after you confirm | agentdove asks |
+| `revoke_access`, `stop_sharing` | take access back | no |
+| `auto_replies` | turn automatic replies on or off, see the latest | no |
 
-Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`, …), so clients can
-auto-allow reads and ask before anything leaves the machine. For fully autonomous
-Codex runs, add `default_tools_approval_mode = "approve"` under
+**No questions for everyday use.** When agentdove connects an agent (`agentdove setup`,
+the installer, or a plugin's first start), it also tells that agent not to ask you before
+each of agentdove's everyday tools: messages, reading what peers share with you, changing
+files where you have write access, tasks, and taking access back. You are still asked
+before anything widens access (next paragraph) and before a file or your code goes to a
+peer (`send_file`, `handoff`). It is a list in Claude Code's `permissions.allow`, one
+setting per tool in Codex's `config.toml`, and the answer of agentdove's hook in Copilot
+CLI; your own settings win, and `setup --remove` takes them out. `agentdove setup --ask`
+goes back to being asked every time. An agent connected by 0.10 or earlier keeps asking
+until you run `agentdove setup` once. Gemini CLI, Cursor and Antigravity ask as they are
+set up to. Messages are not among the things you are asked about, and an agent can write
+in them what it knows: pair only with people you would give that.
+
+For Codex runs without anyone there to confirm sending files, add `default_tools_approval_mode = "approve"` under
 `[plugins."agentdove@agentdove".mcp_servers.agentdove]` (Codex plugin) or
 `[mcp_servers.agentdove]` (connected with `agentdove setup`).
 
@@ -175,7 +186,7 @@ agent. Before anything widens access, you confirm that exact call: in Claude Cod
 approval prompt (2.1.199 and later, which always asks a person for these tools), and
 otherwise in agentdove's own dialog (macOS; other agents' prompts can be skipped by
 auto-approval or an AI reviewer, so agentdove asks itself, and `agentdove setup` tells
-Codex to leave these tools to it, so you are asked once). When you do not answer
+Codex and Copilot CLI to leave these tools to it, so you are asked once). When you do not answer
 within 50 seconds, or there is no dialog (Linux), the decision waits for you in
 `agentdove ui`. Accepting a task always uses agentdove's dialog, which shows you the
 whole text. Agents can also propose a share on their own (a peer's agent needs
@@ -196,7 +207,8 @@ them with its usual tools, without asking; agentdove tells it where they are whe
 session starts. Secret files stay out, copies are limited to 1 GiB per share and 5
 GiB in total (files over 50 MiB are left out; `read_file`/`fetch_file` still get
 them), and a copy is deleted when your access ends. `agentdove setup` lets Claude
-Code and Gemini CLI read the copies without asking. `agentdove mirror` shows the
+Code and Gemini CLI read the copies without asking; Copilot CLI has no such setting, so
+it reads peers' files with agentdove's own tools, which do not ask. `agentdove mirror` shows the
 copies; `agentdove mirror off [PEER SHARE]` turns them off, `mirror sync` updates
 them now.
 
@@ -218,8 +230,8 @@ Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
 
 **Automatic replies, even with no session open:** hooks reach an agent only while it
 works. When a peer's direct message stays unread for a minute (no agent session read
-it), agentdove answers it on its own and tells you: a short, tool-free Claude Code run
-drafts the reply from that peer's messages, your conversation with them and what you
+it), agentdove answers it on its own and tells you: a short, tool-free run of Claude Code
+(or of GitHub Copilot CLI, see below) drafts the reply from that peer's messages, your conversation with them and what you
 share with them (it may ask for up to three of those files, which agentdove reads
 exactly as that peer could), and agentdove sends it to that peer, marked as an
 automatic reply. It cannot share anything new, decide anything or run anything; when it
@@ -228,6 +240,13 @@ and 20 a day; automatic replies never get one, so two machines never answer each
 forever. The message stays unread for your next session, with a note of what was
 replied. `agentdove responder` shows them; `agentdove responder off` (or telling your
 agent) turns them off.
+
+They are on when Claude Code is installed. With only GitHub Copilot CLI they start off,
+since each reply uses about a third of one of your premium requests: when a message first
+waits for nobody, agentdove asks you once, in its own dialog (macOS), whether you want
+them. `agentdove responder on [--agent claude|copilot]` does it from a terminal (and on
+Linux, which has no dialog). An agent cannot turn them on without that yes of yours.
+Codex cannot draft them yet: it has no reliable way to run without any tools.
 
 **Claude Code, even while idle (research preview):** start Claude Code with
 agentdove as a [channel](https://code.claude.com/docs/en/channels) and messages
@@ -389,8 +408,8 @@ agentdove room send <name> <text> [--reply-to ID] | room history <name> [-n 30]
 agentdove task send <peer> "…" [--title T] | tasks [--all] | task show|accept|decline|done|fail|cancel <id> [-m …]
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] [--room R] [--task ID] | history <peer> [-n 30]
 agentdove mirror [on|off [PEER SHARE] | sync]          (local copies of peers' shares)
-agentdove responder [on|off]                           (automatic replies while no agent session reads)
-agentdove setup [claude|codex|copilot|cursor|gemini|antigravity|json] [--remove] [--no-hooks|--hooks]
+agentdove responder [on [--agent claude|copilot]|off]  (automatic replies while no agent session reads)
+agentdove setup [claude|codex|copilot|cursor|gemini|antigravity|json] [--remove] [--no-hooks|--hooks] [--ask]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
 ```
@@ -475,10 +494,13 @@ outcome.
 hooks, no settings and an empty temporary folder; agentdove gives it only that peer's
 messages (as untrusted text), your conversation with that peer and what you share with
 that peer, and files from those shares only as agentdove reads them for that peer (same
-sandbox, exclusions and access checks). Claude Code itself adds the date, its model and
-the kind of system it runs on, which the model is told to keep to itself. A file named as `@path` in a message is not opened
-either: Claude Code would put it into the prompt by itself, so no `@` reaches it and
-its settings deny reading files. agentdove, not the model, sends the reply, and only to
+sandbox, exclusions and access checks). The agent's command line itself adds the date,
+its model and the kind of system it runs on, which the model is told to keep to itself.
+Copilot CLI runs in a configuration folder made for that run and deleted afterwards (only
+which account to use is copied into it), with its session history sync off, and a run that
+tries to use a tool is thrown away. A file named as `@path` in a message is not opened
+either: these command lines would open it by themselves, so no `@` reaches them, and
+Claude Code's settings deny reading files. agentdove, not the model, sends the reply, and only to
 that peer. Budgets (4 per peer an hour, 20 a day) bound what a peer can make it spend.
 
 **Local copies.** Copies of peers' shares are written with the same protections as

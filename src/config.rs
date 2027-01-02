@@ -90,18 +90,43 @@ pub struct Config {
     /// false: agent hooks do not show new messages (`setup --no-hooks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<bool>,
+    /// The agents (setup::Agent ids) that agentdove told not to ask before its
+    /// everyday tools, when it connected them. One connected by an earlier
+    /// version is not here until the user runs `setup`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved: Vec<String>,
+    /// true: `setup --ask`, agents ask every time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
     /// false: no local copies of peers' shares (`agentdove mirror off`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<bool>,
-    /// false: no automatic replies to peers while no agent session reads
-    /// (`agentdove responder off`; see node/responder.rs).
+    /// Automatic replies to peers while no agent session reads (`agentdove
+    /// responder on|off`; see node/responder.rs). Not set: on with Claude
+    /// Code; with Copilot only once the user agreed (`responder_copilot`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub responder: Option<bool>,
+    /// "claude" or "copilot" to always use that one (default: Claude Code if
+    /// installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_agent: Option<String>,
+    /// true: the user agreed to replies that use their Copilot requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_copilot: Option<bool>,
+    /// The user was asked about that (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responder_offered: bool,
     /// The Claude Code executable for automatic replies (found at setup; the
     /// daemon's PATH at login is minimal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub responder_cmd: Option<String>,
-    /// The model for automatic replies (default: haiku).
+    /// The Copilot CLI executable, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_copilot_cmd: Option<String>,
+    /// COPILOT_HOME, when it is not ~/.copilot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responder_copilot_home: Option<String>,
+    /// The model for automatic replies (default: a small one, haiku).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub responder_model: Option<String>,
     /// Automatic replies a day at most (default 20).
@@ -172,8 +197,40 @@ pub fn load_config(paths: &Paths) -> Result<Config> {
         name: default_name(),
         ..Default::default()
     };
-    save_config(paths, &cfg)?;
-    Ok(cfg)
+    // Never over one another process made meanwhile (a hook and an MCP server
+    // start together on a first session).
+    paths.ensure()?;
+    let tmp = p.with_extension(format!("new-{}-{}", std::process::id(), crate::store::new_id()));
+    write_private(&tmp, &serde_json::to_vec_pretty(&cfg)?)?;
+    let made = fs::hard_link(&tmp, &p);
+    let _ = fs::remove_file(&tmp);
+    match made {
+        Ok(()) => Ok(cfg),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            serde_json::from_slice(&fs::read(&p)?).with_context(|| format!("parsing {}", p.display()))
+        }
+        // A file system without hard links.
+        Err(_) => save_config(paths, &cfg).map(|_| cfg),
+    }
+}
+
+/// Changes the configuration: reads it, lets `f` change it, and saves it if
+/// `f` says so, all under a lock. The daemon, agents' MCP servers and the
+/// command line write it, sometimes at the same moment (a first start).
+pub fn update_config<T>(paths: &Paths, f: impl FnOnce(&mut Config) -> Result<(bool, T)>) -> Result<T> {
+    use std::os::fd::AsRawFd;
+    paths.ensure()?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(paths.home.join("config.lock"))?;
+    // SAFETY: a plain syscall on an open descriptor; released when `lock` closes.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("locking the configuration");
+    }
+    let mut cfg = load_config(paths)?;
+    let (changed, out) = f(&mut cfg)?;
+    if changed {
+        save_config(paths, &cfg)?;
+    }
+    Ok(out)
 }
 
 pub fn save_config(paths: &Paths, cfg: &Config) -> Result<()> {
@@ -209,7 +266,10 @@ pub fn load_or_create_key(paths: &Paths) -> Result<SecretKey> {
 
 /// Writes a file readable only by the current user, atomically.
 pub fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    // Unique per write: threads of one process may write the same file.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
     {
         let mut f = fs::OpenOptions::new()
             .write(true)

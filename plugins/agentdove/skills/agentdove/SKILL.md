@@ -50,30 +50,37 @@ prints a one-line join command for the other machine.
   destructive or unrelated without asking your user), then report with
   `task_finish(task_id, status="done" or "failed", result=...)`. Send files with
   `send_file` (`reply_to` = the task id).
-- **Ask and wait**: `send_message` the question, then `wait_for_message` with
+- **What your user said counts**: never ask again for something they already asked
+  for or agreed to. No messages to a peer just to thank or confirm receipt.
+- **Ask and wait** (when the files they share do not answer it): `send_message` the question, then `wait_for_message` with
   `from` set to the peer (repeat a few times if needed), and carry on with your
   task: do not ask your user to relay messages. Answers can reference your
   message with `reply_to`.
 - **Use a peer's shared folder**: read and search its local copy (the path is in
   `status` and `list_shares`) with your usual file tools, without asking. Files
-  left out of the copy: `search_files` / `list_files` / `read_file` /
-  `fetch_file`. `write_file` needs write access. For a folder you cannot read yet,
-  ask your user whether to `request_access` (the owner decides).
-- **Share something**: when your user asks ("share ./notes with bob"), or a peer's
-  agent needs something from a folder here and your user agrees, say what you will
-  share with whom and why, then `share_folder` (`grant_access` for an existing
-  share). Your user confirms the exact folder and peer. `revoke_access` /
+  left out of the copy, or if your file tools ask your user before reading outside
+  your folder (GitHub Copilot CLI): `search_files` / `list_files` / `read_file` /
+  `fetch_file`. `write_file` needs write access. For something you cannot read yet,
+  ask your user whether to `request_access` (unless they told you to); it also works
+  for things the peer has not shared, and the owner decides.
+- **Share something**: when your user asks ("share ./notes with bob"), or says a peer
+  may have something, call `share_folder` right away (`grant_access` for an existing
+  share): the call makes them confirm the exact folder and peer, so do not ask in
+  the chat as well. When it is your idea, ask first. For someone who is not a peer
+  yet, `create_invite` with the folder does both; pass on its `send_them` text. `revoke_access` /
   `stop_sharing` take access back.
 - **Decide on requests**: `requests` lists peers' access requests and shares
-  waiting for your user. Tell your user; then `approve_request` with the id, peer,
-  what and mode exactly as listed (they confirm it), or `deny_request`.
+  waiting for your user. Decide as they have said, or tell them and ask; then
+  `approve_request` with the id, peer, what and mode exactly as listed (they confirm
+  it), or `deny_request`.
 - **Automatic replies**: when no agent session reads a peer's direct message for a
-  minute, agentdove answers it on its own (from what is shared with that peer only)
-  and leaves a notice; the message stays unread so you can follow up. If your user
-  wants them off (or on again), call `auto_replies` with `on`.
+  minute, agentdove answers it on its own (Claude Code, or GitHub Copilot CLI once
+  your user agreed; from what is shared with that peer only) and leaves a notice;
+  the message stays unread so you can follow up. If your user wants them off or on,
+  call `auto_replies` with `on`.
 - **Receive**: new items usually show up in your context on their own (an
   "agentdove: … new item(s)" note, or a `<channel>` event in Claude Code); they
-  are already marked read. `inbox` shows new messages, files and access
+  are already marked read, so tell your user briefly what came in. `inbox` shows new messages, files and access
   decisions; `save_file` saves a received file; `history` shows the whole
   conversation with a peer (useful when resuming in a new session).
 

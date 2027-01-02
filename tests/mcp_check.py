@@ -199,7 +199,8 @@ res, text = call("request_access", peer=PEER, share="s1", mode="read", reason="n
 check("request_access", '"pending"' in text, text)
 
 res, text = call("request_access", peer=PEER, share="hidden", mode="read", reason="probe")
-check("request_access to unlisted share looks nonexistent", res.get("isError") and "no such share" in text, text)
+check("request_access to unlisted share looks nonexistent: it becomes a question to their user",
+      not res.get("isError") and '"asked"' in text and "shares nothing called 'hidden'" in text, text)
 
 proc.stdin.close()
 proc.wait(timeout=10)

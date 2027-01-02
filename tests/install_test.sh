@@ -84,7 +84,8 @@ if command -v codex >/dev/null; then
     python3 - "$H/.codex/config.toml" <<'EOF2' && ok "Codex leaves the tools agentdove confirms itself to agentdove (no second question)" || bad "codex tool approvals: $(cat "$H/.codex/config.toml")"
 import re, sys
 text = open(sys.argv[1]).read()
-for t in ["share_folder", "grant_access", "approve_request", "create_invite", "join", "accept_task"]:
+assert not re.search(r'tools\.(send_file|handoff)\]', text), "file sending must stay asked"
+for t in ["share_folder", "grant_access", "approve_request", "create_invite", "join", "accept_task", "send_message", "wait_for_message", "write_file"]:
     assert re.search(r'^\[mcp_servers\.agentdove\.tools\.%s\]\s*\napproval_mode = "approve"' % t, text, re.M), t
 EOF2
     grep -q '"PostToolUse"' "$H/.codex/hooks.json" && grep -q '"Stop"' "$H/.codex/hooks.json" && ok "Codex gets the PostToolUse and Stop hooks" || bad "codex hook events"
@@ -92,6 +93,8 @@ fi
 if command -v claude >/dev/null; then
     python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert sys.argv[2] in d['permissions']['additionalDirectories']; assert 'Stop' in d['hooks'] and 'PostToolUse' in d['hooks']" \
         "$H/.claude/settings.json" "$H/.agentdove/mirror" && ok "Claude Code reads local copies without asking, and gets Stop/PostToolUse hooks" || bad "claude settings: $(cat "$H/.claude/settings.json")"
+    python3 -c "import json,sys; a=json.load(open(sys.argv[1]))['permissions']['allow']; p='mcp__agentdove__'; assert {p+'send_message', p+'inbox', p+'accept_task'} <= set(a) and not {p+'send_file', p+'handoff', p+'join'} & set(a)" \
+        "$H/.claude/settings.json" && ok "Claude Code uses the everyday tools without asking; sending files stays asked" || bad "claude allow list: $(cat "$H/.claude/settings.json")"
 fi
 STATUS=$(env "${UNSET[@]}" HOME="$H" CODEX_HOME="$H/.codex" COPILOT_HOME="$H/.copilot" AGENTDOVE_HOME="$H/.agentdove" "$H/.local/bin/agentdove" doctor 2>&1)
 grep -q "can use agentdove" <<<"$STATUS" && ok "doctor sees the connected agents" || bad "doctor: $STATUS"
@@ -186,6 +189,29 @@ if [ ${#AGENTS[@]} -gt 0 ]; then
     (sleep 20) | PR "$T/agentdove-installed" mcp >/dev/null 2>&1
     ! grep -Eq "agentdove'? hook" "$P/.codex/hooks.json" 2>/dev/null && ok "after uninstall --purge, a plugin starting agentdove does not reconnect the agents" || bad "reconnected after purge"
 fi
+# The user's own changes to what an agent asks survive updates.
+if command -v codex >/dev/null && command -v claude >/dev/null; then
+    V="$T/askhome"; mkdir -p "$V/.codex" "$V/.claude" "$V/proj"
+    VR() { (cd "$V/proj" && env "${UNSET[@]}" -u AGENTDOVE_HOME HOME="$V" CODEX_HOME="$V/.codex" CLAUDE_CONFIG_DIR="$V/.claude" COPILOT_HOME="$V/.copilot" AGENTDOVE_NO_AUTOSTART=1 "$T/agentdove-installed" "$@"); }
+    allow() { python3 -c "import json,sys; print(' '.join(json.load(open(sys.argv[1])).get('permissions',{}).get('allow',[])))" "$V/.claude/settings.json"; }
+    echo '{"permissions":{"allow":["Bash(ls)"]}}' >"$V/.claude/settings.json"
+    VR setup json >/dev/null 2>&1; VR setup claud >/dev/null 2>&1
+    ! grep -q '"approved"' "$V/.agentdove/config.json" 2>/dev/null && ok "setup json, or a mistyped agent, changes nothing about asking" || bad "opted in: $(cat "$V/.agentdove/config.json")"
+    VR setup claude codex >/dev/null 2>&1
+    python3 - "$V/.claude/settings.json" "$V/.codex/config.toml" <<'EOF2'
+import json, re, sys
+p, c = sys.argv[1:]
+d = json.load(open(p)); d["permissions"]["allow"].remove("mcp__agentdove__send_message"); json.dump(d, open(p, "w"))
+t = open(c).read(); open(c, "w").write(re.sub(r'\[mcp_servers\.agentdove\.tools\.send_message\]\s*\napproval_mode = "approve"\n', "", t))
+EOF2
+    VR setup --refresh-hooks >/dev/null 2>&1 # run by `agentdove update`
+    ! grep -q "__send_message" <<<"$(allow)" && ! grep -q "tools.send_message" "$V/.codex/config.toml" && grep -q "__inbox" <<<"$(allow)" && ok "an update keeps what the user changed about asking" || bad "update re-added: $(allow)"
+    VR setup --ask claude codex >/dev/null 2>&1
+    [ "$(allow)" = "Bash(ls)" ] && ! grep -q "tools.inbox" "$V/.codex/config.toml" && grep -q "tools.join" "$V/.codex/config.toml" && ok "setup --ask goes back to asking, and leaves the user's own rules" || bad "--ask: $(allow)"
+    VR setup --no-ask claude codex >/dev/null 2>&1; VR setup --remove >/dev/null 2>&1
+    [ "$(allow)" = "Bash(ls)" ] && ! grep -q agentdove "$V/.codex/config.toml" && ok "setup --remove takes agentdove's rules out again" || bad "--remove: $(allow) $(cat "$V/.codex/config.toml")"
+fi
+
 # --- 1c. only the default home connects the agents on its own ---------------
 if command -v codex >/dev/null; then
     Q="$T/autohome"; mkdir -p "$Q/.codex" "$Q/.copilot" "$Q/proj"
@@ -194,7 +220,7 @@ if command -v codex >/dev/null; then
     (sleep 20) | QR env AGENTDOVE_HOME="$Q/other" "$T/agentdove-installed" mcp >/dev/null 2>&1
     ! grep -q agentdove "$Q/.codex/config.toml" 2>/dev/null && ok "agentdove started with its own AGENTDOVE_HOME leaves the agents alone" || bad "a custom home connected the agents: $(cat "$Q/.codex/config.toml")"
     (sleep 30) | QR "$T/agentdove-installed" mcp >/dev/null 2>&1
-    grep -q "mcp_servers.agentdove" "$Q/.codex/config.toml" 2>/dev/null && ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && ok "the first start of agentdove's MCP server (as a plugin runs it) connects the agents" || bad "no autosetup: $(cat "$Q/.codex/config.toml" 2>&1)"
+    grep -q "mcp_servers.agentdove" "$Q/.codex/config.toml" 2>/dev/null && ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && grep -q '"approved"' "$Q/.agentdove/config.json" && ok "the first start of agentdove's MCP server (as a plugin runs it) connects the agents" || bad "no autosetup: $(cat "$Q/.codex/config.toml" 2>&1)"
     OUT=$(QR env AGENTDOVE_HOME="$Q/second" "$T/agentdove-installed" share "$Q/proj" --name p --no-invite 2>&1)
     ! grep -q AGENTDOVE_HOME "$Q/.codex/config.toml" && ! grep -q "$Q/second" "$Q/.codex/hooks.json" 2>/dev/null && grep -q "Codex uses another agentdove home" <<<"$OUT" \
         && ok "share in a second home does not take the agents from the first" || bad "a second home took Codex: $OUT"

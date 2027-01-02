@@ -11,7 +11,7 @@ buttons = re.findall(r'"([^"]+)"', script.split("buttons", 1)[1].split("}", 1)[0
 text = args[-1] if args else ""
 with open(os.environ["FAKE_OSA_LOG"], "a") as f:
     f.write(json.dumps({"buttons": buttons, "text": text}) + "\n")
-if "DIALOGTEST" in text and buttons:
+if ("DIALOGTEST" in text or os.environ.get("FAKE_OSA_YES")) and buttons:
     import time
     time.sleep(float(os.environ.get("FAKE_OSA_DELAY", "0")))
     print(buttons[-1])

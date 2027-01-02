@@ -78,6 +78,10 @@ pub enum Ctl {
         text: String,
         #[serde(default)]
         reply_to: Option<String>,
+        /// It asks for something not shared yet: their agent is told how its
+        /// user can share it.
+        #[serde(default)]
+        wants_share: bool,
     },
     History {
         peer: String,
@@ -277,6 +281,11 @@ pub enum Ctl {
         grant_secs: Option<i64>,
         #[serde(default)]
         confirmed: Option<bool>,
+        /// Share this folder first (an agent's single question for both).
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        about: Option<String>,
     },
     Join {
         code: String,
@@ -335,6 +344,13 @@ pub enum Ctl {
     Responder {
         #[serde(default)]
         on: Option<bool>,
+        /// "claude" or "copilot": always that one.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Some(true): the user's own command. Otherwise an agent asks, and the
+        /// user confirms turning them on.
+        #[serde(default)]
+        confirmed: Option<bool>,
     },
     /// Brings the copies up to date now; waits up to `wait_secs` for it.
     MirrorSync {
@@ -360,6 +376,8 @@ impl Ctl {
                 | Ctl::Join { confirmed: Some(false), .. }
                 | Ctl::Decide { confirmed: Some(false), .. }
                 | Ctl::Grant { confirmed: Some(false), .. }
+                | Ctl::Responder { on: Some(true), .. }
+                | Ctl::Responder { agent: Some(_), .. }
         )
     }
 }

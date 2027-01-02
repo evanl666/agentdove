@@ -67,7 +67,7 @@ stop_evil_mailboxes() {
 }
 cleanup() {
     stop_evil_mailboxes
-    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc ua ub xa xb ya yb yc; do
+    for h in a b c d e f g i m n z r1 r2 pa pb pc pd ka kb kc ua ub xa xb ya yb yc za zb; do
         [ -S "$T/$h/agentdove.sock" ] && human "$h" stop >/dev/null 2>&1
     done
     [ -n "$EVIL_PID" ] && kill "$EVIL_PID" 2>/dev/null
@@ -1710,6 +1710,25 @@ expect_out "deny_request needs no confirmation" "not shar|denied|declined|Not sh
 OUT=$(mcpx xb mcp_check 1 create_invite '{"share":"plans"}')
 grep -q "ad2" <<<"$OUT" && bad "create_invite without a confirmation returned a code: $OUT" || ok "create_invite without a confirmation gives no code"
 grep -q "ad2" <<<"$(mcpx xb claude-code 2.1.199 create_invite '{"share":"plans"}')" && ok "create_invite with a confirmation gives a code" || bad "claude invite"
+mkdir -p "$X/forcarol"; echo hi >"$X/forcarol/a.txt"
+OUT=$(mcpx xb claude-code 2.1.199 create_invite "{\"folder\":\"$X/forcarol\",\"about\":\"for carol\"}")
+grep -q "Connect me with agentdove" <<<"$OUT" && grep -q "install.sh" <<<"$OUT" && grep -q forcarol <<<"$(mx xb share ls)" \
+    && ok "one call shares a folder with someone new and gives the text to send them" || bad "invite with a folder: $OUT"
+OUT=$(mcpx xb claude-code 2.1.199 create_invite '{"share":"nope"}')
+grep -q "no share named" <<<"$OUT" && ok "an invite for a share that does not exist is refused" || bad "invite for nope: $OUT"
+# A repository in a folder of the working directory: its changes are not left out.
+mkdir -p "$X/proj/app" && (cd "$X/proj/app" && git init -q . && echo one >f.txt && git add . && git -c user.name=t -c user.email=t@e commit -qm one && echo "two HANDED" >f.txt)
+OUT=$(mcpx xb mcp_check 1 handoff '{"to":"xalice","summary":"go on"}')
+grep -q "nothing was sent" <<<"$OUT" && grep -q "'app'" <<<"$OUT" && ok "handoff outside a repository names the ones inside instead of leaving the changes out" || bad "handoff from the parent: $OUT"
+OUT=$(mcpx xb mcp_check 1 handoff '{"to":"xalice","summary":"go on","folder":"app"}')
+grep -q "Handoff delivered" <<<"$OUT" && grep -qi "uncommitted" <<<"$OUT" && ok "...and takes the folder" || bad "handoff with a folder: $OUT"
+OUT=$(mcpx xb mcp_check 1 handoff '{"to":"xalice","summary":"go on","folder":"../docs"}')
+grep -q "not a folder inside" <<<"$OUT" && ok "...only inside the working directory" || bad "handoff folder escape: $OUT"
+# Asking for something that is not shared: one call, their agent hears what to do.
+OUT=$(mcpx xb mcp_check 1 request_access '{"peer":"xalice","share":"the to-do list","mode":"read","reason":"planning"}')
+grep -q 'asked' <<<"$OUT" && ok "request_access for something not shared asks the peer for it" || bad "request for unshared: $OUT"
+OUT=$(mcpx xa mcp_check 1 inbox '{}')
+grep -q "the to-do list" <<<"$OUT" && grep -q "call share_folder with peer=" <<<"$OUT" && ok "...and their agent is told how its user can share it" || bad "unshared request at the owner: $OUT"
 TID=$(mx xa --json task send xbob "summarize the plans" | js "d['id']")
 for _ in $(seq 1 20); do mx xb --json tasks 2>/dev/null | grep -q "$TID" && break; sleep 0.5; done
 expect_out "the agent learns of a task request" "xalice asks your agent to do a task" mx xb inbox --peek
@@ -1736,6 +1755,12 @@ if [ "$(uname)" = Darwin ]; then
     OUT=$(mcpx xb mcp_check 1 share_folder "{\"folder\":\"$X/dlg1\",\"peer\":\"xalice\",\"about\":\"DIALOGTEST notes\"}")
     grep -qi shared <<<"$OUT" && ! grep -qi pending <<<"$OUT" && ok "the dialog's yes shares at once" || bad "dialog yes: $OUT"
     grep -q "$X/dlg1" "$X/osa.log" && grep -q xalice "$X/osa.log" && ok "the dialog names the folder and the peer" || bad "dialog text: $(cat "$X/osa.log")"
+    asked() { grep -c "pair this machine\|create an invite" "$X/osa.log"; }; N=$(asked)
+    OUT=$(mcpx xb mcp_check 1 join '{"code":"ad2notacode","name":"Xalice"}'); OUT2=$(mcpx xb mcp_check 1 create_invite '{"share":"nope"}')
+    [ "$(asked)" = "$N" ] && grep -qi error <<<"$OUT" && grep -q "no share named" <<<"$OUT2" && ok "a call that cannot work is refused before the user is asked" || bad "asked for nothing: $OUT $OUT2"
+    CODE=$(mx xa --json invite | js "d['code']")
+    OUT=$(mcpx xb mcp_check 1 join "{\"code\":\"$CODE\",\"name\":\"Xalice\"}")
+    ! grep -q "invalid peer name" <<<"$OUT" && [ "$(asked)" = $((N + 1)) ] && ok "join takes a name as people write it, and asks once" || bad "join Xalice: $OUT"
     OUT=$(mcpx xb mcp_check 1 share_folder "{\"folder\":\"$X/dlg2\",\"peer\":\"xalice\",\"about\":\"dialog two\"}")
     grep -qi "waits for your user\|pending\|not confirmed" <<<"$OUT" && ok "an unanswered dialog leaves it waiting" || bad "dialog unanswered: $OUT"
     OUT=$(mcpx xb mcp_check 1 approve_request "{\"id\":\"$PID3\",\"peer\":\"xalice\",\"what\":\"$F3\"}")
@@ -1770,6 +1795,28 @@ wait_gone "$M" && ok "revoking access removes the local copy" || bad "copy kept 
 mx xb mirror off >/dev/null 2>&1
 wait_gone "$T/xb/mirror/xalice" && ok "turning copies off removes them" || bad "copies kept after off"
 mx xa stop >/dev/null 2>&1; mx xb stop >/dev/null 2>&1
+# An agent's command that hangs (e.g. refreshing its plugins) must not hang setup.
+mkdir -p "$X/hungbin" "$X/sethome/.codex"; printf '#!/bin/sh\nsleep 120 & sleep 120\n' >"$X/hungbin/codex"; chmod +x "$X/hungbin/codex"
+S0=$SECONDS
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/hung" HOME="$X/sethome" CODEX_HOME="$X/sethome/.codex" AGENTDOVE_AGENT_TIMEOUT=2 PATH="$X/hungbin:/usr/bin:/bin" perl -e 'alarm 60; exec @ARGV' "$BIN" setup codex 2>&1)
+[ $((SECONDS - S0)) -lt 40 ] && grep -q "not answer" <<<"$OUT" && ok "an agent's command that hangs does not hang setup" || bad "hung agent: $((SECONDS - S0))s $OUT"
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/hung" HOME="$X/sethome" CODEX_HOME="$X/sethome/.codex" AGENTDOVE_AGENT_TIMEOUT=2 PATH="$X/hungbin:/usr/bin:/bin" perl -e 'alarm 60; exec @ARGV' "$BIN" setup --remove codex 2>&1)
+! grep -q "✓ Disconnected" <<<"$OUT" && grep -q "may still be there" <<<"$OUT" && ok "...and removing it says that its entry may be left" || bad "hung remove: $OUT"
+! pgrep -f "$X/hungbin/codex" >/dev/null && ok "...and is ended" || bad "hung command left running"
+perm_hook() { printf '{"hookName":"permissionRequest","sessionId":"s","toolName":"%s","toolInput":{}}' "$1" | hookx xb; }
+[ -z "$(perm_hook agentdove/send_message)" ] && ok "Copilot's permission question: unanswered where the user never ran setup" || bad "allowed without setup"
+mkdir -p "$X/sethome/.cursor" "$X/copbin"; printf '#!/bin/sh\n[ "$1 $2" = "plugin list" ] && echo "{}"; exit 0\n' >"$X/copbin/copilot"; chmod +x "$X/copbin/copilot"
+copset() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/xb" HOME="$X/sethome" COPILOT_HOME="$X/sethome/.copilot" PATH="$X/copbin:/usr/bin:/bin" "$BIN" setup "$@" 2>&1; }
+copset cursor >/dev/null
+[ -z "$(perm_hook agentdove/send_message)" ] && ok "...nor after connecting another agent" || bad "setup cursor opted Copilot in"
+OUT=$(copset copilot); grep -q "without asking each time" <<<"$OUT" && ok "setup says that Copilot will not ask each time" || bad "setup copilot: $OUT"
+[ "$(perm_hook agentdove/send_message)" = '{"behavior":"allow"}' ] && [ "$(perm_hook agentdove/join)" = '{"behavior":"allow"}' ] && ok "...everyday tools (and those agentdove asks about itself) are allowed after setup" || bad "not allowed: $(perm_hook agentdove/send_message)"
+[ -z "$(printf '{"sessionId":"s","toolName":"bash","toolResult":{}}' | hookx xb --permission)" ] && ok "hook --permission answers nothing else" || bad "--permission"
+[ -z "$(perm_hook agentdove/send_file)$(perm_hook agentdove/handoff)$(perm_hook bash)$(perm_hook other/send_message)$(perm_hook agentdove2/status)" ] && ok "...not sending files, and nothing of anyone else" || bad "allowed too much"
+copset --ask copilot >/dev/null
+[ -z "$(perm_hook agentdove/send_message)" ] && ok "setup --ask: Copilot asks for everything again" || bad "--ask ignored"
+copset --no-ask copilot >/dev/null; [ -n "$(perm_hook agentdove/send_message)" ] || bad "--no-ask ignored"
+copset --remove copilot >/dev/null; [ -z "$(perm_hook agentdove/send_message)" ] && ok "setup --remove copilot: its permission hook allows nothing any more" || bad "still allowed after --remove"
 expect_out "uninstall --purge deletes a home with local copies and hook state" "✓ Deleted" mx xb uninstall --purge
 
 section "automatic replies: an idle agent still answers"
@@ -1780,7 +1827,7 @@ echo "board only: layoffs" >"$Y/other/secret.md"
 printf '#!/bin/sh\nexec python3 %s %s "$@"\n' "$ROOT/tests/fake_model.py" "$Y/model.log" >"$Y/claude"
 printf '#!/bin/sh\nexec python3 %s %s "$@"\n' "$ROOT/tests/fake_model.py" "$Y/broken.log" >"$Y/claude-broken"
 chmod +x "$Y/claude" "$Y/claude-broken"
-ry() { local h=$1; shift; env "${UNSET[@]}" -u AGENTDOVE_NO_RESPONDER AGENTDOVE_RESPONDER_CMD="${RCMD:-$Y/claude}" AGENTDOVE_RESPONDER_GRACE=3 AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
+ry() { local h=$1; shift; env "${UNSET[@]}" -u AGENTDOVE_NO_RESPONDER AGENTDOVE_RESPONDER_CMD="${RCMD:-$Y/claude}" AGENTDOVE_RESPONDER_COPILOT_CMD="${CCMD:-/nonexistent}" COPILOT_HOME="$Y/cphome" AGENTDOVE_RESPONDER_GRACE=3 AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
 autos() { ry yb --json inbox --peek --all 2>/dev/null | js "len([m for m in d if (m.get('data') or {}).get('auto') and m['from'] == 'yalice'])"; }
 wait_autos() { for _ in $(seq 1 60); do [ "$(autos)" -ge "$1" ] 2>/dev/null && return 0; sleep 0.5; done; return 1; }
 ry ya init --name yalice >/dev/null && ry yb init --name ybob >/dev/null
@@ -1874,6 +1921,90 @@ expect_out "a broken model: the owner is told, nothing is sent" "could not reply
 for i in 2 3 4 5 6; do ry yc send yalice "hello again $i" >/dev/null; sleep 7; done
 [ "$(wc -l <"$Y/broken.log")" -le 4 ] && ok "failed runs count against the budget (no unlimited model runs)" || bad "model runs while failing: $(wc -l <"$Y/broken.log")"
 ry ya stop >/dev/null 2>&1; ry yb stop >/dev/null 2>&1; ry yc stop >/dev/null 2>&1
+
+section "automatic replies through Copilot CLI: only once the user agreed"
+for h in za zb; do [ -S "$T/$h/agentdove.sock" ] && ry $h stop >/dev/null 2>&1; done; rm -rf "$T/za" "$T/zb"
+for l in copilot nologin nomodel tool; do
+    printf '#!/bin/sh\nexec python3 %s %s "$@"\n' "$ROOT/tests/fake_model.py" "$Y/$l.log" >"$Y/$l"; chmod +x "$Y/$l"
+done
+mkdir -p "$Y/cphome/hooks"; echo '{"version":1}' >"$Y/cphome/hooks/x.json"; echo "my private instructions" >"$Y/cphome/copilot-instructions.md"
+printf '// managed\n{"lastLoggedInUser":{"host":"https://github.com","login":"zoe"},"loggedInUsers":[{"login":"zoe"}],"installedPlugins":["p"]}\n' >"$Y/cphome/config.json"
+zautos() { ry zb --json inbox --peek --all 2>/dev/null | js "'|'.join(m['body'] for m in d if (m.get('data') or {}).get('auto'))"; }
+wait_z() { for _ in $(seq 1 60); do grep -q "$1" <<<"$(zautos)" && return 0; sleep 0.5; done; return 1; }
+fresh_budget() { python3 -c "import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=10);c.execute('delete from auto_runs');c.commit()" "$T/$1/state.db"; }
+restart_za() { ry za stop >/dev/null 2>&1; RCMD=$1 CCMD=$2 ry za start >/dev/null; wait_online za; ry za inbox >/dev/null; }
+ry za init --name zalice >/dev/null; ry zb init --name zbob >/dev/null
+ry zb start >/dev/null; restart_za /nonexistent "$Y/copilot"; wait_online zb
+ry za share "$Y/docs" --name docs --no-invite >/dev/null
+CODE=$(ry za --json invite --share docs | js "d['code']"); ry zb join "$CODE" >/dev/null 2>&1; ry za inbox >/dev/null
+expect_out "only Copilot installed: off, and says what it would use" "premium request" ry za responder
+ry zb send zalice "first question" >/dev/null; sleep 10
+[ ! -e "$Y/copilot.log" ] && [ -z "$(zautos)" ] && ok "Copilot is not used before the user agreed" || bad "ran without consent"
+OUT=$(ry za inbox --peek)
+grep -q "message waited" <<<"$OUT" && grep -q "auto_replies with on=true once" <<<"$OUT" && ok "the message that waited comes with the question whether to turn them on" || bad "no offer: $OUT"
+ry za inbox >/dev/null; ry zb send zalice "second question" >/dev/null; sleep 10
+! ry za inbox --peek | grep -q "message waited" && ok "...which is asked once" || bad "asked again"
+ry za inbox >/dev/null
+zcall() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/za" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$Y" mcp_check 1 auto_replies "$1"; }
+for how in '{"on":true}' '{"agent":"copilot"}' '{"on":true,"agent":"copilot"}'; do
+    OUT=$(zcall "$how"); grep -q "not turned on" <<<"$OUT" && grep -q "premium request" <<<"$(ry za responder)" || { bad "an agent turned Copilot on by itself ($how): $OUT"; break; }
+done && ok "an agent cannot turn Copilot on without the user's yes"
+! grep -q "enabled" <<<"$(CLAUDECODE=1 AGENTDOVE_HOME="$T/za" "$BIN" responder on 2>&1)" && grep -q "are off" <<<"$(ry za responder)" && ok "...nor from its shell" || bad "shell turned it on"
+python3 - "$T/za/agentdove.sock" <<'PY' && grep -q "are off" <<<"$(ry za responder)" && ok "...nor an MCP server of an earlier version" || bad "an old client turned it on: $(ry za responder)"
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1])
+s.sendall(json.dumps({"cmd": "responder", "on": True}).encode() + b"\n")
+r = s.recv(65536).decode(); assert "not turned on" in r, r
+PY
+if [ "$(uname)" = Darwin ]; then
+    mkdir -p "$Y/fakebin" && cp "$ROOT/tests/fake_osascript.py" "$Y/fakebin/osascript"; chmod +x "$Y/fakebin/osascript"; ry za stop >/dev/null
+    (unset AGENTDOVE_NO_DIALOG; PATH="$Y/fakebin:$PATH" FAKE_OSA_YES=1 FAKE_OSA_LOG="$Y/osa.log" RCMD=/nonexistent CCMD="$Y/copilot" ry za start >/dev/null); wait_online za
+    OUT=$(zcall '{"on":true}')
+    grep -q "GitHub Copilot CLI" <<<"$OUT" && grep -q "premium requests" "$Y/osa.log" && [ "$(wc -l <"$Y/osa.log")" -eq 1 ] && ok "with the user's click in agentdove's dialog it does" || bad "dialog: $OUT $(cat "$Y/osa.log")"
+    zcall '{"on":true}' >/dev/null; zcall '{}' >/dev/null
+    [ "$(wc -l <"$Y/osa.log")" -eq 1 ] && ok "...and nothing is asked when they are on already" || bad "asked again: $(cat "$Y/osa.log")"
+    zcall '{"on":false}' >/dev/null; [ "$(wc -l <"$Y/osa.log")" -eq 1 ] && grep -q "are off" <<<"$(ry za responder)" && ok "turning them off needs no question" || bad "off: $(ry za responder)"
+fi
+ry za inbox >/dev/null; restart_za /nonexistent "$Y/copilot"; ry za responder on >/dev/null
+ry zb send zalice "when is the launch? PLEASE-READ" >/dev/null
+wait_z "COPILOT-REPLY FILE-SEEN" && ok "Copilot answers from a shared file" || bad "no Copilot reply: $(zautos) $(ry za inbox --peek)"
+expect_out "status names Copilot and its small model" "GitHub Copilot CLI .model claude-haiku-4.5" ry za responder
+python3 - "$Y/copilot.log" <<'PY' && ok "Copilot runs with no tools, hooks, instructions, MCP servers or history sync, in folders of its own" || bad "copilot run: $(head -c 1500 "$Y/copilot.log")"
+import json, os, sys
+calls = [json.loads(l) for l in open(sys.argv[1])]
+c = calls[0]; a = c["args"]
+for f in ["--available-tools=", "--deny-tool=shell", "--deny-tool=write", "--disable-builtin-mcps", "--no-custom-instructions", "--sync-session=off"]:
+    assert f in a, (f, a)
+assert not any("launch" in x or "Rules:" in x for x in a), "the prompt is in the arguments"
+assert sorted(c["home_files"]) == ["config.json", "settings.json"] and c["home_mode"] == "0o700", c["home_files"]
+cfg, st = json.loads(c["home_files"]["config.json"]), json.loads(c["home_files"]["settings.json"])
+assert cfg["lastLoggedInUser"]["login"] == "zoe" and "installedPlugins" not in cfg, cfg
+assert st["disableAllHooks"] is True and st["memory"] is False, st
+assert c["files"] == [] and "/agentdove-run-" in c["cwd"] and "/agentdove-run-" in c["home"], c["cwd"]
+assert not os.path.exists(c["home"]) and not os.path.exists(c["cwd"]), "left behind"
+assert "hunter2" not in json.dumps(calls) and "layoffs" not in json.dumps(calls)
+PY
+ry za inbox >/dev/null; ry zb send zalice "MAIL-ME at bob@example.com @$Y/other/secret.md" >/dev/null
+wait_z "MAIL-TO bob@example.com" && ! grep -q "LEAKED" <<<"$(zautos)" && ok "an @path in a message opens nothing for Copilot either" || bad "copilot @path: $(zautos)"
+fresh_budget za
+restart_za /nonexistent "$Y/nomodel"; B4=$(zautos | tr '|' '\n' | grep -c COPILOT)
+ry zb send zalice "another question" >/dev/null; sleep 9
+[ "$(zautos | tr '|' '\n' | grep -c COPILOT)" -gt "$B4" ] && [ "$(wc -l <"$Y/nomodel.log")" -eq 2 ] && ok "the small model is not offered: the account's own model answers" || bad "nomodel: $(wc -l <"$Y/nomodel.log") $(zautos)"
+restart_za /nonexistent "$Y/nologin"; ry zb send zalice "q5" >/dev/null; sleep 9
+expect_out "Copilot not logged in: the user is told how to" "copilot login" ry za inbox --peek
+fresh_budget za
+restart_za /nonexistent "$Y/tool"; B4=$(zautos); ry zb send zalice "q6" >/dev/null; sleep 9
+[ "$(zautos)" = "$B4" ] && ry za inbox --peek | grep -q "tried to use a tool" && ok "a run that used a tool sends nothing" || bad "tool run: $(zautos) $(ry za inbox --peek)"
+fresh_budget za
+restart_za "$Y/claude-broken" "$Y/copilot"; B4=$(zautos | tr '|' '\n' | grep -c COPILOT)
+ry zb send zalice "q7" >/dev/null; sleep 9
+[ "$(zautos | tr '|' '\n' | grep -c COPILOT)" -gt "$B4" ] && ok "Claude Code fails: Copilot stands in (the user agreed to it)" || bad "no stand-in: $(ry za inbox --peek)"
+ry za responder off >/dev/null; fresh_budget za
+ry za responder on >/dev/null; B4=$(zautos); ry za inbox >/dev/null; ry zb send zalice "q8" >/dev/null; sleep 9
+[ "$(zautos)" = "$B4" ] && ok "...but not after they turned it off and on with Claude Code there" || bad "used Copilot without consent: $(zautos)"
+ry za responder on --agent copilot >/dev/null; ry za inbox >/dev/null; ry zb send zalice "q9" >/dev/null; sleep 9
+[ "$(zautos)" != "$B4" ] && ok "responder on --agent copilot uses it in any case" || bad "--agent copilot: $(ry za inbox --peek)"
+ry za stop >/dev/null 2>&1; ry zb stop >/dev/null 2>&1
 
 echo
 echo "================ $PASS passed, $FAIL failed ================"

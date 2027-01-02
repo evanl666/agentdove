@@ -505,7 +505,7 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             };
             node.remote_write(&peer, &share, &path, src).await
         }
-        Ctl::Send { peer, text, reply_to } => node.send_text(&peer, &text, reply_to).await,
+        Ctl::Send { peer, text, reply_to, wants_share } => node.send_text(&peer, &text, reply_to, wants_share).await,
         Ctl::History { peer, limit } => {
             let (id, name) = node.resolve_peer(&peer)?;
             let msgs = node.db().conversation(&id.to_string(), limit.clamp(1, 500))?;
@@ -768,26 +768,59 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             uses,
             grant_secs,
             confirmed,
+            folder,
+            about,
         } => {
-            let gives = match &share {
-                Some(sh) => {
-                    let path = node.db().share(sh)?.map(|r| r.path).unwrap_or_default();
-                    format!(" and gets {} access to your '{sh}' ({path})", mode.unwrap_or(Mode::Read).as_str().to_uppercase())
+            // Checked before the user is asked: they answer once.
+            let folder = match folder {
+                Some(_) if share.is_some() => bail!("give either a folder or an existing share, not both"),
+                Some(f) => Some(node.check_folder(&f)?),
+                None => None,
+            };
+            let about = crate::node::about_text(&about.unwrap_or_default());
+            if folder.is_some() && about.is_empty() {
+                bail!("say in a few words what is in the folder (about), so your user and the peer know");
+            }
+            let access = mode.unwrap_or(Mode::Read).as_str().to_uppercase();
+            let gives = match (&share, &folder) {
+                (Some(sh), _) => {
+                    let row = node.db().share(sh)?.ok_or_else(|| anyhow!("no share named '{sh}' (list_shares shows yours; give `folder` to share a new one)"))?;
+                    format!(" and gets {access} access to your '{sh}' ({})", row.path)
                 }
-                None => String::new(),
+                (None, Some(f)) => format!(
+                    " and gets {access} access to this folder:\n\n{}\n{}\n\nYour agent says it contains: {}\n\n",
+                    f.path,
+                    crate::node::suggest::folder_facts(f),
+                    crate::node::consent::agent_text(&about, 200)
+                ),
+                (None, None) => String::new(),
             };
             let text = || {
                 format!(
-                    "Your AI agent asks to create an invite code. Whoever gets the code can pair their machine with this one{gives}. \
-                     It can be used {uses} time(s), within {}.",
+                    "Your AI agent asks to create an invite code. Whoever gets the code can pair their machine with this one{gives}{} \
+                     It can be used {uses} time(s), until {}.",
+                    if folder.is_some() { "" } else { "." },
                     crate::store::rfc3339(now() + ttl_secs).replace('T', " ")
                 )
             };
             node.consent(confirmed, text, &["Don't create", "Create code"], "no invite: your user did not confirm it (they can make one in `agentdove ui` or with `agentdove invite`)").await?;
             let n = node.clone();
-            to_the_end(async move { n.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await }).await
+            to_the_end(async move {
+                let share = match &folder {
+                    Some(f) => Some(n.do_share(&f.path, None, Mode::Read, &about, None)?),
+                    None => share,
+                };
+                n.create_invite(share, mode, ttl_secs, label, uses, grant_secs).await
+            })
+            .await
         }
         Ctl::Join { code, as_name, confirmed } => {
+            // Checked before the user is asked: they answer once. An agent
+            // may call the peer "Alice": fine, that is alice here.
+            let as_name = as_name.filter(|n| !n.trim().is_empty());
+            let as_name = if confirmed.is_some() { as_name.map(|n| crate::config::sanitize_name(&n)) } else { as_name };
+            let code = code.trim().to_string();
+            node.check_join(&code, as_name.as_deref())?;
             let text = || {
                 "Your AI agent asks to pair this machine with the machine that made an invite code it was given. \
                  That machine's user and agents could then message your agents and use what you share with them."
@@ -900,20 +933,52 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             Ok(json!(rows))
         }
         Ctl::Mirrors => Ok(node.mirror_view()),
-        Ctl::Responder { on } => {
-            if let Some(on) = on {
-                let mut cfg = crate::config::load_config(&node.paths)?;
-                cfg.responder = if on { None } else { Some(false) };
-                crate::config::save_config(&node.paths, &cfg)?;
+        Ctl::Responder { on, agent, confirmed } => {
+            use crate::node::responder::{Drafter, configure, consent_text};
+            let agent = match agent.as_deref() {
+                None => None,
+                Some(a) => Some(Drafter::parse(a).ok_or_else(|| anyhow!("automatic replies can use \"claude\" or \"copilot\""))?),
+            };
+            if let Some(on) = on.or(agent.map(|_| true)) {
+                // What it would become; checked before the user is asked.
+                let cfg = crate::config::load_config(&node.paths)?;
+                let mut after = cfg.clone();
+                configure(&mut after, on, agent)?;
+                // Not said: an MCP server from before 0.11, so an agent.
+                let confirmed = Some(confirmed == Some(true));
+                if on && confirmed == Some(false) && crate::node::responder::plan(&after) == crate::node::responder::Plan::Missing {
+                    bail!("automatic replies need Claude Code or GitHub Copilot CLI on this machine; nothing was changed");
+                }
+                // Starting them, or using the user's Copilot requests, takes
+                // the user's own yes: an agent may have been talked into it.
+                if let Some(text) = consent_text(&cfg, &after) {
+                    let waiting = format!(
+                        "not turned on: your user did not confirm it in agentdove's dialog (or there is none on this machine). If they want it, they run: {} responder on{}",
+                        crate::setup::cli(),
+                        agent.map(|a| format!(" --agent {}", a.id())).unwrap_or_default()
+                    );
+                    if let Err(e) = node.consent(confirmed, || text, &["No", "Turn on"], &waiting).await {
+                        // A plain no is an answer too: not offered again.
+                        if format!("{e}").contains("said no") {
+                            crate::config::update_config(&node.paths, |c| {
+                                c.responder_offered = true;
+                                Ok((true, ()))
+                            })?;
+                        }
+                        return Err(e);
+                    }
+                }
+                crate::config::update_config(&node.paths, |c| configure(c, on, agent).map(|_| (true, ())))?;
             }
             Ok(node.responder_view())
         }
         Ctl::MirrorSet { peer, share, on } => {
             match (peer, share) {
                 (None, None) => {
-                    let mut cfg = crate::config::load_config(&node.paths)?;
-                    cfg.mirror = if on { None } else { Some(false) };
-                    crate::config::save_config(&node.paths, &cfg)?;
+                    crate::config::update_config(&node.paths, |cfg| {
+                        cfg.mirror = if on { None } else { Some(false) };
+                        Ok((true, ()))
+                    })?;
                 }
                 (Some(peer), Some(share)) => {
                     let (id, name) = node.resolve_peer(&peer)?;

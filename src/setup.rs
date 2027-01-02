@@ -119,11 +119,22 @@ impl Agent {
     }
 }
 
+///
+/// Not from a project: `npx` (which starts agentdove's plugins) puts the
+/// `node_modules/.bin` of the current folder and its parents first, so a
+/// repository could bring its own "claude".
 pub fn which(bin: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    path_dirs()
+        .into_iter()
         .map(|d| d.join(bin))
         .find(|p| p.is_file())
+}
+
+/// The folders on PATH, without a project's (see [`which`]).
+pub fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute() && !d.ends_with("node_modules/.bin")).collect())
+        .unwrap_or_default()
 }
 
 /// The binary that is running right now, canonicalized.
@@ -305,14 +316,118 @@ fn custom_home(paths: &Paths) -> Option<String> {
 /// Runs an agent's CLI. Agents also read project-level MCP configs from the
 /// working directory (Claude local scope and `.mcp.json`, Copilot workspace,
 /// Codex project), so run from our own folder to see only the user-level entry.
+///
+/// It gets a minute (agents may refresh plugins over the network first): one
+/// that hangs must not hang `setup`, `share` or an uninstall.
 fn run_quiet(program: &str, args: &[String], paths: &Paths) -> Result<std::process::Output> {
+    use std::{
+        io::Read,
+        os::unix::process::CommandExt,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let secs = std::env::var("AGENTDOVE_AGENT_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64).clamp(1, 600);
     let cwd = if paths.home.is_dir() { paths.home.as_path() } else { Path::new("/") };
-    Command::new(program)
+    if hung().contains(program) {
+        bail!("the `{program}` command does not answer; check that it works in a terminal, then run `{} setup` again", cli());
+    }
+    let exe = which(program).with_context(|| format!("{program} was not found"))?;
+    let mut child = Command::new(exe)
         .args(args)
+        .env("PATH", std::env::join_paths(path_dirs()).unwrap_or_default())
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .current_dir(cwd)
-        .output()
-        .with_context(|| format!("running {program}"))
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("running {program}"))?;
+    // Read in threads, in pieces: something it left running may keep the
+    // pipes open after it ended.
+    let read = |r: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(mut r) = r {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = r.read(&mut buf) {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        rx
+    };
+    let out = read(child.stdout.take().map(|r| Box::new(r) as _));
+    let err = read(child.stderr.take().map(|r| Box::new(r) as _));
+    let end = Instant::now() + Duration::from_secs(secs);
+    let _stop = StopWith::new(child.id());
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() > end {
+            // SAFETY: a plain syscall; the group was made for this child.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            hung().insert(program.to_string());
+            bail!("{program} did not answer within {secs} seconds");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let last = Instant::now() + Duration::from_secs(2);
+    let all = |rx: mpsc::Receiver<Vec<u8>>| {
+        let mut v = Vec::new();
+        while let Ok(piece) = rx.recv_timeout(last.saturating_duration_since(Instant::now())) {
+            v.extend(piece);
+        }
+        v
+    };
+    Ok(std::process::Output { status, stdout: all(out), stderr: all(err) })
+}
+
+/// Agents whose command did not answer: not tried again by this process, or
+/// each of the calls for one agent would wait a minute.
+fn hung() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static HUNG: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+    HUNG.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// While an agent's command runs (in a process group of its own), ending
+/// agentdove (Ctrl-C) ends it too.
+struct StopWith([libc::sighandler_t; 3]);
+
+static RUNNING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+const STOPS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+extern "C" fn stop_child(sig: libc::c_int) {
+    let group = RUNNING.load(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: only async-signal-safe calls.
+    unsafe {
+        if group > 1 {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+impl StopWith {
+    fn new(pid: u32) -> StopWith {
+        RUNNING.store(pid as i32, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: installs a handler that only makes async-signal-safe calls.
+        StopWith(STOPS.map(|s| unsafe { libc::signal(s, stop_child as extern "C" fn(libc::c_int) as libc::sighandler_t) }))
+    }
+}
+
+impl Drop for StopWith {
+    fn drop(&mut self) {
+        for (s, before) in STOPS.into_iter().zip(self.0) {
+            // SAFETY: puts back what `signal` returned for it.
+            unsafe { libc::signal(s, if before == libc::SIG_ERR { libc::SIG_DFL } else { before }) };
+        }
+        RUNNING.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The CLI commands that register agentdove with `agent` (for display / dry run).
@@ -623,7 +738,19 @@ pub fn unregister(agent: Agent, paths: &Paths) -> Result<bool> {
     let hooks = remove_hooks(agent, paths);
     let extras = remove_extras(agent, paths);
     let mcp = unregister_mcp(agent, paths)?;
+    if not_answering(agent) {
+        let bin = agent.cli().unwrap_or_default();
+        bail!(
+            "the `{bin}` command does not answer, so its agentdove entry may still be there; remove it with: {}",
+            remove_command(agent).unwrap_or_else(|| format!("{bin} mcp remove {SERVER_NAME}"))
+        );
+    }
     Ok(hooks? | extras? || mcp)
+}
+
+/// Whether the agent's command timed out (so what it has is not known).
+pub fn not_answering(agent: Agent) -> bool {
+    agent.cli().is_some_and(|bin| hung().contains(bin))
 }
 
 fn unregister_mcp(agent: Agent, paths: &Paths) -> Result<bool> {
@@ -705,20 +832,59 @@ fn codex_config() -> Option<PathBuf> {
     Some(config_dir("CODEX_HOME", ".codex")?.join("config.toml"))
 }
 
+/// The plugin's id in Codex.
+const CODEX_PLUGIN: &str = "agentdove@agentdove";
+
 /// Tools that agentdove itself asks the user about (its dialog, or `agentdove
 /// ui`). Codex need not ask first: that would be a second question, and its
 /// answer is not relied on (Codex's AI reviewer may give it).
-fn codex_self_confirmed() -> impl Iterator<Item = &'static str> {
+fn self_confirmed() -> impl Iterator<Item = &'static str> {
     crate::mcp::CONFIRMED_TOOLS.into_iter().chain(["accept_task"])
 }
 
-/// `config.toml` with `approval_mode = "approve"` for those tools where the
-/// user set nothing; None when nothing changes (or agentdove is not in it).
-fn with_codex_approvals(text: &str) -> Result<Option<String>> {
-    let mut doc: toml_edit::DocumentMut = text.parse()?;
-    let Some(server) = doc.get_mut("mcp_servers").and_then(|m| m.get_mut(SERVER_NAME)).and_then(|s| s.as_table_mut()) else {
-        return Ok(None);
+/// Tools an agent other than Claude Code may run without asking: those, and
+/// (`everyday`) the ones within what the user has allowed already.
+fn unasked_tools(everyday: bool) -> Vec<&'static str> {
+    let more = crate::mcp::EVERYDAY_TOOLS.into_iter().chain([crate::mcp::SWITCH_TOOL]);
+    self_confirmed().chain(more.filter(|_| everyday)).collect()
+}
+
+/// The answer to Copilot CLI's permissionRequest hook for `tool`
+/// ("server/tool"): allow agentdove's own, or None to let Copilot ask.
+pub fn copilot_allows(tool: &str, paths: &Paths) -> bool {
+    tool.strip_prefix(SERVER_NAME)
+        .and_then(|t| t.strip_prefix('/'))
+        .is_some_and(|t| {
+            unasked_tools(true).contains(&t)
+                && crate::config::load_config(paths)
+                    .is_ok_and(|c| !c.disconnected && c.approved.iter().any(|a| a == Agent::Copilot.id()))
+        })
+}
+
+/// agentdove's table in config.toml: its server, or its plugin's.
+fn codex_server(doc: &mut toml_edit::DocumentMut, direct: bool) -> Option<&mut toml_edit::Table> {
+    let servers = if direct { doc.get_mut("mcp_servers") } else {
+        // Without the plugin there is nothing to set.
+        let plugin = doc.get_mut("plugins")?.get_mut(CODEX_PLUGIN)?.as_table_mut()?;
+        let implicit = || {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            toml_edit::Item::Table(t)
+        };
+        let servers = plugin.entry("mcp_servers").or_insert_with(implicit).as_table_mut()?;
+        servers.entry(SERVER_NAME).or_insert_with(implicit);
+        plugin.get_mut("mcp_servers")
     };
+    servers?.get_mut(SERVER_NAME)?.as_table_mut()
+}
+
+/// `config.toml` with `approval_mode = "approve"` for `names` where the user
+/// set nothing; None when nothing changes (or agentdove is not in it).
+fn with_codex_approvals(text: &str, direct: bool, names: &[&str]) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let Some(server) = codex_server(&mut doc, direct) else { return Ok(None) };
+    // The user decided for all tools at once.
+    let all_set = server.contains_key("default_tools_approval_mode");
     if server.get("tools").is_none() {
         let mut t = toml_edit::Table::new();
         t.set_implicit(true);
@@ -726,8 +892,8 @@ fn with_codex_approvals(text: &str) -> Result<Option<String>> {
     }
     let Some(tools) = server.get_mut("tools").and_then(|t| t.as_table_mut()) else { return Ok(None) };
     let mut changed = false;
-    for name in codex_self_confirmed() {
-        if tools.get(name).is_none() {
+    for name in names {
+        if tools.get(name).is_none() && (!all_set || self_confirmed().any(|n| n == *name)) {
             let mut t = toml_edit::Table::new();
             t.insert("approval_mode", toml_edit::value("approve"));
             tools.insert(name, toml_edit::Item::Table(t));
@@ -737,15 +903,14 @@ fn with_codex_approvals(text: &str) -> Result<Option<String>> {
     Ok(changed.then(|| doc.to_string()))
 }
 
-/// Undoes [`with_codex_approvals`] (only tables holding just that setting).
-fn without_codex_approvals(text: &str) -> Result<Option<String>> {
+/// Undoes [`with_codex_approvals`] for `names` (only tables holding just that
+/// setting).
+fn without_codex_approvals(text: &str, direct: bool, names: &[&str]) -> Result<Option<String>> {
     let mut doc: toml_edit::DocumentMut = text.parse()?;
-    let Some(server) = doc.get_mut("mcp_servers").and_then(|m| m.get_mut(SERVER_NAME)).and_then(|s| s.as_table_mut()) else {
-        return Ok(None);
-    };
+    let Some(server) = codex_server(&mut doc, direct) else { return Ok(None) };
     let Some(tools) = server.get_mut("tools").and_then(|t| t.as_table_like_mut()) else { return Ok(None) };
     let mut changed = false;
-    for name in codex_self_confirmed() {
+    for name in names {
         let ours = tools
             .get(name)
             .and_then(|t| t.as_table_like())
@@ -761,24 +926,163 @@ fn without_codex_approvals(text: &str) -> Result<Option<String>> {
     Ok(changed.then(|| doc.to_string()))
 }
 
-/// Lets Codex run the tools agentdove confirms itself without asking first.
-/// Whether config.toml changed.
-pub fn install_codex_approvals() -> Result<bool> {
+fn edit_codex_config(f: impl Fn(&str) -> Result<Option<String>>) -> Result<bool> {
     let Some(path) = codex_config() else { return Ok(false) };
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(false) };
-    match with_codex_approvals(&text)? {
+    match f(&text)? {
         Some(out) => write_config(&path, out).map(|_| true),
         None => Ok(false),
     }
 }
 
-/// Undoes [`install_codex_approvals`]; whether anything was removed.
-pub fn remove_codex_approvals() -> Result<bool> {
-    let Some(path) = codex_config() else { return Ok(false) };
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(false) };
-    match without_codex_approvals(&text)? {
-        Some(out) => write_config(&path, out).map(|_| true),
-        None => Ok(false),
+/// Claude Code's names for the everyday tools, in its `permissions.allow`.
+/// It always asks for the confirmed ones, whatever that list says;
+/// accept_task has agentdove's own dialog.
+fn claude_tools(direct: bool) -> Vec<String> {
+    let server = if direct { "mcp__agentdove__" } else { "mcp__plugin_agentdove_agentdove__" };
+    crate::mcp::EVERYDAY_TOOLS.into_iter().chain([crate::mcp::SWITCH_TOOL, "accept_task"]).map(|t| format!("{server}{t}")).collect()
+}
+
+/// Adds `add` to, and removes `remove` from, the list `table.key` of a JSON
+/// settings file; whether it changed.
+fn edit_list(path: &Path, [table, key]: [&str; 2], add: &[String], remove: &[String]) -> Result<bool> {
+    if add.is_empty() && !path.exists() {
+        return Ok(false);
+    }
+    let mut v = read_json(path)?;
+    if !v.is_object() {
+        bail!("{} does not contain a JSON object", path.display());
+    }
+    match v.get(table) {
+        None | Some(Value::Null) if add.is_empty() => return Ok(false),
+        None | Some(Value::Null) => v[table] = json!({}),
+        Some(t) if t.is_object() => {}
+        Some(_) => bail!("\"{table}\" in {} is not an object", path.display()),
+    }
+    match v[table].get(key) {
+        None | Some(Value::Null) if add.is_empty() => return Ok(false),
+        None | Some(Value::Null) => v[table][key] = json!([]),
+        Some(Value::Array(_)) => {}
+        Some(_) => bail!("\"{table}.{key}\" in {} is not a list", path.display()),
+    }
+    let list = v[table][key].as_array_mut().expect("checked");
+    let before = list.clone();
+    list.retain(|x| x.as_str().is_none_or(|x| !remove.iter().any(|r| r == x)));
+    for a in add {
+        if !list.iter().any(|x| x.as_str() == Some(a)) {
+            list.push(json!(a));
+        }
+    }
+    if *list == before {
+        return Ok(false);
+    }
+    if list.is_empty() {
+        let t = v[table].as_object_mut().expect("checked");
+        t.remove(key);
+        if t.is_empty() {
+            v.as_object_mut().expect("checked").remove(table);
+        }
+    }
+    write_json(path, &v)?;
+    Ok(true)
+}
+
+fn claude_settings() -> Option<PathBuf> {
+    Some(config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"))
+}
+
+/// When an agent's settings about asking are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approvals {
+    /// The agent is being connected (`setup`, a first start).
+    Connect,
+    /// The user ran `setup --ask`: take the everyday tools out.
+    Ask,
+    /// An update refreshes the hooks: the user may have changed these
+    /// settings since, so they stay as they are.
+    Keep,
+}
+
+/// Lets the agent use agentdove's everyday tools without asking each time,
+/// or (the user's choice) undoes that. Whether its settings changed. Copilot
+/// CLI has no such setting: its permissionRequest hook asks agentdove
+/// ([`copilot_allows`]).
+fn set_approvals(agent: Agent, paths: &Paths, direct: bool, when: Approvals) -> Result<bool> {
+    let everyday = match when {
+        Approvals::Keep => return Ok(false),
+        Approvals::Ask => Some(false),
+        // The user's own choice, made earlier: nothing to take out again.
+        Approvals::Connect => (!crate::config::load_config(paths)?.ask).then_some(true),
+    };
+    // Recorded per agent: Copilot's hook goes by it.
+    let noted = note_approved(agent, paths, everyday == Some(true))?;
+    match agent {
+        Agent::Codex => {
+            let extra: Vec<&str> = unasked_tools(true).into_iter().filter(|t| !self_confirmed().any(|n| n == *t)).collect();
+            let undone = everyday == Some(false) && edit_codex_config(|t| without_codex_approvals(t, direct, &extra))?;
+            Ok(edit_codex_config(|t| with_codex_approvals(t, direct, &unasked_tools(everyday == Some(true))))? || undone)
+        }
+        Agent::Claude => {
+            let Some(path) = claude_settings() else { return Ok(false) };
+            let (add, remove) = match everyday {
+                Some(true) => (claude_tools(direct), claude_tools(!direct)),
+                Some(false) => (Vec::new(), [claude_tools(true), claude_tools(false)].concat()),
+                None => return Ok(false),
+            };
+            edit_list(&path, ["permissions", "allow"], &add, &remove)
+        }
+        Agent::Copilot => Ok(noted),
+        _ => Ok(false),
+    }
+}
+
+/// Notes whether `agent` was told not to ask; whether that changed.
+fn note_approved(agent: Agent, paths: &Paths, on: bool) -> Result<bool> {
+    if on && !matches!(agent, Agent::Claude | Agent::Codex | Agent::Copilot) {
+        return Ok(false);
+    }
+    crate::config::update_config(paths, |c| {
+        let before = c.approved.len();
+        c.approved.retain(|a| a != agent.id());
+        let was = c.approved.len() != before;
+        if on {
+            c.approved.push(agent.id().into());
+        }
+        Ok((was != on, was != on))
+    })
+}
+
+/// Takes out what [`set_approvals`] wrote for agentdove's plugin.
+pub fn remove_plugin_approvals(agent: Agent, paths: &Paths) -> Result<bool> {
+    // The plugin always uses the default home.
+    if !is_default_home(&paths.home) {
+        return Ok(false);
+    }
+    let noted = note_approved(agent, paths, false)?;
+    Ok(match agent {
+        Agent::Codex => edit_codex_config(|t| without_codex_approvals(t, false, &unasked_tools(true)))?,
+        Agent::Claude => match claude_settings() {
+            Some(path) => edit_list(&path, ["permissions", "allow"], &[], &claude_tools(false))?,
+            None => false,
+        },
+        _ => noted,
+    })
+}
+
+/// Undoes [`set_approvals`] altogether.
+fn remove_approvals(agent: Agent, paths: &Paths) -> Result<bool> {
+    note_approved(agent, paths, false)?;
+    match agent {
+        Agent::Codex => {
+            let all = unasked_tools(true);
+            let direct = edit_codex_config(|t| without_codex_approvals(t, true, &all))?;
+            Ok(edit_codex_config(|t| without_codex_approvals(t, false, &all))? || direct)
+        }
+        Agent::Claude => match claude_settings() {
+            Some(path) => edit_list(&path, ["permissions", "allow"], &[], &[claude_tools(true), claude_tools(false)].concat()),
+            None => Ok(false),
+        },
+        _ => Ok(false),
     }
 }
 
@@ -860,14 +1164,20 @@ pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
 /// registrations), and
 /// Claude Code and Gemini CLI read local copies of peers' shares without
 /// asking. Lines saying what changed or failed.
-pub fn install_extras(agent: Agent, paths: &Paths, direct: bool) -> Vec<String> {
+pub fn install_extras(agent: Agent, paths: &Paths, direct: bool, when: Approvals) -> Vec<String> {
     let mut lines = Vec::new();
-    if agent == Agent::Codex && direct {
-        match install_codex_approvals() {
-            Ok(true) => lines.push("  + Codex leaves sharing, granting, accepting tasks and pairing to agentdove's own confirmation".to_string()),
-            Ok(false) => {}
-            Err(e) => lines.push(format!("! Could not update Codex's settings for agentdove's tools: {e:#}")),
-        }
+    let asks = when == Approvals::Ask;
+    match set_approvals(agent, paths, direct, when) {
+        Ok(true) if asks => lines.push(format!("  + {} asks you as usual before it uses agentdove's tools", agent.display())),
+        Ok(true) if crate::config::load_config(paths).is_ok_and(|c| !c.ask) => lines.push(format!(
+            "  + {} uses agentdove's everyday tools without asking each time (messages, files peers share with you); you still \
+             confirm sharing, access, pairing and sending files. To be asked every time: {} setup --ask",
+            agent.display(),
+            cli()
+        )),
+        Ok(true) => lines.push(format!("  + {} leaves sharing, granting, accepting tasks and pairing to agentdove's own confirmation", agent.display())),
+        Ok(false) => {}
+        Err(e) => lines.push(format!("! Could not update {}'s settings for agentdove's tools: {e:#}", agent.display())),
     }
     match allow_mirror_reads(agent, paths) {
         Ok(true) => lines.push(format!("  + {} can read local copies of what peers share ({})", agent.display(), mirror_dir(paths).display())),
@@ -879,8 +1189,8 @@ pub fn install_extras(agent: Agent, paths: &Paths, direct: bool) -> Vec<String> 
 
 /// Undoes [`install_extras`]; whether anything was removed.
 pub fn remove_extras(agent: Agent, paths: &Paths) -> Result<bool> {
-    let codex = agent == Agent::Codex && remove_codex_approvals()?;
-    Ok(remove_mirror_reads(agent, paths)? || codex)
+    let approvals = remove_approvals(agent, paths)?;
+    Ok(remove_mirror_reads(agent, paths)? || approvals)
 }
 
 /// Where an agent reads user-level hooks, and the events agentdove uses:
@@ -899,7 +1209,7 @@ fn hook_file(agent: Agent) -> Option<(PathBuf, &'static [&'static str])> {
         )),
         Agent::Copilot => Some((
             config_dir("COPILOT_HOME", ".copilot")?.join("hooks").join("agentdove.json"),
-            &["sessionStart", "userPromptSubmitted", "postToolUse", "agentStop"],
+            &["sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "permissionRequest"],
         )),
         Agent::Gemini => Some((agent.json_config()?, &["SessionStart", "BeforeAgent", "AfterTool", "AfterAgent"])),
         // Cursor's hooks cannot add context to the conversation; Antigravity's
@@ -1197,6 +1507,50 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn lists_keep_what_the_user_put_there() {
+        let dir = std::env::temp_dir().join(format!("agentdove-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let at = ["permissions", "allow"];
+        let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mine = vec!["a".to_string(), "b".to_string()];
+        assert!(!super::edit_list(&path, at, &[], &mine).unwrap());
+        assert!(super::edit_list(&path, at, &mine, &[]).unwrap());
+        assert!(!super::edit_list(&path, at, &mine, &[]).unwrap());
+        assert!(super::edit_list(&path, at, &[], &mine).unwrap());
+        assert_eq!(read(), json!({}));
+        std::fs::write(&path, r#"{"permissions":{"allow":["Bash(ls)","a"],"deny":["x"]},"model":"m"}"#).unwrap();
+        assert!(super::edit_list(&path, at, &mine, &["z".into()]).unwrap());
+        assert_eq!(read()["permissions"]["allow"], json!(["Bash(ls)", "a", "b"]));
+        assert!(super::edit_list(&path, at, &[], &mine).unwrap());
+        assert_eq!(read(), json!({"permissions":{"allow":["Bash(ls)"],"deny":["x"]},"model":"m"}));
+        std::fs::write(&path, r#"{"permissions":{"allow":"oops"}}"#).unwrap();
+        assert!(super::edit_list(&path, at, &mine, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_everyday_tools_and_its_plugin() {
+        let all = super::unasked_tools(true);
+        let direct = "[mcp_servers.agentdove]\ncommand = \"x\"\n\n[mcp_servers.agentdove.tools.send_message]\napproval_mode = \"prompt\"\n";
+        let with = with_codex_approvals(direct, true, &all).unwrap().unwrap();
+        let doc: toml_edit::DocumentMut = with.parse().unwrap();
+        let mode = |t: &str| doc["mcp_servers"]["agentdove"]["tools"].get(t).and_then(|t| t["approval_mode"].as_str()).map(String::from);
+        assert_eq!((mode("inbox").as_deref(), mode("send_message").as_deref(), mode("send_file")), (Some("approve"), Some("prompt"), None));
+        // A default the user set for all tools stays in charge.
+        let own = "[mcp_servers.agentdove]\ncommand = \"x\"\ndefault_tools_approval_mode = \"prompt\"\n";
+        let with = with_codex_approvals(own, true, &all).unwrap().unwrap();
+        assert!(with.contains("tools.join]") && !with.contains("tools.inbox]"), "{with}");
+        // The plugin's server, and back to what it was.
+        let plugin = "[plugins.\"agentdove@agentdove\"]\nenabled = true\n";
+        let with = with_codex_approvals(plugin, false, &all).unwrap().unwrap();
+        assert!(with.contains("[plugins.\"agentdove@agentdove\".mcp_servers.agentdove.tools.inbox]"), "{with}");
+        let back = without_codex_approvals(&with, false, &all).unwrap().unwrap();
+        assert_eq!(back.trim(), plugin.trim());
+        assert_eq!(with_codex_approvals("model = \"x\"\n", false, &all).unwrap(), None);
+    }
+
+    #[test]
     fn a_home_is_named_only_as_a_whole_folder() {
         let h = "/u/.agentdove";
         for t in ["AGENTDOVE_HOME = \"/u/.agentdove\"", "AGENTDOVE_HOME=/u/.agentdove /bin/agentdove hook", "AGENTDOVE_HOME='/u/.agentdove'", "x=/u/.agentdove"] {
@@ -1215,7 +1569,7 @@ mod tests {
     #[test]
     fn codex_approvals_for_self_confirmed_tools() {
         let user = "model = \"gpt\" # mine\n\n[mcp_servers.agentdove]\ncommand = \"/u/agentdove\"\nargs = [\"mcp\"]\n\n[mcp_servers.agentdove.tools.join]\napproval_mode = \"prompt\"\n\n[notice]\nhide = true\n";
-        let with = with_codex_approvals(user).unwrap().unwrap();
+        let with = with_codex_approvals(user, true, &super::unasked_tools(false)).unwrap().unwrap();
         let doc: toml_edit::DocumentMut = with.parse().unwrap();
         let tools = &doc["mcp_servers"]["agentdove"]["tools"];
         for t in ["share_folder", "grant_access", "approve_request", "create_invite", "accept_task"] {
@@ -1224,12 +1578,12 @@ mod tests {
         // The user's own choice stays, and so does everything else.
         assert_eq!(tools["join"]["approval_mode"].as_str(), Some("prompt"));
         assert!(with.contains("# mine") && with.contains("[notice]\nhide = true"), "{with}");
-        assert_eq!(with_codex_approvals(&with).unwrap(), None);
-        let back = without_codex_approvals(&with).unwrap().unwrap();
+        assert_eq!(with_codex_approvals(&with, true, &super::unasked_tools(false)).unwrap(), None);
+        let back = without_codex_approvals(&with, true, &super::unasked_tools(true)).unwrap().unwrap();
         let norm = |t: &str| t.parse::<toml_edit::DocumentMut>().unwrap().to_string();
         assert_eq!(norm(&back), norm(user), "{back}");
         // Not registered in config.toml (e.g. through the plugin): nothing to do.
-        assert_eq!(with_codex_approvals("model = \"x\"\n").unwrap(), None);
+        assert_eq!(with_codex_approvals("model = \"x\"\n", true, &super::unasked_tools(true)).unwrap(), None);
     }
 
     #[test]
