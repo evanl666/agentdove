@@ -234,8 +234,8 @@ machine. When the agent is about to stop while something new arrived, it is told
 read it and carry on (a fixed note, never the peer's text; each item does this once,
 at most 8 times an hour). `agentdove setup` adds small hooks for this to Claude Code,
 Codex, Copilot CLI, Gemini CLI, Qwen Code and Crush (the agentdove plugins ship them too)
-and a small plugin file to OpenCode and Kilo Code. Agents without hooks learn what they
-can use when they start, and look for messages when you or their work bring them to it.
+and a small plugin file to OpenCode and Kilo Code. Agents without hooks are told of
+unread messages when a session starts and when they use one of agentdove's tools.
 Messages go to your main agent, not to subagents it starts.
 Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
 `agentdove setup --no-hooks` turns this off (`--hooks` turns it back on).

@@ -1240,8 +1240,14 @@ impl AgentDoveMcp {
     ) -> Result<CallToolResult, String> {
         // Many MCP clients give up on a tool call after 60 seconds, and the
         // agent cannot know: longer only where it is known to work.
-        let patient = client_is(&ctx, &["claude-code", "codex", "copilot", "opencode", "kilo", "goose", "qwen", "gemini", "crush"]);
-        let secs = a.timeout_seconds.unwrap_or(50).clamp(1, if patient { 300 } else { 50 });
+        let most = if client_is(&ctx, &["copilot"]) {
+            170 // It gives up after three minutes.
+        } else if client_is(&ctx, &["claude-code", "codex", "opencode", "kilo", "goose", "qwen", "gemini", "crush"]) {
+            300
+        } else {
+            50
+        };
+        let secs = a.timeout_seconds.unwrap_or(50).clamp(1, most);
         let v = self.call_ct(Ctl::Wait { from: a.from, timeout_secs: secs, mark_read: true, room: a.room, task: a.task }, &ctx).await?;
         let empty = format!("Nothing new within {secs} seconds. Call wait_for_message again to keep waiting, or continue with other work.");
         Ok(CallToolResult::success(vec![ContentBlock::text(render_messages(&v, &empty))]))
