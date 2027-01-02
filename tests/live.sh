@@ -1636,7 +1636,7 @@ section "autonomy: hooks keep a working agent up to date"
 mx xa send xbob "status of the launch? HOOKBODY1" >/dev/null
 for _ in $(seq 1 20); do mx xb --json inbox --peek 2>/dev/null | grep -q HOOKBODY1 && break; sleep 0.5; done
 OUT=$(echo '{"hook_event_name":"Stop","session_id":"s1","stop_hook_active":false}' | hookx xb)
-grep -q '"decision":"block"' <<<"$OUT" && grep -q "inbox tool" <<<"$OUT" && ! grep -q HOOKBODY1 <<<"$OUT" && ok "Stop keeps the agent going with a fixed note (no peer text)" || bad "Stop: $OUT"
+grep -q '"decision":"block"' <<<"$OUT" && grep -q "inbox.* tool" <<<"$OUT" && ! grep -q HOOKBODY1 <<<"$OUT" && ok "Stop keeps the agent going with a fixed note (no peer text)" || bad "Stop: $OUT"
 OUT=$(echo '{"hook_event_name":"Stop","session_id":"s1","stop_hook_active":true}' | hookx xb)
 [ -z "$OUT" ] && ok "the same items keep a session going only once" || bad "Stop repeated: $OUT"
 OUT=$(echo '{"hook_event_name":"AfterAgent","session_id":"g1","prompt":"x","prompt_response":"y","stop_hook_active":false}' | hookx xb)
@@ -1844,6 +1844,9 @@ OUT=$(for e in '{"hook_event_name":"PostToolUse","session_id":"s","agent_id":"a1
 [ -z "$OUT" ] && [ "$(left)" = 1 ] && ok "a subagent's hook does not use up a message" || bad "subagent: $(left) left, $OUT"
 OUT=$(echo '{"hook_event_name":"PostToolUse","session_id":"s","tool_name":"Agent"}' | ox ob hook)
 grep -q SUBAGENT1 <<<"$OUT" && ok "...the main agent gets it after its next tool call" || bad "main agent: $OUT"
+tell QWENMSG1
+OUT=$(echo '{"hook_event_name":"UserPromptSubmit","session_id":"q","prompt":"hi"}' | QWEN_PROJECT_DIR=/x GEMINI_PROJECT_DIR=/x ox ob hook)
+grep -q QWENMSG1 <<<"$OUT" && grep -q 'mcp__agentdove__send_message`' <<<"$OUT" && ! grep -q '`send_message' <<<"$OUT" && ok "Qwen Code, which has a send_message of its own, is told agentdove's full tool name" || bad "qwen names: $OUT"
 tell CRUSHMSG1
 OUT=$(for e in SessionStart TurnStart TurnEnd; do echo "{\"event\":\"$e\",\"hook_event_name\":\"$e\",\"session_id\":\"s\",\"source\":\"startup\"}" | ox ob hook; done)
 [ -z "$OUT" ] && [ "$(left)" = 1 ] && ok "Crush: hooks whose output its model never sees leave messages unread" || bad "crush: $(left) left, $OUT"
@@ -1868,6 +1871,8 @@ ox ob inbox >/dev/null; tell BLANKS1
 OUT=$(call_as ob mcp_check 1 inbox '{"from":"","room":"","task":""}')
 grep -q BLANKS1 <<<"$OUT" && ok "empty filters mean none" || bad "blank filters: $OUT"
 tell NOHOOKS1
+OUT=$(call_as ob qwen-code-mcp-client 1 --instructions)$(MCP_STATELESS=1 call_as ob goose-cli 1.64.0 --instructions)
+grep -q '`mcp__agentdove__send_message`' <<<"$OUT" && grep -q '`agentdove__send_message`' <<<"$OUT" && ! grep -q '`send_message`' <<<"$OUT" && ok "the instructions name the tools as each program does" || bad "instructions names: $OUT"
 OUT=$(call_as ob some-client 1 --instructions)
 grep -q "1 unread item(s) from peers" <<<"$OUT" && ! grep -q NOHOOKS1 <<<"$OUT" && ok "an agent without hooks is told of unread messages when it starts" || bad "instructions: $OUT"
 OUT=$(call_as ob some-client 1 peers)

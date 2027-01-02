@@ -33,10 +33,10 @@ function hook(event) {
 }
 
 // What both versions of OpenCode need; `parentOf` tells a subagent's session.
-function agentdove(directory, parentOf) {
+function agentdove(directory, parentOf, tools) {
   const sessions = new Map()
   const started = new Set()
-  const ask = (name, id, more) => hook({ hook_event_name: name, session_id: id, cwd: directory, client: "opencode", ...more })
+  const ask = (name, id, more) => hook({ hook_event_name: name, session_id: id, cwd: directory, client: "opencode", tools, ...more })
   const context = (r) => r.hookSpecificOutput?.additionalContext
   const main = async (id) => {
     if (!sessions.has(id)) sessions.set(id, !(await parentOf(id).catch(() => undefined)))
@@ -105,7 +105,7 @@ async function setup(ctx) {
 // OpenCode 1 and Kilo Code
 async function server({ client, directory }) {
   const get = async (r) => (await r).data ?? (await r)
-  const dove = agentdove(directory, async (id) => (await get(client.session.get({ path: { id } }))).parentID)
+  const dove = agentdove(directory, async (id) => (await get(client.session.get({ path: { id } }))).parentID, "agentdove_")
   // The agent and model the user talks to: a follow-up must not run as another.
   const chosen = new Map()
   const interrupted = async (id) => {
