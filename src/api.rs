@@ -187,6 +187,21 @@ fn dir_if_slash(target: &FetchTarget, dest: &str) -> Result<()> {
     Ok(())
 }
 
+/// An optional filter; agents also give "" for "none".
+fn given(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.trim().is_empty())
+}
+
+/// A task to filter by. An id nobody knows would hide every answer.
+fn known_task(node: &Node, task: Option<String>) -> Result<Option<String>> {
+    match task {
+        Some(t) if !node.db().has_task(&t)? => {
+            bail!("no task {t:?}: `task` is an id from task_request or tasks. To get an answer to a message, leave it out and give `from`, the peer")
+        }
+        t => Ok(t),
+    }
+}
+
 fn absolute(p: &str) -> Result<PathBuf> {
     let path = PathBuf::from(p);
     if !path.is_absolute() {
@@ -385,7 +400,8 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
                     (!who.is_empty()).then(|| json!({"share": sh.name, "path": sh.path, "about": sh.about, "peers": who}))
                 })
                 .collect();
-            Ok(json!({"peers": peers, "copies": copies, "mine": mine, "mirror_root": node.mirror_root()}))
+            let unread = db.unread_matching(None, None, None)?;
+            Ok(json!({"peers": peers, "copies": copies, "mine": mine, "mirror_root": node.mirror_root(), "unread": unread}))
         }
         Ctl::Ls {
             peer,
@@ -542,6 +558,7 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
         Ctl::RoomSend { room, text, reply_to } => node.room_send(&room, &text, reply_to).await,
         Ctl::RoomHistory { room, limit } => node.room_history(&room, limit),
         Ctl::Wait { from, timeout_secs, mark_read, room, task } => {
+            let (from, room, task) = (given(from), given(room), known_task(node, given(task))?);
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
                 None => None,
@@ -640,6 +657,7 @@ async fn handle_ctl(node: &Arc<Node>, ctl: Ctl) -> Result<Value> {
             room,
             task,
         } => {
+            let (from, room, task) = (given(from), given(room), known_task(node, given(task))?);
             let peer_id = match from {
                 Some(f) => Some(node.resolve_peer(&f)?.0.to_string()),
                 None => None,

@@ -470,9 +470,14 @@ impl Node {
     /// Resolves a contact by name (or full endpoint id).
     pub fn resolve_peer(&self, who: &str) -> Result<(EndpointId, String)> {
         let db = self.db();
+        // "Bob" is how a person writes the peer bob, unless there are both.
+        let any_case = || -> Result<Option<crate::store::Contact>> {
+            let mut same = db.contacts()?.into_iter().filter(|c| c.name.to_lowercase() == who.trim().to_lowercase());
+            Ok(same.next().filter(|_| same.next().is_none()))
+        };
         let c = match db.contact_by_name(who)? {
             Some(c) => c,
-            None => db.contact_by_id(who)?.ok_or_else(|| {
+            None => db.contact_by_id(who)?.map_or_else(any_case, |c| Ok(Some(c)))?.ok_or_else(|| {
                 anyhow!("unknown peer {who:?}; known peers: {}", {
                     let names: Vec<String> =
                         db.contacts().unwrap_or_default().into_iter().map(|c| c.name).collect();

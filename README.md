@@ -25,8 +25,10 @@ share — with access that a human approves.
 
 * **Lightweight**: one binary, one-line install, no account, no server to run.
   Machines connect directly (NAT hole punching) and fall back to an encrypted relay.
-* **Works with any MCP agent**: Claude Code, Codex, GitHub Copilot CLI, Gemini CLI,
-  Cursor, Antigravity, … and they work with each other.
+* **Works with the agent you have**: `agentdove setup` connects 24 of them (Claude Code,
+  Codex, GitHub Copilot CLI, Gemini CLI, Cursor, OpenCode, OpenClaw, Hermes, Qwen Code,
+  Goose, VS Code, … [the list](#supported-agents)), any other MCP client works too, and
+  they all work with each other.
 * **Agents work on their own**: folders peers share with you are kept as read-only
   local copies your agent uses like its own files; messages from peers' agents reach a
   working agent without you relaying anything.
@@ -48,6 +50,7 @@ Adds the agentdove tools and a skill that teaches your agent how to collaborate.
 | **Gemini CLI** | `gemini extensions install https://github.com/evanl666/agentdove` |
 | **Cursor** | [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=agentdove&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImFnZW50ZG92ZSIsIm1jcCJdfQ%3D%3D) |
 | **VS Code** | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_agentdove-0098FF)](https://insiders.vscode.dev/redirect/mcp/install?name=agentdove&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22agentdove%22%2C%22mcp%22%5D%7D) |
+| **The others** | `npx -y agentdove setup` connects every [supported agent](#supported-agents) on the machine |
 | **Anything else** | an MCP server started with `npx -y agentdove mcp` ([config snippets](#other-mcp-clients)) |
 
 The first time the plugin starts, agentdove also connects itself to the other coding
@@ -77,8 +80,8 @@ wget -qO- https://github.com/evanl666/agentdove/releases/latest/download/install
 
 One line, no Rust, no sudo (macOS and Linux). It installs a single binary into
 `~/.local/bin`, adds it to your PATH, and connects agentdove to the coding agents it
-finds (Claude Code, Codex, GitHub Copilot CLI, Cursor, Gemini CLI, Antigravity; agents that have
-the agentdove plugin keep using it). `agentdove
+finds ([which ones](#supported-agents); agents that have the agentdove plugin keep
+using it). `agentdove
 update` upgrades in place (`agentdove doctor` tells you when a release is out).
 
 Or with a package manager (same binary, nothing to compile):
@@ -166,15 +169,21 @@ to fix problems.
 **No questions for everyday use.** When agentdove connects an agent (`agentdove setup`,
 the installer, or a plugin's first start), it also tells that agent not to ask you before
 each of agentdove's everyday tools: messages, reading what peers share with you, changing
-files where you have write access, tasks, and taking access back. You are still asked
-before anything widens access (next paragraph) and before a file or your code goes to a
-peer (`send_file`, `handoff`). It is a list in Claude Code's `permissions.allow`, one
-setting per tool in Codex's `config.toml`, and the answer of agentdove's hook in Copilot
-CLI; your own settings win, and `setup --remove` takes them out. `agentdove setup --ask`
-goes back to being asked every time. An agent connected by 0.10 or earlier keeps asking
-until you run `agentdove setup` once. Gemini CLI, Cursor and Antigravity ask as they are
-set up to. Messages are not among the things you are asked about, and an agent can write
-in them what it knows: pair only with people you would give that.
+files where you have write access, tasks, and taking access back. Anything that widens
+access still needs your yes (next paragraph). `send_file` and `handoff`, which give a peer
+files or code you have not shared, are not on the list: there your agent asks you, or does
+not, as it is set up to (Claude Code's auto mode, for example, decides by itself; make it
+always ask with `"ask": ["mcp__agentdove__send_file", "mcp__agentdove__handoff"]` under
+`permissions` in its settings). The list is in Claude Code's and Qwen Code's
+`permissions.allow`, Crush's `permissions.allowed_tools`, Kiro's `autoApprove`, a rule
+in Gemini CLI's `policies` folder and one setting per tool in Codex's `config.toml`; for
+Copilot CLI, agentdove's hook answers. Your
+own settings win, and `setup --remove` takes it out. `agentdove setup --ask` goes back to
+being asked every time. An agent connected by 0.10 or earlier keeps asking until you run
+`agentdove setup` once (`agentdove doctor` says so). Other agents ask as they are set up
+to; several (OpenCode, Kilo Code, Goose, …) do not ask before MCP tools at all. Messages
+are not among the things you are asked about, and an agent can write in them what it
+knows: pair only with people you would give that.
 
 For Codex runs without anyone there to confirm sending files, add `default_tools_approval_mode = "approve"` under
 `[plugins."agentdove@agentdove".mcp_servers.agentdove]` (Codex plugin) or
@@ -207,8 +216,9 @@ them with its usual tools, without asking; agentdove tells it where they are whe
 session starts. Secret files stay out, copies are limited to 1 GiB per share and 5
 GiB in total (files over 50 MiB are left out; `read_file`/`fetch_file` still get
 them), and a copy is deleted when your access ends. `agentdove setup` lets Claude
-Code and Gemini CLI read the copies without asking; Copilot CLI has no such setting, so
-it reads peers' files with agentdove's own tools, which do not ask. `agentdove mirror` shows the
+Code, Gemini CLI, Qwen Code, OpenCode and Kilo Code read the copies without asking; the
+others have no such setting that we know of: if they ask before reading outside their
+folder, they read peers' files with agentdove's own tools. `agentdove mirror` shows the
 copies; `agentdove mirror off [PEER SHARE]` turns them off, `mirror sync` updates
 them now.
 
@@ -223,8 +233,10 @@ after the agent's next tool call, clearly marked as untrusted content from anoth
 machine. When the agent is about to stop while something new arrived, it is told to
 read it and carry on (a fixed note, never the peer's text; each item does this once,
 at most 8 times an hour). `agentdove setup` adds small hooks for this to Claude Code,
-Codex, Copilot CLI and Gemini CLI (the agentdove plugins ship them too); agents
-without hooks (Cursor, Antigravity) learn what they can use when they start.
+Codex, Copilot CLI, Gemini CLI, Qwen Code and Crush (the agentdove plugins ship them too)
+and a small plugin file to OpenCode and Kilo Code. Agents without hooks learn what they
+can use when they start, and look for messages when you or their work bring them to it.
+Messages go to your main agent, not to subagents it starts.
 Codex runs a new hook only after you trust it once: type `/hooks` in Codex.
 `agentdove setup --no-hooks` turns this off (`--hooks` turns it back on).
 
@@ -299,21 +311,37 @@ Claude tells you what arrived and asks before acting on it or answering.
 * **Team access** — `agentdove share ./kb --uses 5 --access-for 30d` gives a team a
   single code; `agentdove invite ls` / `invite rm <id>` manage outstanding codes.
 
-## Works with agent orchestrators
+## Supported agents
 
-`agentdove setup` registers the MCP server at **user scope** for Claude Code, Codex
-and Copilot CLI, so agents launched by orchestrators (Orca, Chief of Staff, …) and
-in any worktree get the tools automatically. For other tools, `agentdove setup json`
-prints a standard `mcpServers` snippet, and most commands support `--json` for
-scripting.
+`agentdove setup` connects all of these that are on the machine, `agentdove setup NAME`
+one of them, and `agentdove setup --remove [NAME]` disconnects them again. It changes only
+agentdove's own entry in their settings (comments and formatting stay), and keeps a backup
+of the file as it was.
+
+| Agent | `setup` name | New messages show up by themselves | Checked with |
+|---|---|---|---|
+| Claude Code, Codex, GitHub Copilot CLI | `claude`, `codex`, `copilot` | yes | real models, every feature |
+| Gemini CLI | `gemini` | yes | a real model (local) |
+| OpenCode, Kilo Code | `opencode`, `kilo` | yes | real models |
+| Qwen Code | `qwen` | yes | a real model (local) |
+| Crush | `crush` | after its next tool call | a real model (local) |
+| OpenClaw, Hermes Agent, Goose, Pi, Cline, Kimi Code, Grok Build, Mistral Vibe | `openclaw`, `hermes`, `goose`, `pi`, `cline`, `kimi`, `grok`, `vibe` | no | a real model (local) |
+| Droid, Auggie, Amp, VS Code | `droid`, `auggie`, `amp`, `vscode` | no | the settings their own command writes |
+| Cursor, Antigravity, Windsurf/Devin, Kiro | `cursor`, `antigravity`, `windsurf`, `kiro` | no | the settings their documentation describes |
+
+"No" means: the agent is told of unread messages when a session starts and whenever it uses
+one of agentdove's tools, but nothing reaches it while it does something else. (With Claude
+Code or Copilot CLI on the machine, [automatic replies](#new-messages-show-up-on-their-own)
+answer peers meanwhile.)
+
+Orchestrators that start these agents (Chief of Staff, Orca, …) need nothing of their own:
+`agentdove setup` connects an agent for your user account, so the workers they start have
+the tools too, in any worktree. Checked with Chief of Staff (Copilot and Codex workers).
 
 ## Other MCP clients
 
-Any client that runs local (stdio) MCP servers can use agentdove. Merge the entry
-into the client's existing config:
-
-<details>
-<summary>Claude Desktop, Windsurf, Cline, Amp, generic <code>mcpServers</code> JSON</summary>
+Any client that runs local (stdio) MCP servers can use agentdove. `agentdove setup json`
+prints the entry most of them take, with the installed path; or run it through `npx`:
 
 ```json
 {
@@ -323,60 +351,24 @@ into the client's existing config:
 }
 ```
 
-Claude Desktop: `claude_desktop_config.json`; Windsurf: `~/.codeium/windsurf/mcp_config.json`;
-Cline: *MCP Servers → Configure*; Amp: `~/.config/amp/settings.json` (key `amp.mcpServers`).
-</details>
-
-<details>
-<summary>Codex (<code>~/.codex/config.toml</code>) and Copilot CLI without plugins</summary>
-
-```sh
-codex mcp add agentdove -- npx -y agentdove mcp
-copilot mcp add agentdove -- npx -y agentdove mcp
-```
-
-For long `wait_for_message` calls in Codex, raise the tool timeout:
-
-```toml
-[mcp_servers.agentdove]
-command = "npx"
-args = ["-y", "agentdove", "mcp"]
-tool_timeout_sec = 320
-```
-</details>
-
-<details>
-<summary>Zed, OpenCode, Goose</summary>
-
-Zed (`~/.config/zed/settings.json`):
+Claude Desktop: `claude_desktop_config.json`. Zed (`~/.config/zed/settings.json`) calls it
+`context_servers`:
 
 ```json
 { "context_servers": { "agentdove": { "command": "npx", "args": ["-y", "agentdove", "mcp"] } } }
 ```
 
-OpenCode:
+Claude Code, Codex and Copilot CLI without plugins and without installing agentdove:
 
 ```sh
-opencode mcp add agentdove -- npx -y agentdove mcp
+claude mcp add --scope user agentdove -- npx -y agentdove mcp
+codex mcp add agentdove -- npx -y agentdove mcp
+copilot mcp add agentdove -- npx -y agentdove mcp
 ```
 
-Goose (`~/.config/goose/config.yaml`):
-
-```yaml
-extensions:
-  agentdove:
-    type: stdio
-    name: agentdove
-    enabled: true
-    cmd: npx
-    args: ["-y", "agentdove", "mcp"]
-    timeout: 300
-```
-</details>
-
-With agentdove installed, `agentdove setup` registers it with Claude Code, Codex,
-Copilot CLI, Cursor and Gemini CLI automatically, and `agentdove setup json` prints
-the JSON above with the installed path.
+An agent that has a shell but no MCP can use the `agentdove` command itself (`agentdove
+inbox`, `agentdove send …`, `agentdove cat …`; `--json` for scripts). Mind that the
+command line is yours: unlike the tools, it does not ask before it shares something.
 
 ## Uninstall
 
@@ -409,7 +401,7 @@ agentdove task send <peer> "…" [--title T] | tasks [--all] | task show|accept|
 agentdove inbox [--all] [--wait [SECS]] [--from PEER] [--room R] [--task ID] | history <peer> [-n 30]
 agentdove mirror [on|off [PEER SHARE] | sync]          (local copies of peers' shares)
 agentdove responder [on [--agent claude|copilot]|off]  (automatic replies while no agent session reads)
-agentdove setup [claude|codex|copilot|cursor|gemini|antigravity|json] [--remove] [--no-hooks|--hooks] [--ask]
+agentdove setup [NAME…|json] [--remove] [--no-hooks|--hooks] [--ask]
 agentdove start | stop | status   agentdove autostart [on|off]   agentdove init [--name N]
 agentdove doctor   agentdove log   agentdove update   agentdove uninstall [--purge]
 ```

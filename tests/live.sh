@@ -1810,6 +1810,8 @@ copset() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/xb" HOME="$X/sethome" COPILOT_HO
 copset cursor >/dev/null
 [ -z "$(perm_hook agentdove/send_message)" ] && ok "...nor after connecting another agent" || bad "setup cursor opted Copilot in"
 OUT=$(copset copilot); grep -q "without asking each time" <<<"$OUT" && ok "setup says that Copilot will not ask each time" || bad "setup copilot: $OUT"
+OUT=$(printf '{"hookName":"permissionRequest","sessionId":"s","toolName":"agentdove/send_message","toolInput":{},"agentId":"s","parentAgentId":"p"}' | hookx xb)
+[ "$OUT" = '{"behavior":"allow"}' ] && ok "...also for a subagent" || bad "subagent permission: $OUT"
 [ "$(perm_hook agentdove/send_message)" = '{"behavior":"allow"}' ] && [ "$(perm_hook agentdove/join)" = '{"behavior":"allow"}' ] && ok "...everyday tools (and those agentdove asks about itself) are allowed after setup" || bad "not allowed: $(perm_hook agentdove/send_message)"
 [ -z "$(printf '{"sessionId":"s","toolName":"bash","toolResult":{}}' | hookx xb --permission)" ] && ok "hook --permission answers nothing else" || bad "--permission"
 [ -z "$(perm_hook agentdove/send_file)$(perm_hook agentdove/handoff)$(perm_hook bash)$(perm_hook other/send_message)$(perm_hook agentdove2/status)" ] && ok "...not sending files, and nothing of anyone else" || bad "allowed too much"
@@ -1818,6 +1820,97 @@ copset --ask copilot >/dev/null
 copset --no-ask copilot >/dev/null; [ -n "$(perm_hook agentdove/send_message)" ] || bad "--no-ask ignored"
 copset --remove copilot >/dev/null; [ -z "$(perm_hook agentdove/send_message)" ] && ok "setup --remove copilot: its permission hook allows nothing any more" || bad "still allowed after --remove"
 expect_out "uninstall --purge deletes a home with local copies and hook state" "✓ Deleted" mx xb uninstall --purge
+
+section "other agents: settings files, hooks, plugin"
+CHECKS=0
+while IFS= read -r l; do
+    case $l in "PASS  "*) ok "${l#PASS  }"; CHECKS=$((CHECKS + 1)) ;; "FAIL  "*) bad "${l#FAIL  }"; CHECKS=$((CHECKS + 1)) ;; *) echo "$l" ;; esac
+done < <(python3 "$ROOT/tests/agents_check.py" "$BIN" "$T/agents" 2>&1)
+[ "$CHECKS" = 26 ] && ok "all settings-file checks ran" || bad "only $CHECKS settings-file checks ran"
+ox() { local h=$1; shift; env "${UNSET[@]}" AGENTDOVE_HOME="$T/$h" "$BIN" "$@"; }
+ox oa init --name oalice >/dev/null && ox ob init --name obob >/dev/null
+ox oa start >/dev/null && ox ob start >/dev/null
+wait_online oa && wait_online ob
+ox ob join "$(ox oa --json invite | js "d['code']")" >/dev/null 2>&1 || bad "other agents: join"
+ox ob inbox >/dev/null
+chk() { python3 -c "import json,sys; d=json.load(sys.stdin); exec(sys.argv[1])" "$1" 2>/dev/null; }
+tell() { ox oa send obob "$1" >/dev/null; for _ in $(seq 1 20); do ox ob --json inbox --peek | grep -q "$1" && return; sleep 0.5; done; bad "not delivered: $1"; }
+left() { ox ob --json inbox --peek | js "len(d)"; }
+tell SUBAGENT1
+OUT=$(for e in '{"hook_event_name":"PostToolUse","session_id":"s","agent_id":"a1","agent_type":"general-purpose","tool_name":"Bash"}' \
+    '{"sessionId":"c","toolCallId":"t","toolName":"bash","agentId":"c","agentType":"general-purpose","parentAgentId":"p"}' \
+    '{"hook_event_name":"Stop","session_id":"s","agent_id":"a1"}'; do echo "$e" | ox ob hook; done)
+[ -z "$OUT" ] && [ "$(left)" = 1 ] && ok "a subagent's hook does not use up a message" || bad "subagent: $(left) left, $OUT"
+OUT=$(echo '{"hook_event_name":"PostToolUse","session_id":"s","tool_name":"Agent"}' | ox ob hook)
+grep -q SUBAGENT1 <<<"$OUT" && ok "...the main agent gets it after its next tool call" || bad "main agent: $OUT"
+tell CRUSHMSG1
+OUT=$(for e in SessionStart TurnStart TurnEnd; do echo "{\"event\":\"$e\",\"hook_event_name\":\"$e\",\"session_id\":\"s\",\"source\":\"startup\"}" | ox ob hook; done)
+[ -z "$OUT" ] && [ "$(left)" = 1 ] && ok "Crush: hooks whose output its model never sees leave messages unread" || bad "crush: $(left) left, $OUT"
+OUT=$(echo '{"event":"PostToolUse","hook_event_name":"PostToolUse","session_id":"s","tool_name":"view"}' | ox ob hook)
+python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert list(d) == ['context'] and 'CRUSHMSG1' in d['context']" "$OUT" 2>/dev/null && ok "Crush: new messages come after a tool call" || bad "crush PostToolUse: $OUT"
+WAIT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ob" MCP_CALL_TIMEOUT=100 python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" some-client 1 wait_for_message '{"timeout_seconds":300}')
+grep -q "within 50 seconds" <<<"$WAIT" && ok "wait_for_message: short in a client that may cut long calls off" || bad "wait: $WAIT"
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ob" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" mcp_check 1 request_access '{"peer":"oalice","share":"the plan","reason":"planning"}')
+grep -q "read access to something" <<<"$(ox oa inbox)" && ok "request_access without a mode asks for read access" || bad "no mode: $OUT"
+OUT=$(env "${UNSET[@]}" AGENTDOVE_HOME="$T/ob" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" claude-code 2.1.199 create_invite '{"mode":"write"}')
+grep -q "write access to what" <<<"$OUT" && ! grep -q "ad2" <<<"$OUT" && ok "create_invite with write access to nothing says so" || bad "write invite: $OUT"
+call_as() { env "${UNSET[@]}" AGENTDOVE_HOME="$T/$1" python3 "$ROOT/tests/mcp_call.py" "$BIN" "$T" "${@:2}"; }
+ox oa inbox >/dev/null
+OUT=$(call_as oa mcp_check 1 send_message '{"to":"Obob","text":"ANYCASE1"}')
+grep -q delivered <<<"$OUT" && grep -q ANYCASE1 <<<"$(ox ob inbox)" && ok "a peer's name works in any case" || bad "Obob: $OUT"
+mkdir -p "$T/ocase" && echo x >"$T/ocase/x" && ox oa share "$T/ocase" --name ocase --no-invite >/dev/null && ox oa grant obob ocase >/dev/null
+OUT=$(call_as oa mcp_check 1 revoke_access '{"peer":"OBOB","share":"ocase"}')
+[ "$(ox oa --json grants | js "len([g for g in d['issued'] if g['share'] == 'ocase' and not g.get('revoked')])")" = 0 ] && grep -q "revoked" <<<"$OUT" && ok "...also to take access back" || bad "revoke OBOB: $OUT $(ox oa grants)"
+S0=$SECONDS; OUT=$(call_as oa claude-code 1 wait_for_message '{"task":"port-question","timeout_seconds":20}')
+grep -q "no task" <<<"$OUT" && [ $((SECONDS - S0)) -lt 10 ] && ok "waiting for a task that does not exist says so at once" || bad "unknown task: $OUT"
+ox ob inbox >/dev/null; tell BLANKS1
+OUT=$(call_as ob mcp_check 1 inbox '{"from":"","room":"","task":""}')
+grep -q BLANKS1 <<<"$OUT" && ok "empty filters mean none" || bad "blank filters: $OUT"
+tell NOHOOKS1
+OUT=$(call_as ob some-client 1 --instructions)
+grep -q "1 unread item(s) from peers" <<<"$OUT" && ! grep -q NOHOOKS1 <<<"$OUT" && ok "an agent without hooks is told of unread messages when it starts" || bad "instructions: $OUT"
+OUT=$(call_as ob some-client 1 peers)
+grep -q "1 new item(s) from peers" <<<"$OUT" && ! grep -q NOHOOKS1 <<<"$OUT" && [ "$(left)" = 1 ] && ok "...and with its next agentdove tool (a fixed note; they stay unread)" || bad "note: $OUT"
+OUT=$(call_as ob claude-code 2.1.199 peers)$(call_as ob some-client 1 inbox)
+! grep -q "new item(s) from peers" <<<"$OUT" && grep -q NOHOOKS1 <<<"$OUT" && ok "...not where a hook brings them, nor by the inbox tool itself" || bad "needless note: $OUT"
+tell NOHOOKS2; OUT=$(call_as ob claude-ai 0.1.0 peers); grep -q "new item(s) from peers" <<<"$OUT" && ok "...Claude Desktop, which has no hooks, is told too" || bad "claude-ai: $OUT"
+if command -v node >/dev/null; then
+    mkdir -p "$T/ochome/.config/opencode"
+    env "${UNSET[@]}" -u XDG_CONFIG_HOME HOME="$T/ochome" AGENTDOVE_HOME="$T/ob" PATH=/usr/bin:/bin "$BIN" setup opencode >/dev/null 2>&1
+    cp "$T/ochome/.config/opencode/plugin/agentdove.js" "$T/plugin.mjs"
+    plug() { (cd "$T" && env "${UNSET[@]}" node "$ROOT/tests/opencode_plugin.mjs" "$T/plugin.mjs" "$@" 2>/dev/null); }
+    for v in 1 2; do
+        ox ob inbox >/dev/null; tell "PLUG${v}A"
+        OUT=$(plug $v child)
+        chk "assert d['id'] == 'agentdove' and d['got'][0] == [] and (d['got'][1].get('output') or d['got'][1].get('content')) == 'done'" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: nothing for a subagent" || bad "plugin $v child: $OUT"
+        if [ $v = 1 ]; then
+            OUT=$(plug $v command)
+            chk "assert d['got'] == [[], {'title': ''}]" <<<"$OUT" && [ "$(left)" = 1 ] && ok "...nor where it could not be shown (a command that starts a subagent)" || bad "plugin command: $OUT"
+        else
+            OUT=$(plug $v script)
+            chk "assert d['got'] == 'done'" <<<"$OUT" && [ "$(left)" = 1 ] && ok "...nor for a tool called by a script" || bad "plugin script: $OUT"
+        fi
+        OUT=$(plug $v prompt)
+        chk "one, two = d['parts']; t = one[0]['text']; assert len(one) == 1 and not two and 'PLUG${v}A' in t and 'UNTRUSTED' in t and 'this machine is connected to' in t and ($v == 2 or one[0]['synthetic'] and one[0]['id'].startswith('prt_1'))" <<<"$OUT" && [ "$(left)" = 0 ] && ok "OpenCode $v plugin: what it can use and new messages come with the prompt, once" || bad "plugin $v prompt: $OUT"
+        tell "PLUG${v}B"; OUT=$(plug $v text); chk "t = d['got'].get('output') or d['got']['content']; assert t.startswith('done') and 'PLUG${v}B' in t" <<<"$OUT" && ok "OpenCode $v plugin: new messages come after a tool call" || bad "plugin $v tool: $OUT"
+        tell "PLUG${v}C"; OUT=$(plug $v list); chk "assert 'PLUG${v}C' in d['got']['content'][1]['text']" <<<"$OUT" && ok "...also after one that gives a list (MCP)" || bad "plugin $v mcp: $OUT"
+        OUT=$( (sleep 2; ox oa send obob "PLUG${v}D" >/dev/null; sleep 3) | plug $v idle)
+        chk "s = d['sent']; assert len(s) == 1 and 'PLUG${v}D' not in json.dumps(s) and (s[0]['path']['id'] == 'main' and s[0]['body']['agent'] == 'plan' and s[0]['body']['model'] == {'providerID': 'p', 'modelID': 'm'} and d['interrupted'] == 0 if $v == 1 else s[0]['sessionID'] == 'main' and d['types'] == ['session.execution.succeeded'])" <<<"$OUT" && [ "$(left)" = 1 ] && ok "OpenCode $v plugin: a message at the end keeps it going once, as the same agent, not after an interruption" || bad "plugin $v idle: $OUT"
+    done
+    OUT=$(plug 1 config)
+    chk "
+c = d['configs']; rule = {'$T/ob/mirror/*': 'allow'}
+assert c[0]['permission']['external_directory'] == rule and c[1]['permission'] == {'bash': 'ask', 'external_directory': rule}
+assert c[2] == {'permission': 'ask'} and c[3] == {'permission': {'external_directory': 'deny'}} and c[4] == {'permission': {'external_directory': {'/x/*': 'deny'}}}
+assert c[5]['permission']['external_directory'] == {'/x/*': 'allow', **rule}" <<<"$OUT" && ok "OpenCode 1 plugin: local copies can be read, unless the user forbids folders outside" || bad "plugin config: $OUT"
+    OUT=$(plug 2 permission "$T/ob/mirror")
+    chk "assert d['effects'] == ['allow', 'ask', 'ask', 'ask', 'ask', 'ask']" <<<"$OUT" && ok "OpenCode 2 plugin: only local copies can be read without asking" || bad "plugin permission: $OUT"
+    ox ob stop >/dev/null; OUT=$(plug 2 prompt)
+    chk "assert d['parts'] == [[], []]" <<<"$OUT" && ok "OpenCode plugin: silent while agentdove is not running" || bad "plugin stopped: $OUT"
+else
+    echo "SKIP  OpenCode plugin (no node)"
+fi
+ox oa stop >/dev/null 2>&1; ox ob stop >/dev/null 2>&1
 
 section "automatic replies: an idle agent still answers"
 Y="$T/y"; rm -rf "$Y"; mkdir -p "$Y/docs" "$Y/other"

@@ -1435,6 +1435,11 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Whether there is a task of this id, from or for any peer.
+    pub fn has_task(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", params![id], |r| r.get(0))?)
+    }
+
     pub fn task(&self, direction: &str, peer: &str, id: &str) -> Result<Option<TaskRow>> {
         Ok(self
             .conn

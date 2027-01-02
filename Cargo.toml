@@ -1,6 +1,6 @@
 [package]
 name = "agentdove"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "MIT"
 description = "Let AI coding agents on different machines talk and share folders, with owner-approved access"
@@ -35,6 +35,8 @@ url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 unicode-segmentation = "1"
+jsonc-parser = { version = "0.35.0", features = ["cst", "serde", "serde_json"] }
+serde_yaml_ng = "0.10.0"
 
 [profile.release]
 lto = true

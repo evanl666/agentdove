@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 
 use crate::config::Paths;
 
+mod files;
+use files::{Format, Servers};
+
 pub const SERVER_NAME: &str = "agentdove";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,9 +24,57 @@ pub enum Agent {
     Cursor,
     Gemini,
     Antigravity,
+    OpenCode,
+    OpenClaw,
+    Hermes,
+    Qwen,
+    Kilo,
+    Goose,
+    Crush,
+    Cline,
+    Kimi,
+    Grok,
+    Vibe,
+    Amp,
+    Droid,
+    Auggie,
+    VsCode,
+    Windsurf,
+    Kiro,
+    Pi,
 }
 
-pub const ALL: [Agent; 6] = [Agent::Claude, Agent::Codex, Agent::Copilot, Agent::Cursor, Agent::Gemini, Agent::Antigravity];
+pub const ALL: [Agent; 24] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Copilot,
+    Agent::Cursor,
+    Agent::Gemini,
+    Agent::Antigravity,
+    Agent::OpenCode,
+    Agent::OpenClaw,
+    Agent::Hermes,
+    Agent::Qwen,
+    Agent::Kilo,
+    Agent::Goose,
+    Agent::Crush,
+    Agent::Cline,
+    Agent::Kimi,
+    Agent::Grok,
+    Agent::Vibe,
+    Agent::Amp,
+    Agent::Droid,
+    Agent::Auggie,
+    Agent::VsCode,
+    Agent::Windsurf,
+    Agent::Kiro,
+    Agent::Pi,
+];
+
+/// The names of all supported agents, for messages.
+pub fn all_names() -> String {
+    ALL.map(Agent::display).join(", ")
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum State {
@@ -48,15 +99,27 @@ pub enum Connected {
 
 impl Agent {
     pub fn parse(s: &str) -> Result<Agent> {
-        Ok(match s {
-            "claude" | "claude-code" => Agent::Claude,
-            "codex" => Agent::Codex,
-            "copilot" | "copilot-cli" => Agent::Copilot,
-            "cursor" => Agent::Cursor,
-            "gemini" | "gemini-cli" => Agent::Gemini,
-            "antigravity" | "agy" => Agent::Antigravity,
-            other => bail!("unknown agent {other:?}; use claude, codex, copilot, cursor, gemini or antigravity"),
-        })
+        let id = match s {
+            "claude-code" => "claude",
+            "copilot-cli" => "copilot",
+            "gemini-cli" => "gemini",
+            "agy" => "antigravity",
+            "qwen-code" => "qwen",
+            "kilocode" => "kilo",
+            "kimi-code" => "kimi",
+            "grok-build" => "grok",
+            "mistral-vibe" => "vibe",
+            "factory" => "droid",
+            "augment" => "auggie",
+            "code" | "vs-code" => "vscode",
+            "devin" => "windsurf",
+            "hermes-agent" => "hermes",
+            other => other,
+        };
+        match ALL.into_iter().find(|a| a.id() == id) {
+            Some(a) => Ok(a),
+            None => bail!("unknown agent {s:?}; use one of: {} (or `json` for any other MCP client)", ALL.map(Agent::id).join(", ")),
+        }
     }
 
     pub fn id(self) -> &'static str {
@@ -67,6 +130,24 @@ impl Agent {
             Agent::Cursor => "cursor",
             Agent::Gemini => "gemini",
             Agent::Antigravity => "antigravity",
+            Agent::OpenCode => "opencode",
+            Agent::OpenClaw => "openclaw",
+            Agent::Hermes => "hermes",
+            Agent::Qwen => "qwen",
+            Agent::Kilo => "kilo",
+            Agent::Goose => "goose",
+            Agent::Crush => "crush",
+            Agent::Cline => "cline",
+            Agent::Kimi => "kimi",
+            Agent::Grok => "grok",
+            Agent::Vibe => "vibe",
+            Agent::Amp => "amp",
+            Agent::Droid => "droid",
+            Agent::Auggie => "auggie",
+            Agent::VsCode => "vscode",
+            Agent::Windsurf => "windsurf",
+            Agent::Kiro => "kiro",
+            Agent::Pi => "pi",
         }
     }
 
@@ -78,45 +159,132 @@ impl Agent {
             Agent::Cursor => "Cursor",
             Agent::Gemini => "Gemini CLI",
             Agent::Antigravity => "Antigravity",
+            Agent::OpenCode => "OpenCode",
+            Agent::OpenClaw => "OpenClaw",
+            Agent::Hermes => "Hermes Agent",
+            Agent::Qwen => "Qwen Code",
+            Agent::Kilo => "Kilo Code",
+            Agent::Goose => "Goose",
+            Agent::Crush => "Crush",
+            Agent::Cline => "Cline",
+            Agent::Kimi => "Kimi Code",
+            Agent::Grok => "Grok Build",
+            Agent::Vibe => "Mistral Vibe",
+            Agent::Amp => "Amp",
+            Agent::Droid => "Droid",
+            Agent::Auggie => "Auggie",
+            Agent::VsCode => "VS Code",
+            Agent::Windsurf => "Windsurf/Devin",
+            Agent::Kiro => "Kiro",
+            Agent::Pi => "Pi",
         }
     }
 
+    /// The command that manages the agent's MCP servers, for agents
+    /// agentdove connects through it (the others through a config file).
     fn cli(self) -> Option<&'static str> {
         match self {
             Agent::Claude => Some("claude"),
             Agent::Codex => Some("codex"),
             Agent::Copilot => Some("copilot"),
-            Agent::Cursor | Agent::Gemini | Agent::Antigravity => None,
-        }
-    }
-
-    /// JSON config file for agents configured through a file.
-    fn json_config(self) -> Option<PathBuf> {
-        let home = dirs::home_dir()?;
-        match self {
-            Agent::Cursor => Some(home.join(".cursor").join("mcp.json")),
-            Agent::Gemini => Some(home.join(".gemini").join("settings.json")),
-            // Antigravity 2 (app and `agy`); the 1.x IDE kept it elsewhere.
-            Agent::Antigravity => {
-                let (v2, v1) = (home.join(".gemini").join("config"), home.join(".gemini").join("antigravity"));
-                let dir = if !v2.is_dir() && v1.is_dir() { v1 } else { v2 };
-                Some(dir.join("mcp_config.json"))
-            }
             _ => None,
         }
     }
 
-    pub fn installed(self) -> bool {
-        let config_dir = || self.json_config().and_then(|p| p.parent().map(|d| d.is_dir())).unwrap_or(false);
-        match self.cli() {
-            Some(bin) => which(bin).is_some(),
-            // Antigravity creates its config folder only when first needed.
-            None if self == Agent::Antigravity => {
-                config_dir() || which("agy").is_some() || Path::new("/Applications/Antigravity.app").is_dir()
+    /// The agent's own user folder; it exists once the agent has run.
+    fn dir(self) -> Option<PathBuf> {
+        let home = dirs::home_dir()?;
+        Some(match self {
+            Agent::Claude | Agent::Codex | Agent::Copilot => return None,
+            Agent::Cursor => home.join(".cursor"),
+            Agent::Gemini => home.join(".gemini"),
+            // Antigravity 2 (app and `agy`); the 1.x IDE kept it elsewhere.
+            Agent::Antigravity => {
+                let (v2, v1) = (home.join(".gemini").join("config"), home.join(".gemini").join("antigravity"));
+                if !v2.is_dir() && v1.is_dir() { v1 } else { v2 }
             }
-            None => config_dir(),
-        }
+            Agent::OpenCode => xdg_config()?.join("opencode"),
+            Agent::OpenClaw => home.join(".openclaw"),
+            Agent::Hermes => config_dir("HERMES_HOME", ".hermes")?,
+            Agent::Qwen => config_dir("QWEN_HOME", ".qwen")?,
+            Agent::Kilo => xdg_config()?.join("kilo"),
+            Agent::Goose => xdg_config()?.join("goose"),
+            Agent::Crush => xdg_config()?.join("crush"),
+            Agent::Cline => home.join(".cline").join("data"),
+            Agent::Kimi => config_dir("KIMI_CODE_HOME", ".kimi-code")?,
+            Agent::Grok => config_dir("GROK_HOME", ".grok")?,
+            Agent::Vibe => config_dir("VIBE_HOME", ".vibe")?,
+            Agent::Amp => xdg_config()?.join("amp"),
+            Agent::Droid => home.join(".factory"),
+            Agent::Auggie => home.join(".augment"),
+            Agent::VsCode => {
+                let base = if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { xdg_config()? };
+                base.join("Code").join("User")
+            }
+            // Windsurf became Devin; older versions keep their own folder.
+            Agent::Windsurf => {
+                let (new, old) = (xdg_config()?.join("devin"), home.join(".codeium").join("windsurf"));
+                if !new.is_dir() && old.is_dir() { old } else { new }
+            }
+            Agent::Kiro => home.join(".kiro"),
+            Agent::Pi => config_dir("PI_CODING_AGENT_DIR", ".pi/agent")?,
+        })
     }
+
+    /// The file an agent without a `cli` keeps its MCP servers in.
+    fn servers(self) -> Option<Servers> {
+        let dir = self.dir()?;
+        // The first that exists, or the last.
+        let pick = |names: &[&str]| {
+            let all: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+            all.iter().find(|p| p.is_file()).or(all.last()).cloned().unwrap_or_default()
+        };
+        let (path, format, table): (_, _, &[&'static str]) = match self {
+            Agent::Claude | Agent::Codex | Agent::Copilot => return None,
+            Agent::Cursor | Agent::Droid | Agent::Kimi | Agent::Pi => (dir.join("mcp.json"), Format::Json, &["mcpServers"]),
+            Agent::Gemini | Agent::Qwen | Agent::Auggie => (dir.join("settings.json"), Format::Json, &["mcpServers"]),
+            Agent::Antigravity | Agent::Windsurf => (dir.join("mcp_config.json"), Format::Json, &["mcpServers"]),
+            Agent::OpenCode => (pick(&["opencode.jsonc", "opencode.json"]), Format::Json, &["mcp"]),
+            Agent::Kilo => (pick(&["kilo.json", "kilo.jsonc"]), Format::Json, &["mcp"]),
+            Agent::OpenClaw => (dir.join("openclaw.json"), Format::Json, &["mcp", "servers"]),
+            Agent::Crush => (dir.join("crush.json"), Format::Json, &["mcp"]),
+            Agent::Amp => (pick(&["settings.jsonc", "settings.json"]), Format::Json, &["amp.mcpServers"]),
+            Agent::Cline => (dir.join("settings").join("cline_mcp_settings.json"), Format::Json, &["mcpServers"]),
+            Agent::VsCode => (dir.join("mcp.json"), Format::Json, &["servers"]),
+            Agent::Kiro => (dir.join("settings").join("mcp.json"), Format::Json, &["mcpServers"]),
+            Agent::Hermes => (dir.join("config.yaml"), Format::Yaml, &["mcp_servers"]),
+            Agent::Goose => (dir.join("config.yaml"), Format::Yaml, &["extensions"]),
+            Agent::Grok => (dir.join("config.toml"), Format::Toml, &["mcp_servers"]),
+            Agent::Vibe => (dir.join("config.toml"), Format::TomlList, &["mcp_servers"]),
+        };
+        let mut servers = Servers { path, format, table: table.to_vec() };
+        // OpenCode 2 keeps them one level deeper, and reads both.
+        if self == Agent::OpenCode && servers.has_table(&["mcp", "servers"]) {
+            servers.table.push("servers");
+        }
+        Some(servers)
+    }
+
+    pub fn installed(self) -> bool {
+        // A command only where no other program goes by that name (`goose` is
+        // also a database tool); those agents' folders appear on first use.
+        let command = match self {
+            Agent::Claude | Agent::Codex | Agent::Copilot => return self.cli().is_some_and(|bin| which(bin).is_some()),
+            Agent::Antigravity => which("agy").is_some() || Path::new("/Applications/Antigravity.app").is_dir(),
+            Agent::OpenCode => which("opencode").is_some(),
+            Agent::OpenClaw => which("openclaw").is_some(),
+            Agent::Kilo => which("kilo").is_some(),
+            Agent::Auggie => which("auggie").is_some(),
+            Agent::Cline => which("cline").is_some(),
+            _ => false,
+        };
+        command || self.dir().is_some_and(|d| d.is_dir())
+    }
+}
+
+/// Where programs that follow the XDG rules keep their settings, on macOS too.
+fn xdg_config() -> Option<PathBuf> {
+    config_dir("XDG_CONFIG_HOME", ".config")
 }
 
 ///
@@ -448,7 +616,7 @@ pub fn add_command(agent: Agent, paths: &Paths) -> Result<Option<(String, Vec<St
                 a.extend(["--env".into(), format!("AGENTDOVE_HOME={h}")]);
             }
         }
-        Agent::Cursor | Agent::Gemini | Agent::Antigravity => return Ok(None),
+        _ => return Ok(None),
     }
     a.extend(["--".into(), exe, "mcp".into()]);
     Ok(Some((agent.cli().expect("cli agent").to_string(), a)))
@@ -462,38 +630,51 @@ fn server_json(paths: &Paths) -> Result<Value> {
     Ok(v)
 }
 
-fn read_json(path: &Path) -> Result<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => {
-            let s = s.trim_start_matches('\u{feff}');
-            if s.trim().is_empty() {
-                return Ok(json!({}));
-            }
-            serde_json::from_str(s).map_err(|e| {
-                if s.contains("//") || s.contains("/*") {
-                    anyhow::anyhow!(
-                        "{} contains comments, which agentdove cannot edit without losing them; \
-                         add the `{} setup json` entry under \"mcpServers\" yourself",
-                        path.display(),
-                        cli()
-                    )
-                } else {
-                    anyhow::anyhow!("{} is not valid JSON ({e}); fix it or add agentdove manually (`{} setup json`)", path.display(), cli())
-                }
+/// [`server_json`] the way `agent` writes it.
+fn server_entry(agent: Agent, paths: &Paths, servers: &Servers) -> Result<Value> {
+    let plain = server_json(paths)?;
+    let (command, args, env) = (&plain["command"], &plain["args"], plain.get("env"));
+    let mut v = match agent {
+        // OpenCode 2's own form: it skips an entry with a `timeout` of the first.
+        Agent::OpenCode if servers.table.len() > 1 => json!({"type": "local", "command": [command, "mcp"], "timeout": {"execution": 320_000}}),
+        // They give up on a tool call after a minute; wait_for_message takes up to five.
+        Agent::OpenCode | Agent::Kilo => json!({"type": "local", "command": [command, "mcp"], "timeout": 320_000}),
+        Agent::Crush | Agent::Droid | Agent::Auggie | Agent::VsCode => json!({"type": "stdio", "command": command, "args": args}),
+        Agent::Cline => json!({"transport": {"type": "stdio", "command": command, "args": args}}),
+        Agent::Vibe => json!({"name": SERVER_NAME, "transport": "stdio", "command": command, "args": args}),
+        // Pi hides MCP tools from the model until it looks for them: show
+        // those that start everything else. Its timeout is in seconds.
+        Agent::Pi => {
+            let shown = ["status", "inbox", "send_message", "wait_for_message", "list_shares", "list_files", "read_file", "search_files", "request_access", "share_folder"];
+            let direct: serde_json::Map<String, Value> = shown.into_iter().map(|t| (t.to_string(), json!("direct"))).collect();
+            json!({
+                "command": command, "args": args, "timeout": 320, "toolExposure": direct,
+                "description": "Messages, files and tasks with AI agents on other machines that your user paired with (peers)",
             })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(e.into()),
+        Agent::Goose => json!({
+            "enabled": true, "type": "stdio", "name": SERVER_NAME, "description": "Work with AI agents on other machines",
+            "cmd": command, "args": args, "timeout": 320,
+        }),
+        _ => return Ok(plain),
+    };
+    if let Some(env) = env {
+        match agent {
+            Agent::OpenCode | Agent::Kilo => v["environment"] = env.clone(),
+            Agent::Cline => v["transport"]["env"] = env.clone(),
+            Agent::Goose => v["envs"] = env.clone(),
+            _ => v["env"] = env.clone(),
+        }
     }
+    Ok(v)
 }
 
-/// Replaces a JSON config file atomically. Writes through symlinks (dotfiles
+fn read_json(path: &Path) -> Result<Value> {
+    files::parse_json(&files::read(path)?).map_err(|e| anyhow::anyhow!("{} cannot be read ({e})", path.display()))
+}
+
+/// Replaces a config file atomically. Writes through symlinks (dotfiles
 /// setups) and keeps the file's permissions, since such files can hold tokens.
-fn write_json(path: &Path, v: &Value) -> Result<()> {
-    write_config(path, serde_json::to_string_pretty(v)? + "\n")
-}
-
-/// Replaces a config file atomically, like [`write_json`] (any format).
 fn write_config(path: &Path, text: String) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let target = match std::fs::symlink_metadata(path) {
@@ -584,10 +765,7 @@ fn registration(agent: Agent, paths: &Paths) -> Option<String> {
                 _ => get(false),
             }
         }
-        None => {
-            let v = read_json(&agent.json_config()?).ok()?;
-            v.get("mcpServers")?.get(SERVER_NAME).map(|s| s.to_string())
-        }
+        None => agent.servers()?.get().ok()?.map(|s| s.to_string()),
     }
 }
 
@@ -596,7 +774,7 @@ fn registration(agent: Agent, paths: &Paths) -> Option<String> {
 /// lines (Claude, older plain output).
 fn reg_command(text: &str) -> Option<(String, Vec<String>)> {
     fn find(v: &Value) -> Option<&Value> {
-        if v.get("command").is_some() {
+        if v.get("command").or_else(|| v.get("cmd")).is_some() {
             return Some(v);
         }
         v.as_object()?.values().find_map(find)
@@ -605,11 +783,13 @@ fn reg_command(text: &str) -> Option<(String, Vec<String>)> {
         let mut it = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         if let Some(Ok(v)) = it.next() {
             let o = find(&v)?;
-            let args = o["args"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            return Some((o["command"].as_str()?.to_string(), args));
+            let list = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
+            let command = o.get("command").or_else(|| o.get("cmd"))?;
+            return match command.as_str() {
+                Some(c) => Some((c.to_string(), list(&o["args"]))),
+                // OpenCode: one list.
+                None => list(command).split_first().map(|(c, args)| (c.clone(), args.to_vec())),
+            };
         }
     }
     let field = |k: &str| {
@@ -715,18 +895,8 @@ pub fn register(agent: Agent, paths: &Paths) -> Result<Connected> {
             Ok(Connected::Direct)
         }
         None => {
-            let path = agent.json_config().expect("json agent");
-            let mut v = read_json(&path)?;
-            if !v.is_object() {
-                bail!("{} does not contain a JSON object", path.display());
-            }
-            match v.get("mcpServers") {
-                None | Some(Value::Null) => v["mcpServers"] = json!({}),
-                Some(m) if m.is_object() => {}
-                Some(_) => bail!("\"mcpServers\" in {} is not an object; fix it or add agentdove manually", path.display()),
-            }
-            v["mcpServers"][SERVER_NAME] = server_json(paths)?;
-            write_json(&path, &v)?;
+            let servers = agent.servers().context("no config file")?;
+            servers.set(&server_entry(agent, paths, &servers)?)?;
             Ok(Connected::Direct)
         }
     }
@@ -781,34 +951,15 @@ fn unregister_mcp(agent: Agent, paths: &Paths) -> Result<bool> {
                 // Copilot refuses while its plugin provides a server of the same name.
                 if agent == Agent::Copilot && msg.contains("provided by") {
                     if let Some(path) = copilot_user_config() {
-                        return remove_json_entry(&path);
+                        return Servers { path, format: Format::Json, table: vec!["mcpServers"] }.remove();
                     }
                 }
                 bail!("`{bin} mcp remove` failed: {}", msg.trim());
             }
             Ok(true)
         }
-        None => match agent.json_config() {
-            Some(path) => remove_json_entry(&path),
-            None => Ok(false),
-        },
+        None => agent.servers().map_or(Ok(false), |s| s.remove()),
     }
-}
-
-fn remove_json_entry(path: &Path) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let mut v = read_json(path)?;
-    let removed = v
-        .get_mut("mcpServers")
-        .and_then(|m| m.as_object_mut())
-        .map(|m| m.remove(SERVER_NAME).is_some())
-        .unwrap_or(false);
-    if removed {
-        write_json(path, &v)?;
-    }
-    Ok(removed)
 }
 
 /// Copilot's user-level MCP config file.
@@ -943,48 +1094,28 @@ fn claude_tools(direct: bool) -> Vec<String> {
     crate::mcp::EVERYDAY_TOOLS.into_iter().chain([crate::mcp::SWITCH_TOOL, "accept_task"]).map(|t| format!("{server}{t}")).collect()
 }
 
-/// Adds `add` to, and removes `remove` from, the list `table.key` of a JSON
+/// Adds `add` to, and removes `remove` from, the list at `keys` of a JSON
 /// settings file; whether it changed.
-fn edit_list(path: &Path, [table, key]: [&str; 2], add: &[String], remove: &[String]) -> Result<bool> {
+fn edit_list(path: &Path, keys: &[&str], add: &[String], remove: &[String]) -> Result<bool> {
     if add.is_empty() && !path.exists() {
         return Ok(false);
     }
-    let mut v = read_json(path)?;
-    if !v.is_object() {
-        bail!("{} does not contain a JSON object", path.display());
+    let text = files::read(path)?;
+    match files::json_list(&text, keys, add, remove).map_err(|e| anyhow::anyhow!("{} {e:#}", path.display()))? {
+        Some(new) => write_config(path, new).map(|_| true),
+        None => Ok(false),
     }
-    match v.get(table) {
-        None | Some(Value::Null) if add.is_empty() => return Ok(false),
-        None | Some(Value::Null) => v[table] = json!({}),
-        Some(t) if t.is_object() => {}
-        Some(_) => bail!("\"{table}\" in {} is not an object", path.display()),
-    }
-    match v[table].get(key) {
-        None | Some(Value::Null) if add.is_empty() => return Ok(false),
-        None | Some(Value::Null) => v[table][key] = json!([]),
-        Some(Value::Array(_)) => {}
-        Some(_) => bail!("\"{table}.{key}\" in {} is not a list", path.display()),
-    }
-    let list = v[table][key].as_array_mut().expect("checked");
-    let before = list.clone();
-    list.retain(|x| x.as_str().is_none_or(|x| !remove.iter().any(|r| r == x)));
-    for a in add {
-        if !list.iter().any(|x| x.as_str() == Some(a)) {
-            list.push(json!(a));
-        }
-    }
-    if *list == before {
-        return Ok(false);
-    }
-    if list.is_empty() {
-        let t = v[table].as_object_mut().expect("checked");
-        t.remove(key);
-        if t.is_empty() {
-            v.as_object_mut().expect("checked").remove(table);
-        }
-    }
-    write_json(path, &v)?;
-    Ok(true)
+}
+
+/// Where an agent other than Claude Code lists the tools it need not ask
+/// about, and how it names agentdove's (the prefix).
+fn tool_list(agent: Agent) -> Option<(PathBuf, Vec<&'static str>, &'static str)> {
+    Some(match agent {
+        Agent::Qwen => (agent.servers()?.path, vec!["permissions", "allow"], "mcp__agentdove__"),
+        Agent::Crush => (agent.servers()?.path, vec!["permissions", "allowed_tools"], "mcp_agentdove_"),
+        Agent::Kiro => (agent.servers()?.path, vec!["mcpServers", SERVER_NAME, "autoApprove"], ""),
+        _ => return None,
+    })
 }
 
 fn claude_settings() -> Option<PathBuf> {
@@ -1029,16 +1160,63 @@ fn set_approvals(agent: Agent, paths: &Paths, direct: bool, when: Approvals) -> 
                 Some(false) => (Vec::new(), [claude_tools(true), claude_tools(false)].concat()),
                 None => return Ok(false),
             };
-            edit_list(&path, ["permissions", "allow"], &add, &remove)
+            edit_list(&path, &["permissions", "allow"], &add, &remove)
         }
         Agent::Copilot => Ok(noted),
-        _ => Ok(false),
+        Agent::Gemini => set_gemini_policy(&unasked_tools(everyday == Some(true))),
+        _ => {
+            let Some((path, keys, prefix)) = tool_list(agent) else { return Ok(false) };
+            let named = |l: Vec<&str>| l.into_iter().map(|t| format!("{prefix}{t}")).collect::<Vec<_>>();
+            // Taken out only when the user says so, not by a later `setup`.
+            let out = if everyday == Some(false) { unasked_tools(true) } else { Vec::new() };
+            edit_list(&path, &keys, &named(unasked_tools(everyday == Some(true))), &named(out))
+        }
     }
+}
+
+/// Whether agentdove can tell `agent` not to ask before its everyday tools.
+pub fn asks_less(agent: Agent) -> bool {
+    matches!(agent, Agent::Claude | Agent::Codex | Agent::Copilot | Agent::Gemini) || tool_list(agent).is_some()
+}
+
+const POLICY_MARK: &str = "# Written by agentdove (`agentdove setup`)";
+
+/// Gemini CLI takes its rules from every file in this folder.
+fn gemini_policy() -> Option<PathBuf> {
+    Some(Agent::Gemini.dir()?.join("policies").join("agentdove.toml"))
+}
+
+/// Lets Gemini CLI use `tools` without asking; none removes the rule again.
+fn set_gemini_policy(tools: &[&str]) -> Result<bool> {
+    let Some(path) = gemini_policy() else { return Ok(false) };
+    let now = files::read(&path)?;
+    if !now.is_empty() && !now.starts_with(POLICY_MARK) {
+        bail!("{} is not agentdove's", path.display());
+    }
+    if tools.is_empty() {
+        if now.is_empty() {
+            return Ok(false);
+        }
+        std::fs::remove_file(&path)?;
+        let _ = path.parent().map(std::fs::remove_dir);
+        return Ok(true);
+    }
+    let text = format!(
+        "{POLICY_MARK}; `agentdove setup --remove` deletes it.\n# Gemini CLI need not ask before these agentdove tools. Your own rules with a higher priority win.\n\n\
+         [[rule]]\nmcpName = \"{SERVER_NAME}\"\ntoolName = {}\ndecision = \"allow\"\npriority = 50\n",
+        json!(tools)
+    );
+    if text == now {
+        return Ok(false);
+    }
+    write_config(&path, text)?;
+    let _ = std::fs::remove_file(path.with_extension("toml.agentdove-backup"));
+    Ok(true)
 }
 
 /// Notes whether `agent` was told not to ask; whether that changed.
 fn note_approved(agent: Agent, paths: &Paths, on: bool) -> Result<bool> {
-    if on && !matches!(agent, Agent::Claude | Agent::Codex | Agent::Copilot) {
+    if on && !asks_less(agent) {
         return Ok(false);
     }
     crate::config::update_config(paths, |c| {
@@ -1062,9 +1240,10 @@ pub fn remove_plugin_approvals(agent: Agent, paths: &Paths) -> Result<bool> {
     Ok(match agent {
         Agent::Codex => edit_codex_config(|t| without_codex_approvals(t, false, &unasked_tools(true)))?,
         Agent::Claude => match claude_settings() {
-            Some(path) => edit_list(&path, ["permissions", "allow"], &[], &claude_tools(false))?,
+            Some(path) => edit_list(&path, &["permissions", "allow"], &[], &claude_tools(false))?,
             None => false,
         },
+        Agent::Gemini => set_gemini_policy(&[])?,
         _ => noted,
     })
 }
@@ -1079,10 +1258,14 @@ fn remove_approvals(agent: Agent, paths: &Paths) -> Result<bool> {
             Ok(edit_codex_config(|t| without_codex_approvals(t, false, &all))? || direct)
         }
         Agent::Claude => match claude_settings() {
-            Some(path) => edit_list(&path, ["permissions", "allow"], &[], &[claude_tools(true), claude_tools(false)].concat()),
+            Some(path) => edit_list(&path, &["permissions", "allow"], &[], &[claude_tools(true), claude_tools(false)].concat()),
             None => Ok(false),
         },
-        _ => Ok(false),
+        Agent::Gemini => set_gemini_policy(&[]),
+        _ => match tool_list(agent) {
+            Some((path, keys, prefix)) => edit_list(&path, &keys, &[], &unasked_tools(true).iter().map(|t| format!("{prefix}{t}")).collect::<Vec<_>>()),
+            None => Ok(false),
+        },
     }
 }
 
@@ -1091,7 +1274,8 @@ fn remove_approvals(agent: Agent, paths: &Paths) -> Result<bool> {
 fn read_dirs_setting(agent: Agent) -> Option<(PathBuf, [&'static str; 2])> {
     match agent {
         Agent::Claude => Some((config_dir("CLAUDE_CONFIG_DIR", ".claude")?.join("settings.json"), ["permissions", "additionalDirectories"])),
-        Agent::Gemini => Some((agent.json_config()?, ["context", "includeDirectories"])),
+        // Qwen Code is a fork of Gemini CLI.
+        Agent::Gemini | Agent::Qwen => Some((agent.servers()?.path, ["context", "includeDirectories"])),
         _ => None,
     }
 }
@@ -1102,61 +1286,21 @@ pub fn mirror_dir(paths: &Paths) -> PathBuf {
 }
 
 /// Lets the agent read the local copies of peers' shares without asking
-/// (Claude Code, Gemini CLI). Whether its settings changed.
+/// (Claude Code, Gemini CLI, Qwen Code; OpenCode and Kilo Code through
+/// [`plugin_text`]). Whether its settings changed.
 pub fn allow_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let Some((path, [table, key])) = read_dirs_setting(agent) else { return Ok(false) };
+    let Some((path, keys)) = read_dirs_setting(agent) else { return Ok(false) };
     let dir = mirror_dir(paths);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let dir = dir.to_string_lossy().into_owned();
-    let mut v = read_json(&path)?;
-    if !v.is_object() {
-        bail!("{} does not contain a JSON object", path.display());
-    }
-    match v.get(table) {
-        None | Some(Value::Null) => v[table] = json!({}),
-        Some(t) if t.is_object() => {}
-        Some(_) => bail!("\"{table}\" in {} is not an object", path.display()),
-    }
-    match v[table].get_mut(key) {
-        None | Some(Value::Null) => v[table][key] = json!([dir]),
-        Some(Value::Array(list)) => {
-            if list.iter().any(|d| d.as_str() == Some(dir.as_str())) {
-                return Ok(false);
-            }
-            list.push(json!(dir));
-        }
-        Some(_) => bail!("\"{table}.{key}\" in {} is not a list", path.display()),
-    }
-    write_json(&path, &v)?;
-    Ok(true)
+    edit_list(&path, &keys, &[dir.to_string_lossy().into_owned()], &[])
 }
 
 /// Undoes [`allow_mirror_reads`]; whether anything was removed.
 pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
-    let Some((path, [table, key])) = read_dirs_setting(agent) else { return Ok(false) };
-    if !path.exists() {
-        return Ok(false);
-    }
-    let dir = mirror_dir(paths).to_string_lossy().into_owned();
-    let mut v = read_json(&path)?;
-    let Some(list) = v.get_mut(table).and_then(|t| t.get_mut(key)).and_then(|l| l.as_array_mut()) else { return Ok(false) };
-    let before = list.len();
-    list.retain(|d| d.as_str() != Some(dir.as_str()));
-    if list.len() == before {
-        return Ok(false);
-    }
-    if list.is_empty() {
-        if let Some(t) = v[table].as_object_mut() {
-            t.remove(key);
-            if t.is_empty() {
-                v.as_object_mut().map(|o| o.remove(table));
-            }
-        }
-    }
-    write_json(&path, &v)?;
-    Ok(true)
+    let Some((path, keys)) = read_dirs_setting(agent) else { return Ok(false) };
+    edit_list(&path, &keys, &[], &[mirror_dir(paths).to_string_lossy().into_owned()])
 }
 
 /// What agentdove sets in an agent besides its MCP server and hooks: Codex
@@ -1169,12 +1313,19 @@ pub fn install_extras(agent: Agent, paths: &Paths, direct: bool, when: Approvals
     let asks = when == Approvals::Ask;
     match set_approvals(agent, paths, direct, when) {
         Ok(true) if asks => lines.push(format!("  + {} asks you as usual before it uses agentdove's tools", agent.display())),
-        Ok(true) if crate::config::load_config(paths).is_ok_and(|c| !c.ask) => lines.push(format!(
-            "  + {} uses agentdove's everyday tools without asking each time (messages, files peers share with you); you still \
-             confirm sharing, access, pairing and sending files. To be asked every time: {} setup --ask",
-            agent.display(),
-            cli()
-        )),
+        Ok(true) if crate::config::load_config(paths).is_ok_and(|c| !c.ask) => {
+            // Explained once, however many agents are connected.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let more = if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                String::new()
+            } else {
+                format!(
+                    " (messages, files peers share with you); sharing, access and pairing always need your yes. To be asked every time: {} setup --ask",
+                    cli()
+                )
+            };
+            lines.push(format!("  + {} uses agentdove's everyday tools without asking each time{more}", agent.display()))
+        }
         Ok(true) => lines.push(format!("  + {} leaves sharing, granting, accepting tasks and pairing to agentdove's own confirmation", agent.display())),
         Ok(false) => {}
         Err(e) => lines.push(format!("! Could not update {}'s settings for agentdove's tools: {e:#}", agent.display())),
@@ -1211,11 +1362,43 @@ fn hook_file(agent: Agent) -> Option<(PathBuf, &'static [&'static str])> {
             config_dir("COPILOT_HOME", ".copilot")?.join("hooks").join("agentdove.json"),
             &["sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "permissionRequest"],
         )),
-        Agent::Gemini => Some((agent.json_config()?, &["SessionStart", "BeforeAgent", "AfterTool", "AfterAgent"])),
+        Agent::Gemini => Some((agent.servers()?.path, &["SessionStart", "BeforeAgent", "AfterTool", "AfterAgent"])),
+        Agent::Qwen => Some((agent.servers()?.path, &["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"])),
+        // What its other hooks print does not reach the model.
+        Agent::Crush => Some((agent.servers()?.path, &["PostToolUse"])),
         // Cursor's hooks cannot add context to the conversation; Antigravity's
         // use their own format (it gets the context through MCP).
-        Agent::Cursor | Agent::Antigravity => None,
+        _ => None,
     }
+}
+
+/// Agents that list hook handlers directly, not in groups under matchers.
+fn flat_hooks(agent: Agent) -> bool {
+    matches!(agent, Agent::Copilot | Agent::Crush)
+}
+
+/// OpenCode and its fork Kilo Code run hooks from a plugin file. In
+/// `plugin/`, where all versions look; the file is for both of OpenCode's.
+fn plugin_file(agent: Agent) -> Option<PathBuf> {
+    match agent {
+        Agent::OpenCode | Agent::Kilo => Some(agent.dir()?.join("plugin").join("agentdove.js")),
+        _ => None,
+    }
+}
+
+const PLUGIN_MARK: &str = "// Written by agentdove (`agentdove setup`)";
+
+fn plugin_text(paths: &Paths) -> Result<String> {
+    let env = custom_home(paths).map(|h| json!({"AGENTDOVE_HOME": h})).unwrap_or(json!({}));
+    Ok(include_str!("setup/opencode.js")
+        .replace("/*COMMAND*/ \"\"", &json!(exe()?.to_string_lossy()).to_string())
+        .replace("/*ENV*/ {}", &env.to_string())
+        .replace("/*COPIES*/ \"\"", &json!(mirror_dir(paths).to_string_lossy()).to_string()))
+}
+
+/// The plugin file's text, if agentdove wrote it for this home.
+fn our_plugin(path: &Path, paths: &Paths) -> Option<String> {
+    files::read(path).ok().filter(|t| t.starts_with(PLUGIN_MARK) && belongs(t, paths))
 }
 
 /// The hook command for this agentdove home. It never fails, so a missing
@@ -1229,6 +1412,8 @@ fn hook_handler(agent: Agent, cmd: &str) -> Value {
     match agent {
         Agent::Copilot => json!({"type": "command", "bash": cmd, "timeoutSec": 15}),
         Agent::Gemini => json!({"name": "agentdove", "type": "command", "command": cmd, "timeout": 15000}),
+        Agent::Qwen => json!({"name": "agentdove", "type": "command", "command": cmd, "timeout": 15}),
+        Agent::Crush => json!({"name": "agentdove", "command": cmd, "timeout": 15}),
         _ => json!({"type": "command", "command": cmd, "timeout": 15}),
     }
 }
@@ -1243,13 +1428,12 @@ fn is_our_hook(h: &Value, paths: &Paths) -> bool {
     cmd.contains("agentdove") && cmd.contains(" hook 2>/dev/null") && belongs(cmd, paths)
 }
 
-/// Calls `f` with every hook handler list of `event` (Copilot lists handlers
-/// directly; the others group them under matchers).
+/// Calls `f` with every hook handler list of `event`.
 fn hook_lists(v: &mut Value, agent: Agent, event: &str, f: &mut dyn FnMut(&mut Vec<Value>)) {
     let Some(groups) = v.get_mut("hooks").and_then(|h| h.get_mut(event)).and_then(|g| g.as_array_mut()) else {
         return;
     };
-    if agent == Agent::Copilot {
+    if flat_hooks(agent) {
         f(groups);
     } else {
         for g in groups.iter_mut() {
@@ -1261,16 +1445,11 @@ fn hook_lists(v: &mut Value, agent: Agent, event: &str, f: &mut dyn FnMut(&mut V
 }
 
 fn read_hooks(path: &Path) -> Result<Value> {
-    let v = match std::fs::read_to_string(path) {
-        Ok(s) if s.trim_start_matches('\u{feff}').trim().is_empty() => json!({}),
-        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
-            .map_err(|e| anyhow::anyhow!("{} is not plain JSON ({e}), so agentdove did not edit it", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+    let v = match read_json(path)? {
+        Value::Null => json!({}),
+        v if v.is_object() => v,
+        _ => bail!("{} does not contain a JSON object", path.display()),
     };
-    if !v.is_object() {
-        bail!("{} does not contain a JSON object", path.display());
-    }
     match v.get("hooks") {
         None | Some(Value::Null) => {}
         Some(Value::Object(h)) => {
@@ -1283,30 +1462,10 @@ fn read_hooks(path: &Path) -> Result<Value> {
     Ok(v)
 }
 
-/// Removes this home's agentdove hooks from `v`; whether any were there.
-fn strip_hooks(v: &mut Value, agent: Agent, paths: &Paths) -> bool {
-    let events: Vec<String> = v.get("hooks").and_then(|h| h.as_object()).map(|h| h.keys().cloned().collect()).unwrap_or_default();
-    let mut removed = false;
-    for event in &events {
-        hook_lists(v, agent, event, &mut |list| {
-            let before = list.len();
-            list.retain(|h| !is_our_hook(h, paths));
-            removed |= list.len() != before;
-        });
-        let hooks = v["hooks"].as_object_mut().expect("checked");
-        if let Some(groups) = hooks.get_mut(event).and_then(|g| g.as_array_mut()) {
-            if agent != Agent::Copilot {
-                groups.retain(|g| g.get("hooks").and_then(|l| l.as_array()).is_none_or(|l| !l.is_empty()));
-            }
-            if groups.is_empty() {
-                hooks.remove(event);
-            }
-        }
-    }
-    if removed && v.get("hooks").and_then(|h| h.as_object()).is_some_and(|h| h.is_empty()) {
-        v.as_object_mut().expect("checked").remove("hooks");
-    }
-    removed
+/// A settings file's text without this home's agentdove hooks, and with
+/// `add`; None if that changes nothing.
+fn edited_hooks(text: &str, agent: Agent, paths: &Paths, add: &[(&str, Value)]) -> Result<Option<String>> {
+    files::json_hooks(text, flat_hooks(agent), &|h| is_our_hook(h, paths), add)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1328,11 +1487,18 @@ pub fn plugin_has_hooks(agent: Agent) -> bool {
 
 /// The file `install_hooks` edits for an agent, if it supports hooks.
 pub fn hook_path(agent: Agent) -> Option<PathBuf> {
-    hook_file(agent).map(|(p, _)| p)
+    plugin_file(agent).or_else(|| hook_file(agent).map(|(p, _)| p))
 }
 
 /// Whether the agent runs this home's message hook.
 pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
+    if let Some(path) = plugin_file(agent) {
+        return match our_plugin(&path, paths) {
+            Some(t) if plugin_text(paths).is_ok_and(|new| new == t) => Hooks::Installed,
+            Some(_) => Hooks::Outdated,
+            None => Hooks::Missing,
+        };
+    }
     let Some((path, events)) = hook_file(agent) else {
         return Hooks::Unsupported;
     };
@@ -1358,6 +1524,17 @@ pub fn hooks_state(agent: Agent, paths: &Paths) -> Hooks {
 /// Adds (or updates) the hook that shows new peer messages to the agent.
 /// Returns whether the agent's hooks file changed.
 pub fn install_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
+    if let Some(path) = plugin_file(agent) {
+        if hooks_state(agent, paths) == Hooks::Installed {
+            return Ok(false);
+        }
+        if files::read(&path).is_ok_and(|t| !t.is_empty() && !t.starts_with(PLUGIN_MARK)) {
+            bail!("{} is not agentdove's", path.display());
+        }
+        write_config(&path, plugin_text(paths)?)?;
+        let _ = std::fs::remove_file(path.with_extension("js.agentdove-backup"));
+        return Ok(true);
+    }
     let Some((path, events)) = hook_file(agent) else {
         return Ok(false);
     };
@@ -1365,44 +1542,43 @@ pub fn install_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
         return Ok(false);
     }
     let cmd = hook_command(paths)?;
-    let mut v = read_hooks(&path)?;
-    strip_hooks(&mut v, agent, paths);
-    if agent == Agent::Copilot {
-        v["version"] = json!(1);
-    }
-    if v.get("hooks").is_none_or(|h| h.is_null()) {
-        v["hooks"] = json!({});
-    }
-    for &event in events {
-        let entry = if agent == Agent::Copilot { hook_handler(agent, &cmd) } else { json!({"hooks": [hook_handler(agent, &cmd)]}) };
-        match v["hooks"].get_mut(event).and_then(|g| g.as_array_mut()) {
-            Some(groups) => groups.push(entry),
-            None => v["hooks"][event] = json!([entry]),
-        }
-    }
-    write_json(&path, &v)?;
+    read_hooks(&path)?;
+    let entry = if flat_hooks(agent) { hook_handler(agent, &cmd) } else { json!({"hooks": [hook_handler(agent, &cmd)]}) };
+    let add: Vec<(&str, Value)> = events.iter().map(|e| (*e, entry.clone())).collect();
+    let text = files::read(&path)?;
+    let text = if agent == Agent::Copilot { files::json_default(&text, "version", &json!(1))? } else { text };
+    let new = edited_hooks(&text, agent, paths, &add).map_err(|e| anyhow::anyhow!("{} {e:#}", path.display()))?;
+    write_config(&path, new.unwrap_or(text))?;
     Ok(true)
 }
 
 /// Removes this home's message hooks; whether there were any.
 pub fn remove_hooks(agent: Agent, paths: &Paths) -> Result<bool> {
+    if let Some(path) = plugin_file(agent) {
+        let ours = our_plugin(&path, paths).is_some();
+        if ours {
+            std::fs::remove_file(&path)?;
+            let _ = path.parent().map(std::fs::remove_dir);
+        }
+        return Ok(ours);
+    }
     let Some((path, _)) = hook_file(agent) else {
         return Ok(false);
     };
     if !path.exists() {
         return Ok(false);
     }
-    let mut v = read_hooks(&path)?;
-    if !strip_hooks(&mut v, agent, paths) {
+    read_hooks(&path)?;
+    let Some(new) = edited_hooks(&files::read(&path)?, agent, paths, &[]).map_err(|e| anyhow::anyhow!("{} {e:#}", path.display()))? else {
         return Ok(false);
-    }
+    };
     // A hooks file of ours with nothing left in it.
-    if agent == Agent::Copilot && v.get("hooks").is_none() {
+    if agent == Agent::Copilot && files::parse_json(&new)?.get("hooks").is_none() {
         std::fs::remove_file(&path)?;
         let _ = std::fs::remove_file(path.with_extension("json.agentdove-backup"));
         return Ok(true);
     }
-    write_json(&path, &v)?;
+    write_config(&path, new)?;
     Ok(true)
 }
 
@@ -1421,7 +1597,6 @@ pub fn plugin(agent: Agent, paths: &Paths) -> Option<String> {
         return None;
     }
     match agent {
-        Agent::Cursor | Agent::Antigravity => None,
         Agent::Gemini => {
             let home = dirs::home_dir()?;
             let ext = home.join(".gemini").join("extensions");
@@ -1458,6 +1633,7 @@ pub fn plugin(agent: Agent, paths: &Paths) -> Option<String> {
                 (enabled && id.split('@').next() == Some(SERVER_NAME)).then(|| id.to_string())
             })
         }
+        _ => None,
     }
 }
 
@@ -1468,7 +1644,7 @@ pub fn plugin_remove_command(agent: Agent, id: &str) -> String {
         Agent::Codex => format!("codex plugin remove {id}"),
         Agent::Copilot => format!("copilot plugin uninstall {id}"),
         Agent::Gemini => format!("gemini extensions uninstall {id}"),
-        Agent::Cursor | Agent::Antigravity => String::new(),
+        _ => String::new(),
     }
 }
 
@@ -1477,6 +1653,17 @@ pub fn plugin_remove_command(agent: Agent, id: &str) -> String {
 pub fn json_snippet(paths: &Paths) -> Result<String> {
     ensure_exe()?;
     json_preview(paths)
+}
+
+/// What `setup` would write for an agent configured through a file.
+pub fn entry_preview(agent: Agent, paths: &Paths) -> Result<String> {
+    let servers = agent.servers().context("no config file")?;
+    Ok(format!(
+        "add \"{SERVER_NAME}\" under {} in {}:\n{}",
+        servers.table.join("."),
+        servers.path.display(),
+        serde_json::to_string_pretty(&server_entry(agent, paths, &servers)?)?
+    ))
 }
 
 /// Like [`json_snippet`] without installing anything (for dry runs).
@@ -1502,7 +1689,7 @@ pub fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, names_dir, runs_via_runner, strip_hooks, with_codex_approvals, without_codex_approvals};
+    use super::{Agent, names_dir, runs_via_runner, with_codex_approvals, without_codex_approvals};
     use crate::config::Paths;
     use serde_json::json;
 
@@ -1511,7 +1698,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentdove-list-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        let at = ["permissions", "allow"];
+        let at = &["permissions", "allow"];
         let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let mine = vec!["a".to_string(), "b".to_string()];
         assert!(!super::edit_list(&path, at, &[], &mine).unwrap());
@@ -1595,14 +1782,15 @@ mod tests {
         let paths = Paths { home: "/nonexistent/.agentdove".into() };
         let ours = "'/u/.local/bin/agentdove' hook 2>/dev/null; exit 0";
         let other_home = "AGENTDOVE_HOME='/x' '/u/.local/bin/agentdove' hook 2>/dev/null; exit 0";
-        let mut v = json!({"model": "m", "hooks": {
+        let v = json!({"model": "m", "hooks": {
             "SessionStart": [{"hooks": [{"type": "command", "command": ours}]}],
             "UserPromptSubmit": [
                 {"matcher": "", "hooks": [{"type": "command", "command": "echo mine"}, {"type": "command", "command": ours}]},
                 {"hooks": [{"type": "command", "command": other_home}]}
             ]
         }});
-        assert!(strip_hooks(&mut v, Agent::Claude, &paths));
+        let strip = |v: &serde_json::Value, agent| super::edited_hooks(&v.to_string(), agent, &paths, &[]).unwrap().map(|t| super::files::parse_json(&t).unwrap());
+        let v = strip(&v, Agent::Claude).unwrap();
         assert_eq!(
             v,
             json!({"model": "m", "hooks": {"UserPromptSubmit": [
@@ -1610,11 +1798,10 @@ mod tests {
                 {"hooks": [{"type": "command", "command": other_home}]}
             ]}})
         );
-        assert!(!strip_hooks(&mut v, Agent::Claude, &paths));
+        assert_eq!(strip(&v, Agent::Claude), None);
         // Copilot lists handlers directly; nothing left drops "hooks".
-        let mut c = json!({"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": ours}]}});
-        assert!(strip_hooks(&mut c, Agent::Copilot, &paths));
-        assert_eq!(c, json!({"version": 1}));
+        let c = json!({"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": ours}]}});
+        assert_eq!(strip(&c, Agent::Copilot), Some(json!({"version": 1})));
     }
 
     #[test]
