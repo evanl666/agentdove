@@ -110,6 +110,7 @@ report("Qwen Code: hooks, local copies, and everyday tools without asking (not s
        and "Bash(ls)" in qwen["permissions"]["allow"] and "mcp__agentdove__inbox" in qwen["permissions"]["allow"] and not any(t.endswith(("__send_file", "__handoff")) for t in qwen["permissions"]["allow"]), qwen)
 policy = f"{HOME}/.gemini/policies/agentdove.toml"
 report("Gemini CLI: a rule for the everyday tools", '"inbox"' in read(policy) and '"handoff"' not in read(policy) and '"send_file"' not in read(policy), read(policy))
+report("...and its model sees agentdove's tools at once", qwen["mcpServers"]["agentdove"].get("alwaysLoadTools") is True, qwen["mcpServers"])
 crush = jsonc(read(FILES["crush"][0]))
 report("Crush: only the hook whose output its model sees", list(crush["hooks"]) == ["PostToolUse"] and "mcp_agentdove_inbox" in crush["permissions"]["allowed_tools"], crush)
 report("Kiro: everyday tools are in autoApprove", "inbox" in at(read(FILES["kiro"][0]), "mcpServers", "agentdove", "autoApprove"), read(FILES["kiro"][0]))

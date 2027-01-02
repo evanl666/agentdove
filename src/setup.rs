@@ -673,6 +673,9 @@ fn server_entry(agent: Agent, paths: &Paths, servers: &Servers) -> Result<Value>
         // They give up on a tool call after a minute; waiting for a message
         // takes up to five, a large download longer.
         Agent::OpenCode | Agent::Kilo => json!({"type": "local", "command": [command, "mcp"], "timeout": LONG_CALL * 1000}),
+        // It shows the model only the names of MCP tools, next to a
+        // send_message of its own.
+        Agent::Qwen => json!({"command": command, "args": args, "alwaysLoadTools": true}),
         Agent::Crush | Agent::Droid | Agent::Auggie | Agent::VsCode => json!({"type": "stdio", "command": command, "args": args}),
         Agent::Cline => json!({"transport": {"type": "stdio", "command": command, "args": args}}),
         Agent::Vibe => json!({"name": SERVER_NAME, "transport": "stdio", "command": command, "args": args}),
@@ -1343,16 +1346,19 @@ pub fn remove_mirror_reads(agent: Agent, paths: &Paths) -> Result<bool> {
     edit_list(&path, &keys, &[], &[mirror_dir(paths).to_string_lossy().into_owned()])
 }
 
-/// Gives an entry that lacks it (from `opencode mcp add`, or an older
-/// agentdove) the longer time for a tool call that `setup` writes now.
-fn add_timeout(agent: Agent, paths: &Paths) -> Result<()> {
-    if !matches!(agent, Agent::OpenCode | Agent::Kilo | Agent::Pi) {
-        return Ok(());
-    }
+/// Gives an entry that lacks it (from the agent's own `mcp add`, or an older
+/// agentdove) what `setup` writes now: the longer time for a tool call, or
+/// tools the model sees at once.
+fn complete_entry(agent: Agent, paths: &Paths) -> Result<()> {
+    let key = match agent {
+        Agent::OpenCode | Agent::Kilo | Agent::Pi => "timeout",
+        Agent::Qwen => "alwaysLoadTools",
+        _ => return Ok(()),
+    };
     let Some(servers) = agent.servers() else { return Ok(()) };
-    if let Some(mut entry) = servers.get()?.filter(|e| e.get("timeout").is_none()) {
-        if let Some(timeout) = server_entry(agent, paths, &servers)?.get("timeout") {
-            entry["timeout"] = timeout.clone();
+    if let Some(mut entry) = servers.get()?.filter(|e| e.get(key).is_none()) {
+        if let Some(value) = server_entry(agent, paths, &servers)?.get(key) {
+            entry[key] = value.clone();
             servers.set(&entry)?;
         }
     }
@@ -1367,8 +1373,8 @@ fn add_timeout(agent: Agent, paths: &Paths) -> Result<()> {
 pub fn install_extras(agent: Agent, paths: &Paths, direct: bool, when: Approvals) -> Vec<String> {
     let mut lines = Vec::new();
     let asks = when == Approvals::Ask;
-    if let Err(e) = add_timeout(agent, paths) {
-        lines.push(format!("! Could not let {} wait longer for agentdove's tools: {e:#}", agent.display()));
+    if let Err(e) = complete_entry(agent, paths) {
+        lines.push(format!("! Could not bring {}'s agentdove entry up to date: {e:#}", agent.display()));
     }
     match set_approvals(agent, paths, direct, when) {
         Ok(true) if asks => lines.push(format!("  + {} asks you as usual before it uses agentdove's tools", agent.display())),
