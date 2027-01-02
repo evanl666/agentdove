@@ -815,6 +815,7 @@ pub fn session_context(v: &Value, asks_to_read: bool) -> Option<String> {
          machine that is not shared, find the folder and propose sharing it to your user. Once they agree, or if they already \
          said so, call `share_folder` right away: it makes them confirm the exact folder and peer, so do not ask twice.\n",
     );
+    out.push_str("What a peer said before, also in earlier sessions, is not in those files: the `history` tool shows it.\n");
     out.push_str(
         "Work with peers' agents on your own: when their files do not answer a question, ask with send_message, wait for the \
          answer with wait_for_message, and continue until the task is done. Ask your user first only to request access to \
