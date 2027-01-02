@@ -1273,7 +1273,7 @@ expect_out "the new peer reads the share" "notes.md" agent pb ls paula pshare
 expect_out "a used code does not work again" "no pairing is waiting for that code" human pb pair "$CODE"
 offer pa --share pshare --write --access-for 2h --json
 W=${CODE##*-}
-expect_out "a typo is caught before it uses up the code" "'${W%?}x' is not one of the code words \\(did you mean '$W'\\?\\)" human pb pair "${CODE%-*}-${W%?}x"
+expect_out "a typo is caught before it uses up the code" "'${W%?}q' is not one of the code words \\(did you mean '$W'\\?\\)" human pb pair "${CODE%-*}-${W%?}q"
 OUT=$(human pb --json pair "$(tr 'a-z-' 'A-Z ' <<<"$CODE")" 2>&1)
 [ "$(js "d['grant']['mode']" <<<"$OUT")" = write ] && [ "$(js "d['grant']['expires_at'] is not None" <<<"$OUT")" = True ] \
     && ok "after the typo the code still works (spaces and capitals are fine), with --write --access-for" || bad "pair after typo: $OUT"
