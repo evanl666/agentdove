@@ -1441,6 +1441,7 @@ agent kb task send kim "while away" --title "away" >/dev/null; T5=$(tid kb away)
 expect_out "a task that has not left can be withdrawn" "Withdrew task $T5" agent kb task cancel "$T5"
 human ka start >/dev/null; sleep 4
 # (A delivery already under way may still land; the cancel follows it.)
+for _ in $(seq 1 30); do grep -q 'away" — pending' <<<"$(human ka tasks --all)" || break; sleep 1; done
 OUT=$(human ka tasks --all; agent ka inbox)
 ! grep -q 'away" — pending' <<<"$OUT" && ! grep -q "while away" <<<"$OUT" \
     && ok "...and never reaches the owner's agents, nor waits for a decision" || bad "withdrawn task: $OUT"
